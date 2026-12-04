@@ -78,6 +78,11 @@ impl Lock {
         Ok(Lock { file })
     }
 
+    /// The lock file's descriptor, for a child that is to inherit the lock.
+    pub fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
+    }
+
     /// Keep the lock's file open across `exec`, so the new program holds the
     /// lock for as long as it runs.
     pub fn keep_across_exec(&self) -> Result<()> {

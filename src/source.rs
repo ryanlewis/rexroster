@@ -33,6 +33,10 @@ impl Source {
     /// (`session:…`), so the split is before `:session:` when there is one,
     /// else at the last colon. An empty host means the local server.
     pub fn parse(s: &str) -> Result<Self> {
+        // `session:abc` alone would read as host `session`.
+        if s.starts_with("session:") {
+            bail!("source {s:?}: no host; for the local server write :{s}");
+        }
         let (host, session) = match s.find(":session:") {
             Some(i) => (&s[..i], &s[i + 1..]),
             None => match s.rsplit_once(':') {
@@ -127,6 +131,7 @@ mod tests {
     fn refuses_a_source_without_a_session() {
         assert!(Source::parse("bert").is_err());
         assert!(Source::parse("bert:").is_err());
+        assert!(Source::parse("session:01a2").is_err());
     }
 
     #[test]

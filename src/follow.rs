@@ -399,7 +399,7 @@ impl<'a> Follow<'a> {
 
     /// Done once no source has workers left.
     fn done(&self, now: u64) -> bool {
-        self.feeds.iter().all(|f| f.model.should_exit(now))
+        self.feeds.iter().all(|f| f.done(now))
     }
 
     fn diff(&mut self, now: u64) -> Vec<String> {
@@ -906,18 +906,23 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            // A failed try is quiet, and the next waits RETRY_SECS.
+            // The first try waits RETRY_SECS; a failed one is quiet, and the
+            // next waits RETRY_SECS again.
             let mut down = |_: usize, _: &Source, _: u64| Err(anyhow::anyhow!("no route"));
-            assert!(f.tick(&mut down, 13).is_empty());
+            assert!(f.tick(&mut down, 11 + RETRY_SECS - 1).is_empty());
+            assert_eq!(f.feeds[1].generation, 1);
+            let t = 11 + RETRY_SECS;
+            assert!(f.tick(&mut down, t).is_empty());
+            assert_eq!(f.feeds[1].generation, 2);
             let mut tries = 0;
             let mut count = |_: usize, _: &Source, g: u64| {
                 tries += 1;
                 assert_eq!(g, 3);
                 Ok(())
             };
-            assert!(f.tick(&mut count, 13 + RETRY_SECS - 1).is_empty());
+            assert!(f.tick(&mut count, t + RETRY_SECS - 1).is_empty());
             assert_eq!(
-                f.tick(&mut count, 13 + RETRY_SECS),
+                f.tick(&mut count, t + RETRY_SECS),
                 ["rexroster events: bert: reconnected"]
             );
             assert_eq!(tries, 1);
@@ -941,6 +946,9 @@ mod tests {
                 lines[0].starts_with("rexroster events: bert: can't connect, retrying: "),
                 "{lines:?}"
             );
+            // A source never reached may have workers: not done, even past
+            // the startup grace.
+            assert!(!f.done(10 + crate::model::STARTUP_GRACE_SECS + 1));
             // The lead's own session must connect.
             local.fail("session.list_blocks");
             let mut f = follow(&local, &bert);

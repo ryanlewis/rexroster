@@ -210,6 +210,23 @@ fn sources_in(doc: &DocumentMut) -> Result<Vec<Source>> {
         .collect()
 }
 
+/// Only the config file's `sources`, for `events`, which needs nothing else:
+/// a mistake in another key doesn't stop it. A missing file has none; one
+/// that can't be read, isn't TOML, or has a bad `sources` is an error.
+pub fn load_sources(path: Option<&Path>) -> Result<Vec<Source>> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("config {}", path.display())),
+    };
+    parse_doc(&text)
+        .and_then(|doc| sources_in(&doc))
+        .with_context(|| format!("config {}", path.display()))
+}
+
 /// The config file's path, if a config directory can be found.
 pub fn path() -> Option<PathBuf> {
     path_from(
@@ -537,6 +554,15 @@ mod tests {
             [Source::parse("bert:session:1").unwrap()]
         );
         assert_eq!(load(Some(&file)).0.view, View::Expanded);
+        // `events` reads only the sources, so another key's mistake is no
+        // reason for it to fail.
+        std::fs::write(
+            &file,
+            "view = \"sideways\"\nsources = [\"bert:session:1\"]\n",
+        )
+        .unwrap();
+        assert_eq!(load_sources(Some(&file)).unwrap().len(), 1);
+        assert!(sources(&file).is_err());
         for bad in [
             "sources = \"bert:session:1\"",
             "sources = [1]",
@@ -544,6 +570,7 @@ mod tests {
         ] {
             std::fs::write(&file, bad).unwrap();
             assert!(sources(&file).is_err(), "{bad}");
+            assert!(load_sources(Some(&file)).is_err(), "{bad}");
             assert!(parse(bad).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&dir).unwrap();

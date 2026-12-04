@@ -71,10 +71,17 @@ impl<'a> Feed<'a> {
         self.live && generation == self.generation
     }
 
-    /// The stream ended: try again from `now`.
+    /// The stream ended: try again in [`RETRY_SECS`], so a stream that
+    /// keeps ending at once isn't restarted in a tight loop.
     pub fn lost(&mut self, now: u64) {
         self.live = false;
-        self.retry_at = now;
+        self.retry_at = now + RETRY_SECS;
+    }
+
+    /// Whether the feed is done with: listed at least once, with no workers
+    /// left. A source never reached may still have workers.
+    pub fn done(&self, now: u64) -> bool {
+        self.model.listed() && self.model.should_exit(now)
     }
 
     /// Take one message from the stream of generation `generation`: an

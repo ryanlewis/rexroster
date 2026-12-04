@@ -111,7 +111,8 @@ fn run(cli: Cli) -> Result<()> {
         Some(Command::Open { lead, .. }) => {
             let exe = std::env::current_exe().context("finding rexroster's own path")?;
             let mut flags = display.to_args();
-            flags.extend(cli::Sources { list: flagged }.to_args());
+            let source_flags = cli::Sources { list: flagged }.to_args();
+            flags.extend(source_flags.iter().cloned());
             let layer = launch::open(
                 &rex::Cli::new(),
                 &session,
@@ -123,7 +124,7 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(layer) = layer {
                 println!("{layer}");
             }
-            start_watcher(&exe);
+            start_watcher(&exe, &source_flags);
             Ok(())
         }
         Some(Command::Spawn {
@@ -159,11 +160,11 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(err) = out.open_error {
                 eprintln!("rexroster: the worker started, but the roster didn't open: {err}");
             }
-            start_watcher(&exe);
+            start_watcher(&exe, &[]);
             Ok(())
         }
         Some(Command::Events { lead, reports, .. }) => {
-            let (_, file) = config::load_strict_with_sources(config::path().as_deref())?;
+            let file = config::load_sources(config::path().as_deref())?;
             let sources = source::extra(&session, &flagged, &file);
             follow::run(&session, lead, reports, sources)
         }
@@ -190,7 +191,8 @@ fn run(cli: Cli) -> Result<()> {
 
 /// Start the watcher in the background when the config wants one. A failure
 /// is a warning: the roster and the worker don't depend on it.
-fn start_watcher(exe: &std::path::Path) {
+/// `args` are passed on to `watch`: `open`'s `--source` flags.
+fn start_watcher(exe: &std::path::Path, args: &[String]) {
     let opts = match config::load_strict(config::path().as_deref()) {
         Ok(opts) => opts,
         Err(err) => {
@@ -201,7 +203,7 @@ fn start_watcher(exe: &std::path::Path) {
     if !opts.watch {
         return;
     }
-    if let Err(err) = watch::start(exe, &watch::lock_path()) {
+    if let Err(err) = watch::start(exe, args, &watch::lock_path()) {
         eprintln!("rexroster: couldn't start the watcher: {err:#}");
     }
 }

@@ -70,11 +70,31 @@ pub fn run(mut rex: Command, notify: Notify, remotes: &[Source], lock: &Path) ->
         .env_remove("REX_SESSION")
         .env_remove("REX_BLOCK");
     if notify == Notify::Cases && !remotes.is_empty() {
+        let fd = held.raw_fd();
+        // SAFETY: fcntl and prctl are async-signal-safe, as pre_exec needs.
+        unsafe {
+            rex.pre_exec(move || {
+                // `rex do` inherits the lock, so it stays held for as long as
+                // `rex do` runs, even if this process is killed first.
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // And on Linux it ends with this process.
+                #[cfg(target_os = "linux")]
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = rex.spawn().context("running rex do")?;
+        // Started after the child, so no process of theirs inherits the lock.
         for source in remotes {
             let source = source.clone();
             std::thread::spawn(move || follow_remote(&source));
         }
-        let status = rex.status().context("running rex do")?;
+        let status = child.wait().context("running rex do")?;
         drop(held);
         anyhow::ensure!(status.success(), "rex do ended: {status}");
         return Ok(());
@@ -146,8 +166,9 @@ impl Watched {
 
 /// The watcher for one remote source: a case for each worker there whose
 /// own record turns `blocked`, withdrawn when it moves on or closes. Only
-/// blocks that `rexroster tag` marked are workers. Like the script, it acts on
-/// changes, not on what it finds blocked when it starts.
+/// blocks that `rexroster tag` marked are workers. Each (re)connect checks
+/// every block afresh, so a worker that blocked while the stream was down,
+/// or before the watcher started, gets its case.
 pub struct Notifier<'a> {
     source: Source,
     rex: &'a dyn Rex,
@@ -165,8 +186,10 @@ impl<'a> Notifier<'a> {
         }
     }
 
-    /// List the blocks: labels for all, and the records of new ones.
-    pub fn refresh(&mut self) -> Result<()> {
+    /// List the blocks: labels for all, and the records of new ones, or with
+    /// `all` (after a reconnect, when events may have been missed) of every
+    /// one, settling each against its fresh records.
+    pub fn refresh(&mut self, all: bool) -> Result<()> {
         let list = rex::list_blocks(self.rex, &self.source.session)?;
         self.blocks.retain(|id, w| {
             let keep = list.iter().any(|b| &b.id == id);
@@ -179,7 +202,7 @@ impl<'a> Notifier<'a> {
             let known = self.blocks.contains_key(&info.id);
             let w = self.blocks.entry(info.id.clone()).or_default();
             w.label = info.label;
-            if known {
+            if known && !all {
                 continue;
             }
             let Ok(status) = self
@@ -188,10 +211,14 @@ impl<'a> Notifier<'a> {
             else {
                 continue;
             };
+            w.root = None;
             for r in status["records"].as_array().into_iter().flatten() {
                 if let Some(record) = Record::from_json(r) {
                     w.record(r["id"].as_str().unwrap_or_default(), record);
                 }
+            }
+            if all {
+                self.settle(&info.id);
             }
         }
         Ok(())
@@ -200,7 +227,7 @@ impl<'a> Notifier<'a> {
     pub fn apply(&mut self, event: Event) {
         match event {
             Event::BlockCreated(_) | Event::BlockChanged(_) => {
-                let _ = self.refresh();
+                let _ = self.refresh(false);
             }
             Event::BlockClosed(block) => {
                 if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
@@ -258,7 +285,7 @@ fn follow_remote(source: &Source) {
     loop {
         let (tx, rx) = mpsc::channel();
         if let Ok(mut child) = events::spawn(&cli, &source.session, tx, |e| e) {
-            if notifier.refresh().is_ok() {
+            if notifier.refresh(true).is_ok() {
                 while let Ok(Some(event)) = rx.recv() {
                     notifier.apply(event);
                 }
@@ -270,10 +297,10 @@ fn follow_remote(source: &Source) {
     }
 }
 
-/// Start `<exe> watch` in its own session with no terminal, unless a watcher
+/// Start `<exe> watch [args…]` in its own session with no terminal, unless a watcher
 /// already holds `lock`. Returns whether it started one. The check is only
 /// there to save a process: the new watcher's own lock is what keeps it to one.
-pub fn start(exe: &Path, lock: &Path) -> Result<bool> {
+pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<bool> {
     match Lock::try_acquire(lock)? {
         None => return Ok(false),
         Some(probe) => drop(probe),
@@ -281,6 +308,7 @@ pub fn start(exe: &Path, lock: &Path) -> Result<bool> {
     let mut cmd = Command::new(exe);
     // From /, so it doesn't hold on to a directory the caller later removes.
     cmd.arg("watch")
+        .args(args)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -376,7 +404,7 @@ mod tests {
         let cases = FakeCases::default();
         let source = Source::parse("bert:session:away").unwrap();
         let mut n = Notifier::new(source, &rex, &cases);
-        n.refresh().unwrap();
+        n.refresh(true).unwrap();
         n.apply(root("block:w", "blocked"));
         // A block rexroster didn't tag is not a worker.
         n.apply(root("block:sh", "blocked"));
@@ -396,6 +424,36 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_settles_what_changed_while_the_stream_was_down() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:w", "label": "docs", "placement": "detached"}]}),
+        );
+        let records = |state: &str| {
+            json!({"records": [
+                {"id": "meta", "app": "rexlead", "state": "idle", "msg": "{}"},
+                {"app": "claude-code", "state": state, "msg": "Allow push?"},
+            ]})
+        };
+        rex.on("block:w program_status", records("working"));
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        n.refresh(true).unwrap();
+        assert!(cases.log.borrow().is_empty());
+        // The stream drops; the worker blocks meanwhile; it comes back.
+        rex.on("block:w program_status", records("blocked"));
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+        // And it moves on while down again.
+        rex.on("block:w program_status", records("working"));
+        n.refresh(true).unwrap();
+        assert_eq!(cases.log.borrow()[1], "withdraw case-1");
+    }
+
+    #[test]
     fn run_exits_quietly_when_a_watcher_holds_the_lock() {
         let dir = lock::temp_dir("watch-run");
         let path = dir.join("watch.lock");
@@ -403,7 +461,7 @@ mod tests {
         // The command would fail if it ran; it must not run.
         let rex = Command::new("/nonexistent/rex");
         run(rex, Notify::None, &[], &path).unwrap();
-        assert!(!start(Path::new("/nonexistent/rexroster"), &path).unwrap());
+        assert!(!start(Path::new("/nonexistent/rexroster"), &[], &path).unwrap());
     }
 
     /// Events, as `rex events --json` lines, and what the watcher does with

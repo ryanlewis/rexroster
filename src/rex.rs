@@ -12,6 +12,10 @@ use serde_json::{Value, json};
 
 pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 
+/// How long `rex` may take to reach another server, or to answer a request
+/// there, so a host that hangs holds up its caller only this long.
+const REMOTE_TIMEOUT: &str = "5s";
+
 /// One-off requests to the Rex server.
 pub trait Rex {
     /// `rex api call <method> <params>`.
@@ -46,7 +50,7 @@ impl Cli {
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.bin);
         if let Some(server) = &self.server {
-            cmd.args(["-S", server]);
+            cmd.args(["-S", server, "--timeout", REMOTE_TIMEOUT]);
         }
         cmd
     }
@@ -410,7 +414,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(args(&Cli::new()).is_empty());
-        assert_eq!(args(&Cli::new().on(Some("bert".into()))), ["-S", "bert"]);
+        assert_eq!(
+            args(&Cli::new().on(Some("bert".into()))),
+            ["-S", "bert", "--timeout", REMOTE_TIMEOUT]
+        );
     }
 
     #[test]

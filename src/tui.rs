@@ -79,6 +79,8 @@ enum Msg {
     Rex(Option<Event>),
     /// From another source's stream.
     Feed(Message),
+    /// Whether another source's server answered a probe, by index.
+    Reachable(usize, Result<(), String>),
     Term(TermEvent),
 }
 
@@ -99,6 +101,9 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Starts a check, off the loop's thread, that a remote's server answers.
+type Probe<'a> = dyn FnMut(usize, &Source) + 'a;
+
 struct App<'a> {
     rex: &'a dyn Rex,
     session: String,
@@ -107,6 +112,14 @@ struct App<'a> {
     remotes: Vec<Feed<'a>>,
     /// Starts a remote's event stream.
     connect: Box<Connect<'a>>,
+    /// Checks, off this thread, whether a remote's server answers; the
+    /// answer comes back as [`Msg::Reachable`]. A remote is only connected
+    /// once it has, so a host that is down never stalls the roster.
+    probe: Box<Probe<'a>>,
+    /// The remotes with a probe out.
+    probing: Vec<bool>,
+    /// Each remote's current problem, for the footer.
+    remote_errors: Vec<Option<String>>,
     selected: Option<String>,
     /// Where the rows were drawn, how many lines were scrolled off the top,
     /// and which worker each drawn line belongs to.
@@ -267,9 +280,11 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let input_tx = tx.clone();
     let mut streams = Streams::new(tx.clone(), Msg::Feed);
+    let probe_tx = tx.clone();
     // Subscribe before the first refresh so nothing falls between them.
     let mut child = events::spawn(&cli, &session, tx, Msg::Rex)?;
     let clis: Vec<rex::Cli> = settings.sources.iter().map(Source::cli).collect();
+    let count = settings.sources.len();
     let remotes = settings
         .sources
         .into_iter()
@@ -284,6 +299,17 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
         connect: Box::new(move |i, source: &Source, generation| {
             streams.connect(i, source, generation)
         }),
+        probe: Box::new(move |i, source: &Source| {
+            let (source, tx) = (source.clone(), probe_tx.clone());
+            std::thread::spawn(move || {
+                let res = rex::list_blocks(&source.cli(), &source.session)
+                    .map(drop)
+                    .map_err(|err| format!("{err:#}"));
+                let _ = tx.send(Msg::Reachable(i, res));
+            });
+        }),
+        probing: vec![false; count],
+        remote_errors: vec![None; count],
         selected: None,
         list_area: Rect::default(),
         offset: 0,
@@ -398,6 +424,7 @@ impl App<'_> {
                     Msg::Rex(Some(event)) => needs = needs.or(self.model.apply(event, now())),
                     Msg::Rex(None) => bail!("rex events stopped"),
                     Msg::Feed(message) => self.on_feed(message),
+                    Msg::Reachable(i, res) => self.on_reachable(i, res, now()),
                     Msg::Term(ev) => {
                         if self.on_terminal_event(&ev, &rows) {
                             return Ok(());
@@ -421,7 +448,7 @@ impl App<'_> {
 
     /// Whether the roster is done: no source has workers left.
     fn done(&self, now: u64) -> bool {
-        self.model.should_exit(now) && self.remotes.iter().all(|f| f.model.should_exit(now))
+        self.model.should_exit(now) && self.remotes.iter().all(|f| f.done(now))
     }
 
     /// An event from another source. Its session's renames are not ours to
@@ -430,22 +457,38 @@ impl App<'_> {
         if let Some(feed) = self.remotes.get_mut(i)
             && feed.take(generation, event, now())
         {
-            self.error = Some(format!(
+            self.remote_errors[i] = Some(format!(
                 "{}: rex event stream ended; reconnecting",
                 feed.source.name()
             ));
         }
     }
 
-    /// Connect the other sources that are down and due a try. A failure goes
-    /// on the footer.
+    /// Probe the other sources that are down and due a try.
     fn reconnect(&mut self, now: u64) {
-        for (i, feed) in self.remotes.iter_mut().enumerate() {
-            if !feed.due(now) {
-                continue;
+        for (i, feed) in self.remotes.iter().enumerate() {
+            if feed.due(now) && !self.probing[i] {
+                self.probing[i] = true;
+                (self.probe)(i, &feed.source);
             }
-            if let Err(err) = feed.connect(i, &mut *self.connect, now) {
-                self.error = Some(format!("{}: {err:#}", feed.source.name()));
+        }
+    }
+
+    /// A probe's answer: connect a source that answered; say why one didn't
+    /// on the footer and try again in [`crate::feed::RETRY_SECS`].
+    fn on_reachable(&mut self, i: usize, res: Result<(), String>, now: u64) {
+        let Some(feed) = self.remotes.get_mut(i) else {
+            return;
+        };
+        self.probing[i] = false;
+        let res = res
+            .map_err(anyhow::Error::msg)
+            .and_then(|()| feed.connect(i, &mut *self.connect, now));
+        match res {
+            Ok(()) => self.remote_errors[i] = None,
+            Err(err) => {
+                feed.retry_at = now + crate::feed::RETRY_SECS;
+                self.remote_errors[i] = Some(format!("{}: {err:#}", feed.source.name()));
             }
         }
     }
@@ -588,6 +631,13 @@ impl App<'_> {
             .as_deref()
             .or(self.config_error.as_deref())
             .or(self.pin_error.as_deref())
+            .or_else(|| {
+                self.remote_errors
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(String::as_str)
+            })
     }
 
     /// The last line shows key hints while focused, and an error whenever
@@ -1533,6 +1583,9 @@ mod tests {
             model: Model::new("block:lead".into(), Some("block:me".into()), 0),
             remotes: Vec::new(),
             connect: Box::new(|_, _, _| Ok(())),
+            probe: Box::new(|_, _| {}),
+            probing: Vec::new(),
+            remote_errors: Vec::new(),
             selected: None,
             list_area: Rect::default(),
             offset: 0,
@@ -2030,7 +2083,11 @@ mod tests {
             bert,
             Model::new("block:lead".into(), None, 0),
         )];
+        a.probing = vec![false];
+        a.remote_errors = vec![None];
         a.reconnect(0);
+        assert!(a.probing[0]);
+        a.on_reachable(0, Ok(()), 0);
         a
     }
 
@@ -2074,15 +2131,29 @@ mod tests {
         assert_eq!(a.remotes[0].generation, 1);
         a.on_feed((0, 1, None));
         assert_eq!(
-            a.error.as_deref(),
+            a.shown_error(),
             Some("bert: rex event stream ended; reconnecting")
         );
+        // A local action that works doesn't hide it.
+        a.report(Ok(()));
+        assert!(a.shown_error().is_some());
         assert_eq!(a.rows(now()).len(), 2);
         // The local worker closing doesn't end the roster while bert's lives.
         a.model.apply(Event::BlockClosed("block:a".into()), now());
         assert!(!a.done(now()));
+        // Not probed again before RETRY_SECS; an unanswered probe waits.
         a.reconnect(now());
+        assert!(!a.probing[0]);
+        let later = now() + crate::feed::RETRY_SECS;
+        a.reconnect(later);
+        assert!(a.probing[0]);
+        a.on_reachable(0, Err("no route".into()), later);
+        assert_eq!(a.shown_error(), Some("bert: no route"));
+        assert!(!a.remotes[0].live);
+        a.reconnect(later + crate::feed::RETRY_SECS);
+        a.on_reachable(0, Ok(()), later + crate::feed::RETRY_SECS);
         assert!(a.remotes[0].live);
+        assert_eq!(a.shown_error(), None);
         assert_eq!(a.remotes[0].generation, 2);
         a.on_feed((0, 2, Some(Event::BlockClosed("block:b".into()))));
         assert!(a.done(now()));

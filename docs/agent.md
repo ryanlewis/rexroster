@@ -244,7 +244,8 @@ rexroster events "$REX_BLOCK" --reports <dir> --source <host>:<session id>
   case when one turns blocked; otherwise read its screen yourself when a
   `blocked` line comes.
 - A report the worker writes lands on its own machine, so `--reports` finds it
-  only if it is copied into `<dir>`.
+  only if it is copied into `<dir>`, named by its label without the host.
+  Keep labels unique across sources.
 
 ## Traps
 
