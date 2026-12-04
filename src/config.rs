@@ -6,6 +6,7 @@
 //! view = "expanded"    # or "compact" (the default)
 //! watch = false        # or true (the default): open and spawn start the watcher
 //! notify = "cases"     # or "none" (the default): what the watcher does besides floating
+//! sources = ["bert:session:…"]  # more sessions to follow; see `crate::source`
 //! ```
 //!
 //! A missing file or key means the default, and unknown keys are ignored.
@@ -18,6 +19,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use toml_edit::{DocumentMut, value};
+
+use crate::source::Source;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum Border {
@@ -151,9 +154,7 @@ impl Options {
 
 /// Parse the file's text. Missing keys are defaults; unknown keys are ignored.
 pub fn parse(text: &str) -> Result<Options> {
-    let doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
-        anyhow::anyhow!("{}", e.message().lines().next().unwrap_or("invalid TOML"))
-    })?;
+    let doc = parse_doc(text)?;
     let mut opts = Options::default();
     if let Some(item) = doc.get("border") {
         let s = item.as_str().unwrap_or_default();
@@ -175,7 +176,48 @@ pub fn parse(text: &str) -> Result<Options> {
         opts.notify = parse_name(s)
             .with_context(|| format!("notify must be \"none\" or \"cases\", not {item}"))?;
     }
+    sources_in(&doc)?;
     Ok(opts)
+}
+
+fn parse_doc(text: &str) -> Result<DocumentMut> {
+    text.parse().map_err(|e: toml_edit::TomlError| {
+        anyhow::anyhow!("{}", e.message().lines().next().unwrap_or("invalid TOML"))
+    })
+}
+
+/// The `sources` list: `"<host>:<session_id>"` strings. Missing means none.
+fn sources_in(doc: &DocumentMut) -> Result<Vec<Source>> {
+    let Some(item) = doc.get("sources") else {
+        return Ok(Vec::new());
+    };
+    let list = item.as_array().with_context(|| {
+        format!("sources must be a list of \"<host>:<session_id>\", not {item}")
+    })?;
+    list.iter()
+        .map(|v| {
+            let s = v
+                .as_str()
+                .with_context(|| format!("sources: {v} is not a string"))?;
+            Source::parse(s)
+        })
+        .collect()
+}
+
+/// The config file's `sources`. A missing file has none; an unreadable or
+/// malformed one is an error.
+pub fn load_sources(path: Option<&Path>) -> Result<Vec<Source>> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("config {}", path.display())),
+    };
+    parse_doc(&text)
+        .and_then(|doc| sources_in(&doc))
+        .with_context(|| format!("config {}", path.display()))
 }
 
 /// The config file's path, if a config directory can be found.
@@ -470,6 +512,32 @@ mod tests {
             "watch = false\nnotify = \"cases\"\n"
         );
         assert_eq!(parse(&std::fs::read_to_string(&file).unwrap()).unwrap(), o);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_sources() {
+        let dir = temp_dir("sources");
+        let file = dir.join("config.toml");
+        assert!(load_sources(Some(&file)).unwrap().is_empty());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &file,
+            "view = \"expanded\"\nsources = [\"bert:session:1\"]\n",
+        )
+        .unwrap();
+        let sources = load_sources(Some(&file)).unwrap();
+        assert_eq!(sources, [Source::parse("bert:session:1").unwrap()]);
+        assert_eq!(load(Some(&file)).0.view, View::Expanded);
+        for bad in [
+            "sources = \"bert:session:1\"",
+            "sources = [1]",
+            "sources = [\"bert\"]",
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(load_sources(Some(&file)).is_err(), "{bad}");
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

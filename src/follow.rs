@@ -21,9 +21,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::events::{self, Event};
+#[cfg(test)]
+use crate::feed::RETRY_SECS;
+use crate::feed::{Connect, Feed, Message, Streams};
 use crate::model::{Model, Row};
 use crate::rex;
+use crate::source::Source;
 
 /// How long a worker has to stay stopped before its stop is printed: a
 /// worker's root record goes idle for a moment while its subagents start and
@@ -38,6 +41,8 @@ const STATE_FILE: &str = ".rexroster-events.json";
 #[derive(Debug, Clone)]
 struct Seen {
     label: String,
+    /// The worker's source, when it is not the lead's own session.
+    host: Option<String>,
     state: String,
     /// When its current turn started, in Unix seconds: reports older than
     /// this belong to an earlier turn.
@@ -53,6 +58,18 @@ struct Seen {
 impl Seen {
     fn held(&self) -> bool {
         stopped(&self.state) && !self.printed
+    }
+
+    /// The name lines give: the label, after `<host>/` for another source.
+    fn name(&self) -> String {
+        display_name(self.host.as_deref(), &self.label)
+    }
+}
+
+fn display_name(host: Option<&str>, label: &str) -> String {
+    match host {
+        Some(host) => format!("{host}/{label}"),
+        None => label.to_owned(),
     }
 }
 
@@ -85,6 +102,7 @@ impl Tracker {
                         let b = |k: &str| w.get(k)?.as_bool();
                         let seen = Seen {
                             label: s("label")?,
+                            host: s("host"),
                             state: s("state")?,
                             turn: n("turn")?,
                             since: n("since")?,
@@ -110,7 +128,7 @@ impl Tracker {
             .seen
             .iter()
             .map(|(block, w)| {
-                let v = json!({
+                let mut v = json!({
                     "label": w.label,
                     "state": w.state,
                     "turn": w.turn,
@@ -118,6 +136,9 @@ impl Tracker {
                     "printed": w.printed,
                     "ready": w.ready,
                 });
+                if let Some(host) = &w.host {
+                    v["host"] = host.clone().into();
+                }
                 (block.clone(), v)
             })
             .collect();
@@ -136,7 +157,21 @@ impl Tracker {
     /// that a worker already blocked or in error is reported. A stop is held
     /// until the worker has stayed stopped for `SETTLE` seconds; working
     /// again within that drops it.
-    pub fn diff(&mut self, rows: &[Row], now: u64, reports: Option<&Path>) -> Vec<String> {
+    #[cfg(test)]
+    fn diff(&mut self, rows: &[Row], now: u64, reports: Option<&Path>) -> Vec<String> {
+        self.diff_keeping(rows, now, reports, &[])
+    }
+
+    /// [`Tracker::diff`], except that a worker whose key starts with one of
+    /// `unknown` is not taken for closed when it is missing from `rows`: its
+    /// source hasn't been listed yet.
+    fn diff_keeping(
+        &mut self,
+        rows: &[Row],
+        now: u64,
+        reports: Option<&Path>,
+        unknown: &[String],
+    ) -> Vec<String> {
         let mut out = Vec::new();
         let fresh = !self.primed;
         let restored = std::mem::take(&mut self.restored);
@@ -146,6 +181,7 @@ impl Tracker {
             let was = prev.as_ref().map(|p| p.state.clone());
             let mut w = prev.unwrap_or_else(|| Seen {
                 label: row.label.clone(),
+                host: row.host.clone(),
                 state: String::new(),
                 turn: now,
                 since: now,
@@ -188,6 +224,7 @@ impl Tracker {
             .seen
             .keys()
             .filter(|b| !rows.iter().any(|r| &r.block == *b))
+            .filter(|b| !unknown.iter().any(|p| b.starts_with(p.as_str())))
             .cloned()
             .collect();
         gone.sort();
@@ -201,8 +238,8 @@ impl Tracker {
                 .then(|| reports.and_then(|dir| report_line(dir, &w.label, w.turn)))
                 .flatten();
             out.push(match report {
-                Some(report) => format!("{} closed: {report}", w.label),
-                None => format!("{} closed", w.label),
+                Some(report) => format!("{} closed: {report}", w.name()),
+                None => format!("{} closed", w.name()),
             });
         }
         out
@@ -211,14 +248,14 @@ impl Tracker {
 
 /// The line for a held stop.
 fn stop_line(w: &Seen, reports: Option<&Path>) -> String {
-    let name = &w.label;
+    let name = w.name();
     if w.ready {
         return format!("{name} ready");
     }
     let s = &w.state;
     match reports {
         Some(dir) => {
-            let report = report_line(dir, name, w.turn);
+            let report = report_line(dir, &w.label, w.turn);
             format!("{name} {s}: {}", report.as_deref().unwrap_or("no report"))
         }
         None => format!("{name} {s}"),
@@ -228,7 +265,7 @@ fn stop_line(w: &Seen, reports: Option<&Path>) -> String {
 /// The line for a worker leaving a stop or its start, if the lead needs one
 /// at once.
 fn word(row: &Row, was: Option<&str>, fresh: bool) -> Option<String> {
-    let name = &row.label;
+    let name = display_name(row.host.as_deref(), &row.label);
     match row.state.as_str() {
         "blocked" | "error" => Some(format!("{name} {}: {}", row.state, row.msg)),
         _ if fresh => None,
@@ -284,40 +321,158 @@ fn check_reports(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Follow the lead's workers until none is left, printing a line per change.
-/// A closed event stream prints a line too, then fails, so a lost Rex server
-/// is not mistaken for quiet workers.
-pub fn run(session: &str, lead: String, reports: Option<PathBuf>) -> Result<()> {
+/// The line printed, before failing, when the lead's own event stream ends.
+const ENDED: &str = "rexroster events: the rex event stream ended";
+
+/// The lead's workers in every source, and the lines their changes make.
+struct Follow<'a> {
+    /// The lead's own session first, then the other sources.
+    feeds: Vec<Feed<'a>>,
+    tracker: Tracker,
+    reports: Option<PathBuf>,
+}
+
+impl<'a> Follow<'a> {
+    fn new(feeds: Vec<Feed<'a>>, tracker: Tracker, reports: Option<PathBuf>) -> Self {
+        Self {
+            feeds,
+            tracker,
+            reports,
+        }
+    }
+
+    /// Connect every source and give the first lines. The lead's own session
+    /// must connect; another source that can't is reported and retried.
+    fn start(&mut self, connect: &mut Connect, now: u64) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for (i, feed) in self.feeds.iter_mut().enumerate() {
+            let res = feed.connect(i, connect, now);
+            match res {
+                Err(err) if i == 0 => return Err(err),
+                Err(err) => out.push(format!(
+                    "rexroster events: {}: can't connect, retrying: {err:#}",
+                    feed.source.name()
+                )),
+                Ok(()) => {}
+            }
+        }
+        out.extend(self.diff(now));
+        Ok(out)
+    }
+
+    /// Take one message from a stream. The end of the lead's own stream is
+    /// an error; another source's end is a line, and it is retried.
+    fn message(&mut self, (i, generation, event): Message, now: u64) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let Some(feed) = self.feeds.get_mut(i).filter(|f| f.current(generation)) else {
+            return Ok(out);
+        };
+        match event {
+            Some(event) => {
+                if feed.model.apply(event, now).blocks {
+                    // A failed listing leaves the rows as they were; the
+                    // next structural event tries again.
+                    let _ = feed.model.refresh(feed.rex, &feed.source.session, now);
+                }
+            }
+            None if i == 0 => anyhow::bail!("the rex event stream ended"),
+            None => {
+                feed.lost(now);
+                out.push(format!(
+                    "rexroster events: {}: the rex event stream ended, reconnecting",
+                    feed.source.name()
+                ));
+            }
+        }
+        out.extend(self.diff(now));
+        Ok(out)
+    }
+
+    /// A quiet moment: reconnect lost sources that are due, and let held
+    /// stops settle.
+    fn tick(&mut self, connect: &mut Connect, now: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, feed) in self.feeds.iter_mut().enumerate() {
+            if feed.due(now) && feed.connect(i, connect, now).is_ok() {
+                out.push(format!(
+                    "rexroster events: {}: reconnected",
+                    feed.source.name()
+                ));
+            }
+        }
+        out.extend(self.diff(now));
+        out
+    }
+
+    /// Done once no source has workers left.
+    fn done(&self, now: u64) -> bool {
+        self.feeds.iter().all(|f| f.model.should_exit(now))
+    }
+
+    fn diff(&mut self, now: u64) -> Vec<String> {
+        // A source never listed (down since the start) says nothing about
+        // the workers a restored tracker knew there.
+        let unknown: Vec<String> = self
+            .feeds
+            .iter()
+            .skip(1)
+            .filter(|f| !f.model.listed())
+            .map(|f| format!("{}/", f.source.name()))
+            .collect();
+        let mut rows = Vec::new();
+        for (i, feed) in self.feeds.iter().enumerate() {
+            for mut row in feed.rows(now, i == 0) {
+                // Block ids need only be unique on their own server.
+                if let Some(host) = &row.host {
+                    row.block = format!("{host}/{}", row.block);
+                }
+                rows.push(row);
+            }
+        }
+        self.tracker
+            .diff_keeping(&rows, now, self.reports.as_deref(), &unknown)
+    }
+}
+
+/// Follow the lead's workers in `session` and in `sources` until none is
+/// left, printing a line per change. The end of the lead's own event stream
+/// prints a line too, then fails, so a lost Rex server is not mistaken for
+/// quiet workers.
+pub fn run(
+    session: &str,
+    lead: String,
+    reports: Option<PathBuf>,
+    sources: Vec<Source>,
+) -> Result<()> {
     if let Some(dir) = &reports {
         check_reports(dir)?;
     }
-    let cli = rex::Cli::new();
-    let (tx, rx) = mpsc::channel::<Option<Event>>();
-    // Subscribe before the first refresh so nothing falls between them.
-    let mut child = events::spawn(&cli, session, tx)?;
-    let result = follow(&cli, session, lead, reports.as_deref(), &rx);
-    let _ = child.kill();
-    let _ = child.wait();
-    result
-}
-
-fn follow(
-    cli: &rex::Cli,
-    session: &str,
-    lead: String,
-    reports: Option<&Path>,
-    rx: &mpsc::Receiver<Option<Event>>,
-) -> Result<()> {
     let me = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
-    let mut model = Model::new(lead, me, now());
-    let state = reports.map(|dir| dir.join(STATE_FILE));
-    let mut tracker = state.as_deref().map(Tracker::load).unwrap_or_default();
-    let mut saved = String::new();
-    model.refresh(cli, session, now())?;
+    let sources: Vec<Source> = std::iter::once(Source::local(session))
+        .chain(sources)
+        .collect();
+    let clis: Vec<rex::Cli> = sources.iter().map(Source::cli).collect();
+    let feeds = sources
+        .into_iter()
+        .zip(&clis)
+        .enumerate()
+        .map(|(i, (source, cli))| {
+            // The roster's own block is only ever in the lead's session.
+            let me = if i == 0 { me.clone() } else { None };
+            Feed::new(source, cli, Model::new(lead.clone(), me, now()))
+        })
+        .collect();
+    let state = reports.as_deref().map(|dir| dir.join(STATE_FILE));
+    let tracker = state.as_deref().map(Tracker::load).unwrap_or_default();
+    let mut follow = Follow::new(feeds, tracker, reports);
+    let (tx, rx) = mpsc::channel::<Message>();
+    let mut streams = Streams::new(tx, |m| m);
+    let mut connect =
+        |i: usize, source: &Source, generation: u64| streams.connect(i, source, generation);
     let mut out = std::io::stdout().lock();
-    let mut step = |tracker: &mut Tracker, model: &Model| -> Result<()> {
-        let now = now();
-        for line in tracker.diff(&model.rows(now), now, reports) {
+    let mut saved = String::new();
+    let mut print = |lines: Vec<String>, tracker: &Tracker| -> Result<()> {
+        for line in lines {
             writeln!(out, "{line}")?;
         }
         out.flush()?;
@@ -331,31 +486,33 @@ fn follow(
         }
         Ok(())
     };
-    step(&mut tracker, &model)?;
+    let lines = follow.start(&mut connect, now())?;
+    print(lines, &follow.tracker)?;
     loop {
-        if model.should_exit(now()) {
+        if follow.done(now()) {
             return Ok(());
         }
-        let event = match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(Some(event)) => Some(event),
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                writeln!(
-                    std::io::stdout(),
-                    "rexroster events: the rex event stream ended"
-                )?;
+        let lines = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(message) => match follow.message(message, now()) {
+                // A source that is due a reconnect gets it even while
+                // others are busy.
+                Ok(mut lines) => {
+                    lines.extend(follow.tick(&mut connect, now()));
+                    lines
+                }
+                Err(err) => {
+                    print(vec![ENDED.to_owned()], &follow.tracker)?;
+                    return Err(err);
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                print(vec![ENDED.to_owned()], &follow.tracker)?;
                 anyhow::bail!("the rex event stream ended");
             }
             // A quiet second still lets a held stop settle.
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Timeout) => follow.tick(&mut connect, now()),
         };
-        if let Some(event) = event
-            && model.apply(event, now()).blocks
-        {
-            // A failed listing leaves the rows as they were; the next
-            // structural event tries again.
-            let _ = model.refresh(cli, session, now());
-        }
-        step(&mut tracker, &model)?;
+        print(lines, &follow.tracker)?;
     }
 }
 
@@ -372,6 +529,7 @@ mod tests {
             age: None,
             msg: msg.to_owned(),
             task: None,
+            host: None,
         }
     }
 
@@ -632,5 +790,193 @@ mod tests {
             assert!(t.diff(&rows, 30, Some(&dir)).is_empty());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod sources {
+        use super::*;
+        use crate::events::Event;
+        use crate::model::Record;
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+
+        const LEAD: &str = "block:lead";
+
+        /// A server whose session holds one worker of ours, `label`, working.
+        fn server(block: &str, label: &str) -> Fake {
+            let rex = Fake::default();
+            rex.on(
+                "session.list_blocks",
+                json!({"blocks": [{"block_id": block, "label": label, "placement": "detached"}]}),
+            );
+            let meta = json!({"lead": LEAD, "task": "t"}).to_string();
+            rex.on(
+                &format!("{block} program_status"),
+                json!({"records": [
+                    {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+                    {"app": "claude-code", "state": "working"},
+                ]}),
+            );
+            rex
+        }
+
+        fn status(block: &str, state: &str, msg: Option<&str>) -> Option<Event> {
+            Some(Event::Status {
+                block: block.into(),
+                id: String::new(),
+                record: Record {
+                    app: "claude-code".into(),
+                    state: state.into(),
+                    msg: msg.map(Into::into),
+                    updated_at: None,
+                },
+            })
+        }
+
+        fn follow<'a>(local: &'a Fake, bert: &'a Fake) -> Follow<'a> {
+            let feed = |source: &str, rex: &'a Fake| {
+                let source = Source::parse(source).unwrap();
+                Feed::new(source, rex, Model::new(LEAD.into(), None, 0))
+            };
+            let feeds = vec![
+                feed(":session:home", local),
+                feed("bert:session:away", bert),
+            ];
+            Follow::new(feeds, Tracker::default(), None)
+        }
+
+        #[test]
+        fn one_stream_merges_every_source() {
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            let mut connected = Vec::new();
+            let mut connect = |i: usize, s: &Source, g: u64| {
+                connected.push((i, s.to_string(), g));
+                Ok(())
+            };
+            assert!(f.start(&mut connect, 10).unwrap().is_empty());
+            assert_eq!(
+                connected,
+                [
+                    (0, ":session:home".to_owned(), 1),
+                    (1, "bert:session:away".to_owned(), 1)
+                ]
+            );
+            let blocked = (1, 1, status("block:b", "blocked", Some("Allow push?")));
+            assert_eq!(
+                f.message(blocked, 11).unwrap(),
+                ["bert/docs blocked: Allow push?"]
+            );
+            f.message((0, 1, status("block:a", "done", None)), 12)
+                .unwrap();
+            f.message((1, 1, status("block:b", "done", None)), 12)
+                .unwrap();
+            let mut none = |_: usize, _: &Source, _: u64| Ok(());
+            assert_eq!(f.tick(&mut none, 22), ["fix done", "bert/docs done"]);
+            // Each source's sessions are its own: the remote's list is asked
+            // of the remote.
+            assert_eq!(
+                bert.params("session.list_blocks")[0]["session_id"],
+                "session:away"
+            );
+            f.message((0, 1, Some(Event::BlockClosed("block:a".into()))), 30)
+                .unwrap();
+            assert!(!f.done(30), "bert still has a worker");
+            assert_eq!(
+                f.message((1, 1, Some(Event::BlockClosed("block:b".into()))), 31)
+                    .unwrap(),
+                ["bert/docs closed"]
+            );
+            assert!(f.done(31));
+        }
+
+        #[test]
+        fn a_lost_source_is_reported_kept_and_reconnected() {
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            let mut ok = |_: usize, _: &Source, _: u64| Ok(());
+            f.start(&mut ok, 10).unwrap();
+            assert_eq!(
+                f.message((1, 1, None), 11).unwrap(),
+                ["rexroster events: bert: the rex event stream ended, reconnecting"]
+            );
+            // Its worker is neither closed nor forgotten while it is down.
+            assert_eq!(
+                f.message((0, 1, Some(Event::BlockClosed("block:a".into()))), 12)
+                    .unwrap(),
+                ["fix closed"]
+            );
+            assert!(!f.done(12));
+            // The stopped stream's late messages are ignored.
+            assert!(
+                f.message((1, 1, status("block:b", "blocked", Some("x"))), 12)
+                    .unwrap()
+                    .is_empty()
+            );
+            // A failed try is quiet, and the next waits RETRY_SECS.
+            let mut down = |_: usize, _: &Source, _: u64| Err(anyhow::anyhow!("no route"));
+            assert!(f.tick(&mut down, 13).is_empty());
+            let mut tries = 0;
+            let mut count = |_: usize, _: &Source, g: u64| {
+                tries += 1;
+                assert_eq!(g, 3);
+                Ok(())
+            };
+            assert!(f.tick(&mut count, 13 + RETRY_SECS - 1).is_empty());
+            assert_eq!(
+                f.tick(&mut count, 13 + RETRY_SECS),
+                ["rexroster events: bert: reconnected"]
+            );
+            assert_eq!(tries, 1);
+            // The new stream's events count.
+            assert_eq!(
+                f.message((1, 3, status("block:b", "blocked", Some("Allow?"))), 20)
+                    .unwrap(),
+                ["bert/docs blocked: Allow?"]
+            );
+        }
+
+        #[test]
+        fn a_source_that_cant_connect_at_start_is_reported() {
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            bert.fail("session.list_blocks");
+            let mut f = follow(&local, &bert);
+            let mut ok = |_: usize, _: &Source, _: u64| Ok(());
+            let lines = f.start(&mut ok, 10).unwrap();
+            assert_eq!(lines.len(), 1);
+            assert!(
+                lines[0].starts_with("rexroster events: bert: can't connect, retrying: "),
+                "{lines:?}"
+            );
+            // The lead's own session must connect.
+            local.fail("session.list_blocks");
+            let mut f = follow(&local, &bert);
+            assert!(f.start(&mut ok, 10).is_err());
+            local.heal();
+            bert.fail("session.list_blocks");
+            // And its stream ending is the end.
+            local.heal();
+            let mut f = follow(&local, &bert);
+            f.start(&mut ok, 10).unwrap();
+            assert!(f.message((0, 1, None), 11).is_err());
+        }
+
+        #[test]
+        fn a_restart_with_a_source_down_does_not_close_its_workers() {
+            let dir = reports_dir("source-down");
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            f.reports = Some(dir.clone());
+            let mut ok = |_: usize, _: &Source, _: u64| Ok(());
+            f.start(&mut ok, 10).unwrap();
+            let mut t = restart(&f.tracker, &dir);
+            bert.fail("session.list_blocks");
+            let mut f = follow(&local, &bert);
+            std::mem::swap(&mut f.tracker, &mut t);
+            f.reports = Some(dir.clone());
+            let lines = f.start(&mut ok, 20).unwrap();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].contains("can't connect"), "{lines:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

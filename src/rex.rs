@@ -20,9 +20,11 @@ pub trait Rex {
     fn block_call(&self, session: &str, block: &str, method: &str) -> Result<Value>;
 }
 
-/// The real `rex` CLI.
+/// The real `rex` CLI, on the default Rex server or, with a server, on that
+/// one: every command then starts `rex -S <server>`.
 pub struct Cli {
     bin: PathBuf,
+    server: Option<String>,
 }
 
 impl Cli {
@@ -32,11 +34,21 @@ impl Cli {
             .map(|dir| PathBuf::from(dir).join("rex"))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("rex"));
-        Self { bin }
+        Self { bin, server: None }
+    }
+
+    /// The same CLI on `server`, a host's label or a server address; `None`
+    /// is the default server.
+    pub fn on(self, server: Option<String>) -> Self {
+        Self { server, ..self }
     }
 
     pub fn command(&self) -> Command {
-        Command::new(&self.bin)
+        let mut cmd = Command::new(&self.bin);
+        if let Some(server) = &self.server {
+            cmd.args(["-S", server]);
+        }
+        cmd
     }
 
     fn run(&self, args: &[&str]) -> Result<Value> {
@@ -387,6 +399,18 @@ mod tests {
         assert_eq!(drawn_rows(&fresh), None);
         let drawn = json!({"columns": 187, "rows": 62, "desired": [{"rows": 62}]});
         assert_eq!(drawn_rows(&drawn), Some(62));
+    }
+
+    #[test]
+    fn a_server_comes_first_on_every_command() {
+        let args = |cli: &Cli| {
+            let cmd = cli.command();
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(args(&Cli::new()).is_empty());
+        assert_eq!(args(&Cli::new().on(Some("bert".into()))), ["-S", "bert"]);
     }
 
     #[test]

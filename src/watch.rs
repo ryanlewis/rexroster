@@ -7,19 +7,33 @@
 //! nothing to clean up, nothing on disk for another process to swap, and
 //! stdin stays free. It is a few kilobytes, well inside any argument limit.
 //!
+//! Workers in other sources (sessions on other Rex servers) can't float into
+//! a local tab. With `notify = "cases"` the watcher follows each of those
+//! sessions itself and opens a case when a worker there turns blocked, as the
+//! script does for local ones; otherwise it leaves them alone.
+//!
 //! One watcher runs per user per Rex server. It holds a lock file for as long
 //! as it runs, kept across the exec into `rex do`, and a second watcher that
 //! finds the lock taken exits at once. The watcher runs until `rex do` ends:
 //! when the Rex server goes away, or when it is killed.
 
+use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use serde_json::Value;
 
 use crate::config::Notify;
+use crate::events::{self, Event};
+use crate::feed::RETRY_SECS;
 use crate::lock::{self, Lock};
+use crate::model::Record;
+use crate::rex::{self, Rex};
+use crate::source::Source;
 
 const SCRIPT: &str = include_str!("../lua/blocked-float.lua");
 
@@ -44,20 +58,215 @@ fn args(notify: Notify) -> Vec<String> {
 
 /// Take the lock and become `rex do`. Returns `Ok(())` straight away if
 /// another watcher holds the lock; otherwise returns only if exec fails.
-pub fn run(mut rex: Command, notify: Notify, lock: &Path) -> Result<()> {
+/// With `remotes` and `notify = "cases"`, it runs `rex do` as a child
+/// instead, and follows each remote source until that child ends.
+pub fn run(mut rex: Command, notify: Notify, remotes: &[Source], lock: &Path) -> Result<()> {
     let Some(held) = Lock::try_acquire(lock)? else {
         return Ok(());
     };
-    held.keep_across_exec()?;
     // --all hears every session; drop the caller's session and block so
     // nothing narrows that.
-    let err = rex
-        .args(args(notify))
+    rex.args(args(notify))
         .env_remove("REX_SESSION")
-        .env_remove("REX_BLOCK")
-        .exec();
+        .env_remove("REX_BLOCK");
+    if notify == Notify::Cases && !remotes.is_empty() {
+        for source in remotes {
+            let source = source.clone();
+            std::thread::spawn(move || follow_remote(&source));
+        }
+        let status = rex.status().context("running rex do")?;
+        drop(held);
+        anyhow::ensure!(status.success(), "rex do ended: {status}");
+        return Ok(());
+    }
+    held.keep_across_exec()?;
+    let err = rex.exec();
     drop(held);
     Err(err).context("running rex do")
+}
+
+/// Opens and withdraws cases, as the script does with the `cases` CLI.
+pub trait Cases {
+    /// Open a "stuck" case for `worker`; its id, if it opened.
+    fn open(&self, worker: &str, msg: Option<&str>) -> Option<String>;
+    fn withdraw(&self, id: &str);
+}
+
+/// The `cases` CLI on this machine's `PATH`.
+struct CasesCli;
+
+impl Cases for CasesCli {
+    fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+        let out = Command::new("cases")
+            .args(["open", "--json", "--kind", "stuck", "--urgency", "blocking"])
+            .args(["--title", &format!("{worker} is waiting on a prompt")])
+            .args([
+                "--body",
+                msg.filter(|m| !m.is_empty())
+                    .unwrap_or("Blocked with no message."),
+            ])
+            .args(["--worker", worker, "--label", "rex-watch"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+        v["id"].as_str().map(str::to_owned)
+    }
+
+    fn withdraw(&self, id: &str) {
+        let _ = Command::new("cases")
+            .args(["withdraw", id, "--reason", "No longer blocked"])
+            .stdin(Stdio::null())
+            .output();
+    }
+}
+
+#[derive(Default)]
+struct Watched {
+    label: String,
+    /// Whether it carries a rexroster meta record.
+    worker: bool,
+    /// Its root record's state and message, as last seen.
+    root: Option<Record>,
+    /// The case opened while it is blocked.
+    case: Option<String>,
+}
+
+/// The watcher for one remote source: a case for each worker there whose
+/// own record turns `blocked`, withdrawn when it moves on or closes. Only
+/// blocks that `rexroster tag` marked are workers. Like the script, it acts on
+/// changes, not on what it finds blocked when it starts.
+pub struct Notifier<'a> {
+    source: Source,
+    rex: &'a dyn Rex,
+    cases: &'a dyn Cases,
+    blocks: HashMap<String, Watched>,
+}
+
+impl<'a> Notifier<'a> {
+    pub fn new(source: Source, rex: &'a dyn Rex, cases: &'a dyn Cases) -> Self {
+        Self {
+            source,
+            rex,
+            cases,
+            blocks: HashMap::new(),
+        }
+    }
+
+    /// List the blocks: labels for all, and the records of new ones.
+    pub fn refresh(&mut self) -> Result<()> {
+        let list = rex::list_blocks(self.rex, &self.source.session)?;
+        self.blocks.retain(|id, w| {
+            let keep = list.iter().any(|b| &b.id == id);
+            if !keep && let Some(case) = w.case.take() {
+                self.cases.withdraw(&case);
+            }
+            keep
+        });
+        for info in list {
+            let known = self.blocks.contains_key(&info.id);
+            let w = self.blocks.entry(info.id.clone()).or_default();
+            w.label = info.label;
+            if known {
+                continue;
+            }
+            let Ok(status) = self
+                .rex
+                .block_call(&self.source.session, &info.id, "program_status")
+            else {
+                continue;
+            };
+            for r in status["records"].as_array().into_iter().flatten() {
+                let id = r["id"].as_str().unwrap_or_default();
+                match Record::from_json(r) {
+                    Some(rec) if id == "meta" => w.worker |= rec.app == "rexlead",
+                    Some(rec) if id.is_empty() => w.root = Some(rec),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn name(&self, label: &str) -> String {
+        format!("{}/{label}", self.source.name())
+    }
+
+    pub fn apply(&mut self, event: Event) {
+        match event {
+            Event::BlockCreated(_) | Event::BlockChanged(_) => {
+                let _ = self.refresh();
+            }
+            Event::BlockClosed(block) => {
+                if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
+                    self.cases.withdraw(&case);
+                }
+            }
+            Event::Status { block, id, record } => {
+                let w = self.blocks.entry(block).or_default();
+                if id == "meta" {
+                    w.worker |= record.app == "rexlead";
+                } else if id.is_empty() {
+                    w.root = Some(record);
+                }
+                self.settle_all();
+            }
+            Event::StatusRemoved { block, ids } => {
+                if ids.iter().any(String::is_empty)
+                    && let Some(w) = self.blocks.get_mut(&block)
+                {
+                    w.root = None;
+                }
+                self.settle_all();
+            }
+            Event::ViewChanged | Event::SessionLabel(_) => {}
+        }
+    }
+
+    /// Open a case for each blocked worker without one, and withdraw the
+    /// cases of workers no longer blocked.
+    fn settle_all(&mut self) {
+        let ids: Vec<String> = self.blocks.keys().cloned().collect();
+        for id in ids {
+            let w = &self.blocks[&id];
+            let blocked = w.worker && w.root.as_ref().is_some_and(|r| r.state == "blocked");
+            match (&w.case, blocked) {
+                (None, true) => {
+                    let name = self.name(&w.label);
+                    let msg = w.root.as_ref().and_then(|r| r.msg.clone());
+                    let case = self.cases.open(&name, msg.as_deref());
+                    // A case that didn't open is tried again on the next change.
+                    self.blocks.get_mut(&id).expect("listed").case = case;
+                }
+                (Some(case), false) => {
+                    self.cases.withdraw(case);
+                    self.blocks.get_mut(&id).expect("listed").case = None;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Follow one remote source for good, reconnecting every [`RETRY_SECS`]
+/// when its stream ends or can't start.
+fn follow_remote(source: &Source) {
+    let cli = source.cli();
+    let mut notifier = Notifier::new(source.clone(), &cli, &CasesCli);
+    loop {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut child) = events::spawn(&cli, &source.session, tx, |e| e) {
+            if notifier.refresh().is_ok() {
+                while let Ok(Some(event)) = rx.recv() {
+                    notifier.apply(event);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        std::thread::sleep(Duration::from_secs(RETRY_SECS));
+    }
 }
 
 /// Start `<exe> watch` in its own session with no terminal, unless a watcher
@@ -117,6 +326,74 @@ mod tests {
         assert!(lock_path_in(d, "").starts_with("/run/x"));
     }
 
+    #[derive(Default)]
+    struct FakeCases {
+        log: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Cases for FakeCases {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+            let mut log = self.log.borrow_mut();
+            log.push(format!("open {worker}: {}", msg.unwrap_or_default()));
+            Some(format!("case-{}", log.len()))
+        }
+
+        fn withdraw(&self, id: &str) {
+            self.log.borrow_mut().push(format!("withdraw {id}"));
+        }
+    }
+
+    fn root(block: &str, state: &str) -> Event {
+        Event::Status {
+            block: block.into(),
+            id: String::new(),
+            record: Record {
+                app: "claude-code".into(),
+                state: state.into(),
+                msg: Some("Allow push?".into()),
+                updated_at: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_remote_worker_gets_a_case_while_blocked() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [
+                {"block_id": "block:w", "label": "docs", "placement": "detached"},
+                {"block_id": "block:sh", "label": "shell", "placement": "placed"},
+            ]}),
+        );
+        rex.on(
+            "block:w program_status",
+            json!({"records": [{"id": "meta", "app": "rexlead", "state": "idle", "msg": "{}"}]}),
+        );
+        let cases = FakeCases::default();
+        let source = Source::parse("bert:session:away").unwrap();
+        let mut n = Notifier::new(source, &rex, &cases);
+        n.refresh().unwrap();
+        n.apply(root("block:w", "blocked"));
+        // A block rexroster didn't tag is not a worker.
+        n.apply(root("block:sh", "blocked"));
+        n.apply(root("block:w", "blocked"));
+        n.apply(root("block:w", "working"));
+        n.apply(root("block:w", "blocked"));
+        n.apply(Event::BlockClosed("block:w".into()));
+        assert_eq!(
+            *cases.log.borrow(),
+            [
+                "open bert/docs: Allow push?",
+                "withdraw case-1",
+                "open bert/docs: Allow push?",
+                "withdraw case-3",
+            ]
+        );
+    }
+
     #[test]
     fn run_exits_quietly_when_a_watcher_holds_the_lock() {
         let dir = lock::temp_dir("watch-run");
@@ -124,7 +401,7 @@ mod tests {
         let _held = Lock::try_acquire(&path).unwrap().unwrap();
         // The command would fail if it ran; it must not run.
         let rex = Command::new("/nonexistent/rex");
-        run(rex, Notify::None, &path).unwrap();
+        run(rex, Notify::None, &[], &path).unwrap();
         assert!(!start(Path::new("/nonexistent/rexroster"), &path).unwrap());
     }
 

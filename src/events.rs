@@ -103,10 +103,16 @@ fn block_event(block: String, payload: &Value) -> Option<Event> {
     }
 }
 
-/// Start `rex events` and send each parsed event, then `None` when the stream ends.
-pub fn spawn<T>(cli: &rex::Cli, session: &str, tx: Sender<T>) -> Result<Child>
+/// Start `rex events` and send each parsed event through `wrap`, then `None`
+/// when the stream ends.
+pub fn spawn<T>(
+    cli: &rex::Cli,
+    session: &str,
+    tx: Sender<T>,
+    wrap: impl Fn(Option<Event>) -> T + Send + 'static,
+) -> Result<Child>
 where
-    T: From<Option<Event>> + Send + 'static,
+    T: Send + 'static,
 {
     let mut child = cli
         .command()
@@ -121,12 +127,12 @@ where
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             if let Some(event) = parse(&line)
-                && tx.send(Some(event).into()).is_err()
+                && tx.send(wrap(Some(event))).is_err()
             {
                 return;
             }
         }
-        let _ = tx.send(None.into());
+        let _ = tx.send(wrap(None));
     });
     Ok(child)
 }

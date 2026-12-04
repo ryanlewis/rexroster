@@ -1,0 +1,140 @@
+//! One source's view of the lead's workers, for the roster and `events`:
+//! the model fed by that source's event stream, and the stream's health.
+//!
+//! The lead's own session is the first feed. A stream of any other feed that
+//! ends is reconnected every [`RETRY_SECS`]; its workers stay as they were
+//! last seen until then, so they are neither dropped nor taken for closed.
+
+use std::collections::HashMap;
+use std::process::Child;
+use std::sync::mpsc::Sender;
+
+use anyhow::Result;
+
+use crate::events::{self, Event};
+use crate::model::{Model, Row};
+use crate::rex::Rex;
+use crate::source::Source;
+
+/// How long to wait between attempts to reconnect a lost source.
+pub const RETRY_SECS: u64 = 5;
+
+/// A message from a feed's event stream: the feed's index, the stream's
+/// generation, and the event, or `None` when the stream ended.
+pub type Message = (usize, u64, Option<Event>);
+
+/// Starts a feed's event stream: called with the feed's index, its source and
+/// the new stream's generation.
+pub type Connect<'c> = dyn FnMut(usize, &Source, u64) -> Result<()> + 'c;
+
+pub struct Feed<'a> {
+    pub source: Source,
+    pub rex: &'a dyn Rex,
+    pub model: Model,
+    /// Bumped on each connect, so a stopped stream's last messages are
+    /// told apart from the new one's.
+    pub generation: u64,
+    /// Whether the event stream is up.
+    pub live: bool,
+    /// When to try to reconnect, in Unix seconds, while it is down.
+    pub retry_at: u64,
+}
+
+impl<'a> Feed<'a> {
+    pub fn new(source: Source, rex: &'a dyn Rex, model: Model) -> Self {
+        Self {
+            source,
+            rex,
+            model,
+            generation: 0,
+            live: false,
+            retry_at: 0,
+        }
+    }
+
+    /// Start a new event stream and list the blocks. Subscribes first, so
+    /// nothing falls between them. On failure the next try is due in
+    /// [`RETRY_SECS`].
+    pub fn connect(&mut self, index: usize, connect: &mut Connect, now: u64) -> Result<()> {
+        self.generation += 1;
+        let res = connect(index, &self.source, self.generation)
+            .and_then(|()| self.model.refresh(self.rex, &self.source.session, now));
+        self.live = res.is_ok();
+        if res.is_err() {
+            self.retry_at = now + RETRY_SECS;
+        }
+        res
+    }
+
+    /// Whether `generation` is the current stream's.
+    pub fn current(&self, generation: u64) -> bool {
+        self.live && generation == self.generation
+    }
+
+    /// The stream ended: try again from `now`.
+    pub fn lost(&mut self, now: u64) {
+        self.live = false;
+        self.retry_at = now;
+    }
+
+    /// Whether a reconnect is due.
+    pub fn due(&self, now: u64) -> bool {
+        !self.live && now >= self.retry_at
+    }
+
+    /// The rows, marked with the source's name unless it is the lead's own
+    /// session (the first feed).
+    pub fn rows(&self, now: u64, home: bool) -> Vec<Row> {
+        let mut rows = self.model.rows(now);
+        if !home {
+            for r in &mut rows {
+                r.host = Some(self.source.name().to_owned());
+            }
+        }
+        rows
+    }
+}
+
+/// The real event streams, one `rex events` per feed, all sending to one
+/// channel. A connect stops the feed's last stream first.
+pub struct Streams<T: Send + 'static> {
+    tx: Sender<T>,
+    wrap: fn(Message) -> T,
+    children: HashMap<usize, Child>,
+}
+
+impl<T: Send + 'static> Streams<T> {
+    pub fn new(tx: Sender<T>, wrap: fn(Message) -> T) -> Self {
+        Self {
+            tx,
+            wrap,
+            children: HashMap::new(),
+        }
+    }
+
+    pub fn connect(&mut self, index: usize, source: &Source, generation: u64) -> Result<()> {
+        self.stop(index);
+        let wrap = self.wrap;
+        let child = events::spawn(&source.cli(), &source.session, self.tx.clone(), move |e| {
+            wrap((index, generation, e))
+        })?;
+        self.children.insert(index, child);
+        Ok(())
+    }
+
+    fn stop(&mut self, index: usize) {
+        if let Some(mut child) = self.children.remove(&index) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for Streams<T> {
+    fn drop(&mut self) {
+        let all: Vec<usize> = self.children.keys().copied().collect();
+        for index in all {
+            self.stop(index);
+        }
+    }
+}

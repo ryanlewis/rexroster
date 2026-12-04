@@ -190,6 +190,9 @@ pub struct Row {
     pub msg: String,
     /// The task from the meta record.
     pub task: Option<String>,
+    /// The source the worker runs in, for a worker outside the lead's own
+    /// session: see [`crate::source::Source::name`].
+    pub host: Option<String>,
 }
 
 /// What the model needs fetched after an event.
@@ -381,6 +384,7 @@ impl Model {
                         }
                     },
                     task,
+                    host: None,
                 }
             })
             .collect()
@@ -394,6 +398,16 @@ impl Model {
             .into_iter()
             .filter(|id| self.blocks.get(id).is_some_and(|b| self.is_ours(b)))
             .collect()
+    }
+
+    /// Whether a refresh has listed the blocks yet.
+    pub fn listed(&self) -> bool {
+        self.listed
+    }
+
+    /// Whether `block` is one of our workers.
+    pub fn holds(&self, block: &str) -> bool {
+        self.blocks.get(block).is_some_and(|b| self.is_ours(b))
     }
 
     pub fn is_shown(&self, block: &str) -> bool {
@@ -741,6 +755,7 @@ mod tests {
                 age: Some(10),
                 msg: "Reading".into(),
                 task: Some("t".into()),
+                host: None,
             }]
         );
         // The lead is never asked for its status.
