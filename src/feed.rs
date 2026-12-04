@@ -52,13 +52,14 @@ impl<'a> Feed<'a> {
         }
     }
 
-    /// Start a new event stream and list the blocks. Subscribes first, so
-    /// nothing falls between them. On failure the next try is due in
+    /// Start a new event stream and read every block's records afresh, as
+    /// changes while no stream ran were missed. Subscribes first, so nothing
+    /// falls between them. On failure the next try is due in
     /// [`RETRY_SECS`].
     pub fn connect(&mut self, index: usize, connect: &mut Connect, now: u64) -> Result<()> {
         self.generation += 1;
         let res = connect(index, &self.source, self.generation)
-            .and_then(|()| self.model.refresh(self.rex, &self.source.session, now));
+            .and_then(|()| self.model.resync(self.rex, &self.source.session, now));
         self.live = res.is_ok();
         if res.is_err() {
             self.retry_at = now + RETRY_SECS;

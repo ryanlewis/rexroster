@@ -236,7 +236,8 @@ rexroster events "$REX_BLOCK" --reports <dir> --source <host>:<session id>
 - An empty host, as in `:session:…`, is another session on your own server.
 - Read or close such a worker with `rex -S <host> …` and its session id, not
   `$REX_SESSION`.
-- `--source` also works on `rexroster open` and the roster, which then list
+- `--source` also works on `rexroster open` (a roster already open keeps the
+  sources it started with) and the roster, which then list
   those workers with a column naming their host; they can't be shown in your
   tab. The user can set `sources = ["<host>:<session id>", …]` in the config
   file instead; `--source` replaces that list.

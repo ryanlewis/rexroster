@@ -164,7 +164,11 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Some(Command::Events { lead, reports, .. }) => {
-            let file = config::load_sources(config::path().as_deref())?;
+            let (file, warning) = events_sources(&flagged, config::path().as_deref());
+            if let Some(warning) = warning {
+                // On stdout, where the lead's monitor reads it.
+                println!("{warning}");
+            }
             let sources = source::extra(&session, &flagged, &file);
             follow::run(&session, lead, reports, sources)
         }
@@ -191,6 +195,27 @@ fn run(cli: Cli) -> Result<()> {
 
 /// Start the watcher in the background when the config wants one. A failure
 /// is a warning: the roster and the worker don't depend on it.
+/// The config file's sources for `events`, unless `--source` flags replace
+/// them. A config file `events` can't read is no reason to stop following
+/// the lead's own workers: it gives a warning line and no sources.
+fn events_sources(
+    flagged: &[source::Source],
+    path: Option<&Path>,
+) -> (Vec<source::Source>, Option<String>) {
+    if !flagged.is_empty() {
+        return (Vec::new(), None);
+    }
+    match config::load_sources(path) {
+        Ok(sources) => (sources, None),
+        Err(err) => (
+            Vec::new(),
+            Some(format!(
+                "rexroster events: following no sources from the config: {err:#}"
+            )),
+        ),
+    }
+}
+
 /// `args` are passed on to `watch`: `open`'s `--source` flags.
 fn start_watcher(exe: &std::path::Path, args: &[String]) {
     let opts = match config::load_strict(config::path().as_deref()) {
@@ -212,6 +237,28 @@ fn start_watcher(exe: &std::path::Path, args: &[String]) {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn events_survives_a_bad_config_file() {
+        let dir = std::env::temp_dir().join(format!("rexroster-main-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        std::fs::write(&file, "view = \n").unwrap();
+        let (sources, warning) = events_sources(&[], Some(&file));
+        assert!(sources.is_empty());
+        let warning = warning.unwrap();
+        assert!(
+            warning.starts_with("rexroster events: following no sources from the config: "),
+            "{warning}"
+        );
+        assert!(!warning.contains('\n'), "{warning}");
+        // With --source, the file isn't read at all.
+        let flags = [source::Source::parse("bert:session:1").unwrap()];
+        assert_eq!(events_sources(&flags, Some(&file)), (Vec::new(), None));
+        std::fs::write(&file, "sources = [\"bert:session:1\"]\n").unwrap();
+        assert_eq!(events_sources(&[], Some(&file)).0, flags);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn agent_guide_is_not_empty() {

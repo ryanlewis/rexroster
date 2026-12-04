@@ -291,6 +291,17 @@ impl Model {
     /// Bring labels and placement up to date from `session.list_blocks`, and
     /// fetch the status records of blocks not seen before.
     pub fn refresh(&mut self, rex: &dyn Rex, session: &str, now: u64) -> Result<()> {
+        self.list(rex, session, now, false)
+    }
+
+    /// [`Model::refresh`], fetching every block's records afresh and
+    /// replacing those it had: for a new event stream, after one that ended,
+    /// when the changes in between were missed.
+    pub fn resync(&mut self, rex: &dyn Rex, session: &str, now: u64) -> Result<()> {
+        self.list(rex, session, now, true)
+    }
+
+    fn list(&mut self, rex: &dyn Rex, session: &str, now: u64, all: bool) -> Result<()> {
         let list = rex::list_blocks(rex, session)?;
         let mut fresh = Vec::new();
         self.blocks.retain(|id, _| list.iter().any(|b| &b.id == id));
@@ -306,7 +317,7 @@ impl Model {
             if !known && self.listed {
                 block.created.get_or_insert(now);
             }
-            if !block.fetched {
+            if !block.fetched || all {
                 block.fetched = true;
                 fresh.push(info.id.clone());
             }
@@ -319,11 +330,31 @@ impl Model {
                 continue;
             };
             let block = self.blocks.get_mut(&id).expect("inserted above");
-            for r in status["records"].as_array().into_iter().flatten() {
-                let rid = r["id"].as_str().unwrap_or_default().to_owned();
-                // An event may already have brought a newer record.
-                if let Some(record) = Record::from_json(r)
-                    && !block.records.contains_key(&rid)
+            let records: Vec<(String, Record)> = status["records"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| {
+                    let rid = r["id"].as_str().unwrap_or_default().to_owned();
+                    Some((rid, Record::from_json(r)?))
+                })
+                .collect();
+            if all {
+                let gone: Vec<String> = block
+                    .records
+                    .keys()
+                    .filter(|k| !records.iter().any(|(rid, _)| rid == *k))
+                    .cloned()
+                    .collect();
+                for rid in gone {
+                    block.remove_record(&rid, now);
+                }
+            }
+            for (rid, record) in records {
+                // Unless resyncing, an event may already have brought a
+                // newer record.
+                if (all && block.records.get(&rid) != Some(&record))
+                    || !block.records.contains_key(&rid)
                 {
                     block.set_record(rid, record, now);
                 }

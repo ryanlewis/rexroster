@@ -16,6 +16,32 @@ pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 /// there, so a host that hangs holds up its caller only this long.
 const REMOTE_TIMEOUT: &str = "5s";
 
+/// Make `cmd`'s process end with this one, on Linux: it gets SIGTERM when
+/// the thread that starts it goes (so start it from one that lasts), and it
+/// doesn't start at all if this process is already gone. Elsewhere nothing.
+pub fn die_with_parent(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+        // SAFETY: prctl and getppid are async-signal-safe, as pre_exec needs.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent may have gone before the line above ran.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::other("its parent has gone"));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
 /// One-off requests to the Rex server.
 pub trait Rex {
     /// `rex api call <method> <params>`.

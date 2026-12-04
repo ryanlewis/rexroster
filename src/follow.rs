@@ -935,6 +935,30 @@ mod tests {
         }
 
         #[test]
+        fn a_reconnect_reports_what_changed_while_down() {
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            let mut ok = |_: usize, _: &Source, _: u64| Ok(());
+            f.start(&mut ok, 10).unwrap();
+            f.message((1, 1, None), 11).unwrap();
+            let meta = json!({"lead": LEAD, "task": "t"}).to_string();
+            bert.on(
+                "block:b program_status",
+                json!({"records": [
+                    {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+                    {"app": "claude-code", "state": "blocked", "msg": "Allow push?"},
+                ]}),
+            );
+            assert_eq!(
+                f.tick(&mut ok, 11 + RETRY_SECS),
+                [
+                    "rexroster events: bert: reconnected",
+                    "bert/docs blocked: Allow push?"
+                ]
+            );
+        }
+
+        #[test]
         fn a_source_that_cant_connect_at_start_is_reported() {
             let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
             bert.fail("session.list_blocks");

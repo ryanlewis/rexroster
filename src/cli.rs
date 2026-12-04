@@ -129,7 +129,8 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Open the roster in a floating layer in the lead's tab, unless one is already open.
+    /// Open the roster in a floating layer in the lead's tab, unless one is
+    /// already open. A roster already open keeps its own sources.
     Open {
         /// The lead's block id.
         lead: String,

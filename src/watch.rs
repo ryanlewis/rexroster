@@ -80,21 +80,21 @@ pub fn run(mut rex: Command, notify: Notify, remotes: &[Source], lock: &Path) ->
                 if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
-                // And on Linux it ends with this process.
-                #[cfg(target_os = "linux")]
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
                 Ok(())
             });
         }
+        // And on Linux it ends with this process.
+        rex::die_with_parent(&mut rex);
         let mut child = rex.spawn().context("running rex do")?;
         // Started after the child, so no process of theirs inherits the lock.
+        let streams = Streams::default();
         for source in remotes {
-            let source = source.clone();
-            std::thread::spawn(move || follow_remote(&source));
+            let (source, streams) = (source.clone(), streams.clone());
+            std::thread::spawn(move || follow_remote(&source, &streams));
         }
         let status = child.wait().context("running rex do")?;
+        // Where a stream doesn't end with this process, end it now.
+        streams.kill_all();
         drop(held);
         anyhow::ensure!(status.success(), "rex do ended: {status}");
         return Ok(());
@@ -103,6 +103,34 @@ pub fn run(mut rex: Command, notify: Notify, remotes: &[Source], lock: &Path) ->
     let err = rex.exec();
     drop(held);
     Err(err).context("running rex do")
+}
+
+/// The pids of the remote sources' `rex events` processes, to end when the
+/// watcher does. A listed pid is not yet reaped, so it is still that process.
+#[derive(Clone, Default)]
+struct Streams(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+
+impl Streams {
+    fn add(&self, pid: u32) {
+        if let Ok(mut pids) = self.0.lock() {
+            pids.push(pid);
+        }
+    }
+
+    fn remove(&self, pid: u32) {
+        if let Ok(mut pids) = self.0.lock() {
+            pids.retain(|p| *p != pid);
+        }
+    }
+
+    fn kill_all(&self) {
+        if let Ok(pids) = self.0.lock() {
+            for pid in pids.iter().filter_map(|p| libc::pid_t::try_from(*p).ok()) {
+                // SAFETY: kill has no memory effects; the pid is our unreaped child.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+    }
 }
 
 /// Opens and withdraws cases, as the script does with the `cases` CLI.
@@ -279,18 +307,22 @@ impl<'a> Notifier<'a> {
 
 /// Follow one remote source for good, reconnecting every [`RETRY_SECS`]
 /// when its stream ends or can't start.
-fn follow_remote(source: &Source) {
+fn follow_remote(source: &Source, streams: &Streams) {
     let cli = source.cli();
     let mut notifier = Notifier::new(source.clone(), &cli, &CasesCli);
     loop {
         let (tx, rx) = mpsc::channel();
         if let Ok(mut child) = events::spawn(&cli, &source.session, tx, |e| e) {
+            streams.add(child.id());
             if notifier.refresh(true).is_ok() {
                 while let Ok(Some(event)) = rx.recv() {
                     notifier.apply(event);
                 }
             }
             let _ = child.kill();
+            // Out of the list before it is reaped, so its pid can't be reused
+            // while listed.
+            streams.remove(child.id());
             let _ = child.wait();
         }
         std::thread::sleep(Duration::from_secs(RETRY_SECS));

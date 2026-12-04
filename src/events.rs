@@ -114,14 +114,14 @@ pub fn spawn<T>(
 where
     T: Send + 'static,
 {
-    let mut child = cli
-        .command()
-        .args(["events", "-s", session, "--json"])
+    let mut cmd = cli.command();
+    cmd.args(["events", "-s", session, "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("starting rex events")?;
+        .stderr(Stdio::null());
+    // A stream on a quiet session would otherwise outlive a killed caller.
+    rex::die_with_parent(&mut cmd);
+    let mut child = cmd.spawn().context("starting rex events")?;
     let stdout = child.stdout.take().context("rex events has no stdout")?;
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {

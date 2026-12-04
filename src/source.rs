@@ -44,7 +44,7 @@ impl Source {
                 None => bail!("source {s:?}: expected <host>:<session_id>"),
             },
         };
-        if session.is_empty() {
+        if session.is_empty() || session == "session:" {
             bail!("source {s:?}: no session id after the host");
         }
         Ok(Self {
@@ -132,6 +132,7 @@ mod tests {
         assert!(Source::parse("bert").is_err());
         assert!(Source::parse("bert:").is_err());
         assert!(Source::parse("session:01a2").is_err());
+        assert!(Source::parse("bert:session:").is_err());
     }
 
     #[test]
