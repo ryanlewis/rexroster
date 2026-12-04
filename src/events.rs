@@ -103,30 +103,36 @@ fn block_event(block: String, payload: &Value) -> Option<Event> {
     }
 }
 
-/// Start `rex events` and send each parsed event, then `None` when the stream ends.
-pub fn spawn<T>(cli: &rex::Cli, session: &str, tx: Sender<T>) -> Result<Child>
+/// Start `rex events` and send each parsed event through `wrap`, then `None`
+/// when the stream ends.
+pub fn spawn<T>(
+    cli: &rex::Cli,
+    session: &str,
+    tx: Sender<T>,
+    wrap: impl Fn(Option<Event>) -> T + Send + 'static,
+) -> Result<Child>
 where
-    T: From<Option<Event>> + Send + 'static,
+    T: Send + 'static,
 {
-    let mut child = cli
-        .command()
-        .args(["events", "-s", session, "--json"])
+    let mut cmd = cli.command();
+    cmd.args(["events", "-s", session, "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("starting rex events")?;
+        .stderr(Stdio::null());
+    // A stream on a quiet session would otherwise outlive a killed caller.
+    rex::die_with_parent(&mut cmd);
+    let mut child = cmd.spawn().context("starting rex events")?;
     let stdout = child.stdout.take().context("rex events has no stdout")?;
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             if let Some(event) = parse(&line)
-                && tx.send(Some(event).into()).is_err()
+                && tx.send(wrap(Some(event))).is_err()
             {
                 return;
             }
         }
-        let _ = tx.send(None.into());
+        let _ = tx.send(wrap(None));
     });
     Ok(child)
 }

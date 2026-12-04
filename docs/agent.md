@@ -207,6 +207,47 @@ ESC ] 7501 ; state=idle:id=meta:app=rexlead:msg=<base64 of {"lead":"<lead block 
 Rex drops idle records when a shell prints a new prompt, so the record must
 come from the program that runs in the block, not from a shell before it.
 
+## Workers on another Rex server
+
+Your workers can run on another Rex server. `rex -S <host>` reaches it; start
+the worker there with `rexroster tag` naming your own block id (`spawn` only
+starts local workers). Give absolute paths as they are on that host:
+
+```sh
+rex -S <host> run -s <their session> --focus=false --shell=none -- \
+  <rexroster on that host> tag "$REX_BLOCK" --task '<the task>' -- <command on that host> <args...>
+```
+
+It prints the new block id.
+
+Then follow that session as a source, `<host>:<session id>`:
+
+```sh
+rexroster events "$REX_BLOCK" --reports <dir> --source <host>:<session id>
+```
+
+- Lines about those workers name them `<host>/<name>`, for example
+  `bert/fix-login done`. Every source merges into one stream.
+- A source's stream that ends prints
+  `rexroster events: <host>: the rex event stream ended, reconnecting`, and
+  `rexroster events: <host>: reconnected` once it is back. Its workers are
+  kept meanwhile. Only your own server's stream ending stops the command.
+- It exits once no source has workers left.
+- An empty host, as in `:session:…`, is another session on your own server.
+- Read or close such a worker with `rex -S <host> …` and its session id, not
+  `$REX_SESSION`.
+- `--source` also works on `rexroster open` (a roster already open keeps the
+  sources it started with) and the roster, which then list
+  those workers with a column naming their host; they can't be shown in your
+  tab. The user can set `sources = ["<host>:<session id>", …]` in the config
+  file instead; `--source` replaces that list.
+- The watcher can't float those workers. With `notify = "cases"` it opens a
+  case when one turns blocked; otherwise read its screen yourself when a
+  `blocked` line comes.
+- A report the worker writes lands on its own machine, so `--reports` finds it
+  only if it is copied into `<dir>`, named by its label without the host.
+  Keep labels unique across sources.
+
 ## Traps
 
 - Closing a shown worker's pane ends the worker. Hide it with

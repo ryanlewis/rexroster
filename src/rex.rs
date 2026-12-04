@@ -12,6 +12,36 @@ use serde_json::{Value, json};
 
 pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 
+/// How long `rex` may take to reach another server, or to answer a request
+/// there, so a host that hangs holds up its caller only this long.
+const REMOTE_TIMEOUT: &str = "5s";
+
+/// Make `cmd`'s process end with this one, on Linux: it gets SIGTERM when
+/// the thread that starts it goes (so start it from one that lasts), and it
+/// doesn't start at all if this process is already gone. Elsewhere nothing.
+pub fn die_with_parent(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+        // SAFETY: prctl and getppid are async-signal-safe, as pre_exec needs.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The parent may have gone before the line above ran.
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::other("its parent has gone"));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
 /// One-off requests to the Rex server.
 pub trait Rex {
     /// `rex api call <method> <params>`.
@@ -20,9 +50,11 @@ pub trait Rex {
     fn block_call(&self, session: &str, block: &str, method: &str) -> Result<Value>;
 }
 
-/// The real `rex` CLI.
+/// The real `rex` CLI, on the default Rex server or, with a server, on that
+/// one: every command then starts `rex -S <server>`.
 pub struct Cli {
     bin: PathBuf,
+    server: Option<String>,
 }
 
 impl Cli {
@@ -32,11 +64,21 @@ impl Cli {
             .map(|dir| PathBuf::from(dir).join("rex"))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("rex"));
-        Self { bin }
+        Self { bin, server: None }
+    }
+
+    /// The same CLI on `server`, a host's label or a server address; `None`
+    /// is the default server.
+    pub fn on(self, server: Option<String>) -> Self {
+        Self { server, ..self }
     }
 
     pub fn command(&self) -> Command {
-        Command::new(&self.bin)
+        let mut cmd = Command::new(&self.bin);
+        if let Some(server) = &self.server {
+            cmd.args(["-S", server, "--timeout", REMOTE_TIMEOUT]);
+        }
+        cmd
     }
 
     fn run(&self, args: &[&str]) -> Result<Value> {
@@ -387,6 +429,21 @@ mod tests {
         assert_eq!(drawn_rows(&fresh), None);
         let drawn = json!({"columns": 187, "rows": 62, "desired": [{"rows": 62}]});
         assert_eq!(drawn_rows(&drawn), Some(62));
+    }
+
+    #[test]
+    fn a_server_comes_first_on_every_command() {
+        let args = |cli: &Cli| {
+            let cmd = cli.command();
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(args(&Cli::new()).is_empty());
+        assert_eq!(
+            args(&Cli::new().on(Some("bert".into()))),
+            ["-S", "bert", "--timeout", REMOTE_TIMEOUT]
+        );
     }
 
     #[test]
