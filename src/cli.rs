@@ -109,8 +109,11 @@ impl Cli {
     pub fn subcommand_sources(&self) -> anyhow::Result<Vec<Source>> {
         let own = match &self.command {
             None => return Ok(self.sources.list.clone()),
-            Some(Command::Open { sources, .. } | Command::Events { sources, .. }) => sources,
-            Some(Command::Watch { sources }) => sources,
+            Some(
+                Command::Open { sources, .. }
+                | Command::Events { sources, .. }
+                | Command::Watch { sources },
+            ) => sources,
             Some(_) if !self.sources.list.is_empty() => {
                 anyhow::bail!("--source only applies to the roster, open, events and watch")
             }

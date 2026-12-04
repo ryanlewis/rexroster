@@ -427,23 +427,13 @@ impl App<'_> {
     /// An event from another source. Its session's renames are not ours to
     /// revert. A stream that ends is said on the footer and retried.
     fn on_feed(&mut self, (i, generation, event): Message) {
-        let Some(feed) = self.remotes.get_mut(i).filter(|f| f.current(generation)) else {
-            return;
-        };
-        match event {
-            Some(Event::SessionLabel(_)) => {}
-            Some(event) => {
-                if feed.model.apply(event, now()).blocks {
-                    let _ = feed.model.refresh(feed.rex, &feed.source.session, now());
-                }
-            }
-            None => {
-                feed.lost(now());
-                self.error = Some(format!(
-                    "{}: rex event stream ended; reconnecting",
-                    feed.source.name()
-                ));
-            }
+        if let Some(feed) = self.remotes.get_mut(i)
+            && feed.take(generation, event, now())
+        {
+            self.error = Some(format!(
+                "{}: rex event stream ended; reconnecting",
+                feed.source.name()
+            ));
         }
     }
 

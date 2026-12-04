@@ -153,7 +153,13 @@ impl Options {
 }
 
 /// Parse the file's text. Missing keys are defaults; unknown keys are ignored.
+#[cfg(test)]
 pub fn parse(text: &str) -> Result<Options> {
+    parse_with_sources(text).map(|(opts, _)| opts)
+}
+
+/// [`parse`], with the `sources` list.
+fn parse_with_sources(text: &str) -> Result<(Options, Vec<Source>)> {
     let doc = parse_doc(text)?;
     let mut opts = Options::default();
     if let Some(item) = doc.get("border") {
@@ -176,8 +182,8 @@ pub fn parse(text: &str) -> Result<Options> {
         opts.notify = parse_name(s)
             .with_context(|| format!("notify must be \"none\" or \"cases\", not {item}"))?;
     }
-    sources_in(&doc)?;
-    Ok(opts)
+    let sources = sources_in(&doc)?;
+    Ok((opts, sources))
 }
 
 fn parse_doc(text: &str) -> Result<DocumentMut> {
@@ -204,22 +210,6 @@ fn sources_in(doc: &DocumentMut) -> Result<Vec<Source>> {
         .collect()
 }
 
-/// The config file's `sources`. A missing file has none; an unreadable or
-/// malformed one is an error.
-pub fn load_sources(path: Option<&Path>) -> Result<Vec<Source>> {
-    let Some(path) = path else {
-        return Ok(Vec::new());
-    };
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("config {}", path.display())),
-    };
-    parse_doc(&text)
-        .and_then(|doc| sources_in(&doc))
-        .with_context(|| format!("config {}", path.display()))
-}
-
 /// The config file's path, if a config directory can be found.
 pub fn path() -> Option<PathBuf> {
     path_from(
@@ -238,19 +228,29 @@ fn path_from(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) 
 
 /// Load the options. A missing file gives the defaults with no error; an
 /// unreadable or malformed one gives the defaults and a one-line error.
+#[cfg(test)]
 pub fn load(path: Option<&Path>) -> (Options, Option<String>) {
+    let (opts, _, err) = load_with_sources(path);
+    (opts, err)
+}
+
+/// [`load`], with the `sources` list, which is empty when the file is.
+pub fn load_with_sources(path: Option<&Path>) -> (Options, Vec<Source>, Option<String>) {
     let Some(path) = path else {
-        return (Options::default(), None);
+        return (Options::default(), Vec::new(), None);
     };
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Options::default(), None),
-        Err(e) => return (Options::default(), Some(format!("config: {e}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Options::default(), Vec::new(), None);
+        }
+        Err(e) => return (Options::default(), Vec::new(), Some(format!("config: {e}"))),
     };
-    match parse(&text) {
-        Ok(opts) => (opts, None),
+    match parse_with_sources(&text) {
+        Ok((opts, sources)) => (opts, sources, None),
         Err(e) => (
             Options::default(),
+            Vec::new(),
             Some(format!("config {}: {e:#}", path.display())),
         ),
     }
@@ -260,9 +260,14 @@ pub fn load(path: Option<&Path>) -> (Options, Option<String>) {
 /// missing file gives the defaults. For the watcher, where falling back to
 /// the defaults could turn on what the file turned off.
 pub fn load_strict(path: Option<&Path>) -> Result<Options> {
-    match load(path) {
-        (opts, None) => Ok(opts),
-        (_, Some(err)) => bail!("{err}"),
+    load_strict_with_sources(path).map(|(opts, _)| opts)
+}
+
+/// [`load_strict`], with the `sources` list.
+pub fn load_strict_with_sources(path: Option<&Path>) -> Result<(Options, Vec<Source>)> {
+    match load_with_sources(path) {
+        (opts, sources, None) => Ok((opts, sources)),
+        (_, _, Some(err)) => bail!("{err}"),
     }
 }
 
@@ -519,15 +524,18 @@ mod tests {
     fn parses_sources() {
         let dir = temp_dir("sources");
         let file = dir.join("config.toml");
-        assert!(load_sources(Some(&file)).unwrap().is_empty());
+        let sources = |f: &Path| load_strict_with_sources(Some(f)).map(|(_, s)| s);
+        assert!(sources(&file).unwrap().is_empty());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             &file,
             "view = \"expanded\"\nsources = [\"bert:session:1\"]\n",
         )
         .unwrap();
-        let sources = load_sources(Some(&file)).unwrap();
-        assert_eq!(sources, [Source::parse("bert:session:1").unwrap()]);
+        assert_eq!(
+            sources(&file).unwrap(),
+            [Source::parse("bert:session:1").unwrap()]
+        );
         assert_eq!(load(Some(&file)).0.view, View::Expanded);
         for bad in [
             "sources = \"bert:session:1\"",
@@ -535,7 +543,7 @@ mod tests {
             "sources = [\"bert\"]",
         ] {
             std::fs::write(&file, bad).unwrap();
-            assert!(load_sources(Some(&file)).is_err(), "{bad}");
+            assert!(sources(&file).is_err(), "{bad}");
             assert!(parse(bad).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&dir).unwrap();

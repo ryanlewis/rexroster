@@ -133,6 +133,17 @@ struct Watched {
     case: Option<String>,
 }
 
+impl Watched {
+    /// Take in a record: the meta record marks a worker; the root is kept.
+    fn record(&mut self, id: &str, record: Record) {
+        if id == "meta" {
+            self.worker |= record.app == "rexlead";
+        } else if id.is_empty() {
+            self.root = Some(record);
+        }
+    }
+}
+
 /// The watcher for one remote source: a case for each worker there whose
 /// own record turns `blocked`, withdrawn when it moves on or closes. Only
 /// blocks that `rexroster tag` marked are workers. Like the script, it acts on
@@ -178,19 +189,12 @@ impl<'a> Notifier<'a> {
                 continue;
             };
             for r in status["records"].as_array().into_iter().flatten() {
-                let id = r["id"].as_str().unwrap_or_default();
-                match Record::from_json(r) {
-                    Some(rec) if id == "meta" => w.worker |= rec.app == "rexlead",
-                    Some(rec) if id.is_empty() => w.root = Some(rec),
-                    _ => {}
+                if let Some(record) = Record::from_json(r) {
+                    w.record(r["id"].as_str().unwrap_or_default(), record);
                 }
             }
         }
         Ok(())
-    }
-
-    fn name(&self, label: &str) -> String {
-        format!("{}/{label}", self.source.name())
     }
 
     pub fn apply(&mut self, event: Event) {
@@ -204,13 +208,11 @@ impl<'a> Notifier<'a> {
                 }
             }
             Event::Status { block, id, record } => {
-                let w = self.blocks.entry(block).or_default();
-                if id == "meta" {
-                    w.worker |= record.app == "rexlead";
-                } else if id.is_empty() {
-                    w.root = Some(record);
-                }
-                self.settle_all();
+                self.blocks
+                    .entry(block.clone())
+                    .or_default()
+                    .record(&id, record);
+                self.settle(&block);
             }
             Event::StatusRemoved { block, ids } => {
                 if ids.iter().any(String::is_empty)
@@ -218,33 +220,32 @@ impl<'a> Notifier<'a> {
                 {
                     w.root = None;
                 }
-                self.settle_all();
+                self.settle(&block);
             }
             Event::ViewChanged | Event::SessionLabel(_) => {}
         }
     }
 
-    /// Open a case for each blocked worker without one, and withdraw the
-    /// cases of workers no longer blocked.
-    fn settle_all(&mut self) {
-        let ids: Vec<String> = self.blocks.keys().cloned().collect();
-        for id in ids {
-            let w = &self.blocks[&id];
-            let blocked = w.worker && w.root.as_ref().is_some_and(|r| r.state == "blocked");
-            match (&w.case, blocked) {
-                (None, true) => {
-                    let name = self.name(&w.label);
-                    let msg = w.root.as_ref().and_then(|r| r.msg.clone());
-                    let case = self.cases.open(&name, msg.as_deref());
-                    // A case that didn't open is tried again on the next change.
-                    self.blocks.get_mut(&id).expect("listed").case = case;
-                }
-                (Some(case), false) => {
-                    self.cases.withdraw(case);
-                    self.blocks.get_mut(&id).expect("listed").case = None;
-                }
-                _ => {}
+    /// Open a case for `block` if it is a worker now blocked without one,
+    /// or withdraw its case if it is no longer blocked.
+    fn settle(&mut self, block: &str) {
+        let name = self.source.name().to_owned();
+        let cases = self.cases;
+        let Some(w) = self.blocks.get_mut(block) else {
+            return;
+        };
+        let blocked = w.worker && w.root.as_ref().is_some_and(|r| r.state == "blocked");
+        match (&w.case, blocked) {
+            (None, true) => {
+                let msg = w.root.as_ref().and_then(|r| r.msg.as_deref());
+                // A case that didn't open is tried again on the next change.
+                w.case = cases.open(&crate::source::qualify(&name, &w.label), msg);
             }
+            (Some(case), false) => {
+                cases.withdraw(case);
+                w.case = None;
+            }
+            _ => {}
         }
     }
 }

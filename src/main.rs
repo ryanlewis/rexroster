@@ -67,8 +67,7 @@ fn run(cli: Cli) -> Result<()> {
     if let Some(Command::Watch { .. }) = cli.command {
         // The watcher hears every session, so it needs no REX_SESSION.
         let path = config::path();
-        let opts = config::load_strict(path.as_deref())?;
-        let file = config::load_sources(path.as_deref())?;
+        let (opts, file) = config::load_strict_with_sources(path.as_deref())?;
         // The local server's sessions are heard already.
         let remote: Vec<_> = source::extra("", &flagged, &file)
             .into_iter()
@@ -91,10 +90,8 @@ fn run(cli: Cli) -> Result<()> {
                 .lead
                 .context("no lead: pass --lead <block-id> or set REXROSTER_LEAD")?;
             let path = config::path();
-            let (file, error) = config::load(path.as_deref());
+            let (file, file_sources, error) = config::load_with_sources(path.as_deref());
             let opts = file.with_flags(display.border, display.view);
-            // A bad file is already in `error`.
-            let file_sources = config::load_sources(path.as_deref()).unwrap_or_default();
             let sources = source::extra(&session, &flagged, &file_sources);
             let pin = cli
                 .pin_file
@@ -166,7 +163,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Some(Command::Events { lead, reports, .. }) => {
-            let file = config::load_sources(config::path().as_deref())?;
+            let (_, file) = config::load_strict_with_sources(config::path().as_deref())?;
             let sources = source::extra(&session, &flagged, &file);
             follow::run(&session, lead, reports, sources)
         }

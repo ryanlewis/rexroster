@@ -21,12 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-#[cfg(test)]
-use crate::feed::RETRY_SECS;
 use crate::feed::{Connect, Feed, Message, Streams};
 use crate::model::{Model, Row};
 use crate::rex;
-use crate::source::Source;
+use crate::source::{self, Source};
 
 /// How long a worker has to stay stopped before its stop is printed: a
 /// worker's root record goes idle for a moment while its subagents start and
@@ -68,7 +66,7 @@ impl Seen {
 
 fn display_name(host: Option<&str>, label: &str) -> String {
     match host {
-        Some(host) => format!("{host}/{label}"),
+        Some(host) => source::qualify(host, label),
         None => label.to_owned(),
     }
 }
@@ -364,25 +362,14 @@ impl<'a> Follow<'a> {
     /// an error; another source's end is a line, and it is retried.
     fn message(&mut self, (i, generation, event): Message, now: u64) -> Result<Vec<String>> {
         let mut out = Vec::new();
-        let Some(feed) = self.feeds.get_mut(i).filter(|f| f.current(generation)) else {
-            return Ok(out);
-        };
-        match event {
-            Some(event) => {
-                if feed.model.apply(event, now).blocks {
-                    // A failed listing leaves the rows as they were; the
-                    // next structural event tries again.
-                    let _ = feed.model.refresh(feed.rex, &feed.source.session, now);
-                }
-            }
-            None if i == 0 => anyhow::bail!("the rex event stream ended"),
-            None => {
-                feed.lost(now);
-                out.push(format!(
-                    "rexroster events: {}: the rex event stream ended, reconnecting",
-                    feed.source.name()
-                ));
-            }
+        if let Some(feed) = self.feeds.get_mut(i)
+            && feed.take(generation, event, now)
+        {
+            anyhow::ensure!(i != 0, "the rex event stream ended");
+            out.push(format!(
+                "rexroster events: {}: the rex event stream ended, reconnecting",
+                feed.source.name()
+            ));
         }
         out.extend(self.diff(now));
         Ok(out)
@@ -391,6 +378,13 @@ impl<'a> Follow<'a> {
     /// A quiet moment: reconnect lost sources that are due, and let held
     /// stops settle.
     fn tick(&mut self, connect: &mut Connect, now: u64) -> Vec<String> {
+        let mut out = self.reconnect(connect, now);
+        out.extend(self.diff(now));
+        out
+    }
+
+    /// Reconnect the lost sources that are due a try.
+    fn reconnect(&mut self, connect: &mut Connect, now: u64) -> Vec<String> {
         let mut out = Vec::new();
         for (i, feed) in self.feeds.iter_mut().enumerate() {
             if feed.due(now) && feed.connect(i, connect, now).is_ok() {
@@ -400,7 +394,6 @@ impl<'a> Follow<'a> {
                 ));
             }
         }
-        out.extend(self.diff(now));
         out
     }
 
@@ -417,14 +410,14 @@ impl<'a> Follow<'a> {
             .iter()
             .skip(1)
             .filter(|f| !f.model.listed())
-            .map(|f| format!("{}/", f.source.name()))
+            .map(|f| source::qualify(f.source.name(), ""))
             .collect();
         let mut rows = Vec::new();
         for (i, feed) in self.feeds.iter().enumerate() {
             for mut row in feed.rows(now, i == 0) {
                 // Block ids need only be unique on their own server.
                 if let Some(host) = &row.host {
-                    row.block = format!("{host}/{}", row.block);
+                    row.block = source::qualify(host, &row.block);
                 }
                 rows.push(row);
             }
@@ -497,7 +490,7 @@ pub fn run(
                 // A source that is due a reconnect gets it even while
                 // others are busy.
                 Ok(mut lines) => {
-                    lines.extend(follow.tick(&mut connect, now()));
+                    lines.extend(follow.reconnect(&mut connect, now()));
                     lines
                 }
                 Err(err) => {
@@ -795,6 +788,7 @@ mod tests {
     mod sources {
         use super::*;
         use crate::events::Event;
+        use crate::feed::RETRY_SECS;
         use crate::model::Record;
         use crate::rex::fake::Fake;
         use serde_json::json;

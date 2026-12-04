@@ -71,6 +71,12 @@ impl fmt::Display for Source {
     }
 }
 
+/// How `id` (a worker's label or block id) in the source named `name` is
+/// named outside it: `<name>/<id>`.
+pub fn qualify(name: &str, id: &str) -> String {
+    format!("{name}/{id}")
+}
+
 /// The sources to follow besides the local session `session`: the ones given
 /// on the command line, or, when none are, the config file's. A source that
 /// is the local session itself, or repeats an earlier one, is left out.

@@ -77,6 +77,30 @@ impl<'a> Feed<'a> {
         self.retry_at = now;
     }
 
+    /// Take one message from the stream of generation `generation`: an
+    /// event goes into the model, with a fresh listing when it needs one;
+    /// the end of the stream marks the feed lost. Returns whether the stream
+    /// ended. Messages from a stopped stream are ignored.
+    pub fn take(&mut self, generation: u64, event: Option<Event>, now: u64) -> bool {
+        if !self.current(generation) {
+            return false;
+        }
+        match event {
+            Some(event) => {
+                // A failed listing leaves the rows as they were; the next
+                // structural event tries again.
+                if self.model.apply(event, now).blocks {
+                    let _ = self.model.refresh(self.rex, &self.source.session, now);
+                }
+                false
+            }
+            None => {
+                self.lost(now);
+                true
+            }
+        }
+    }
+
     /// Whether a reconnect is due.
     pub fn due(&self, now: u64) -> bool {
         !self.live && now >= self.retry_at
