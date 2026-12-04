@@ -42,13 +42,13 @@ Every command except `watch`, `skill` and `lua` reads the session from `$REX_SES
 
 | Command | What it does |
 | --- | --- |
-| `rexroster [--lead <block-id>] [--border none\|rounded] [--view compact\|expanded]` | Runs the roster for a lead. `--lead` defaults to `$REXROSTER_LEAD`. `--border` and `--view` override the config file for this run. |
-| `rexroster open <lead-block-id> [--border …] [--view …]` | Opens the lead's roster in a floating layer at the top right of the lead's pane, without focus, unless a block labelled `roster-<last 6 characters of the lead id>` already exists. Prints the new layer id, or nothing. Exits 0 in both cases. Passes `--border` and `--view` on to the roster. Then starts the watcher, if the config's `watch` is on and no watcher is running. |
+| `rexroster [--lead <block-id>] [--border none\|rounded] [--view compact\|expanded] [--source <host>:<session-id>]…` | Runs the roster for a lead. `--lead` defaults to `$REXROSTER_LEAD`. `--border` and `--view` override the config file for this run. `--source` adds a session to follow (see [Remote sources](#remote-sources)). |
+| `rexroster open <lead-block-id> [--border …] [--view …] [--source …]…` | Opens the lead's roster in a floating layer at the top right of the lead's pane, without focus, unless a block labelled `roster-<last 6 characters of the lead id>` already exists. Prints the new layer id, or nothing. Exits 0 in both cases. Passes `--border`, `--view` and `--source` on to the roster; a roster already open keeps the sources it started with, so close it first to change them. Then starts the watcher, if the config's `watch` is on and no watcher is running. |
 | `rexroster spawn <lead-block-id> <name> [--task <text>] [--cwd <dir>] -- <cmd> [args...]` | Starts a detached block labelled `<name>` that runs `rexroster tag <lead> [--task <text>] -- <cmd...>`, then does what `open` does. Prints `{"block_id":"…","roster_layer_id":"…"}`, where `roster_layer_id` is `null` if the roster was already open. |
 | `rexroster pin <lead-block-id> [<label>]` | Pins the session's name for the lead's run (see [The session name](#the-session-name)). With `<label>`, pins it and renames the session to it; without, pins the current name. Prints the pinned name. |
-| `rexroster events <lead-block-id> [--reports <dir>]` | Prints one line per change in the lead's workers that the lead must act on (ready, stopped, blocked, error, exited, closed), for an agent's background monitor. With `--reports`, a stop carries the first line of the newest `<dir>/<name>#*.md` written during that turn; `<dir>` must be an existing directory, or the command fails at startup. Exits 0 once the lead has no workers left, 1 if the Rex event stream ends. |
+| `rexroster events <lead-block-id> [--reports <dir>] [--source …]…` | Prints one line per change in the lead's workers that the lead must act on (ready, stopped, blocked, error, exited, closed), for an agent's background monitor. With `--reports`, a stop carries the first line of the newest `<dir>/<name>#*.md` written during that turn; `<dir>` must be an existing directory, or the command fails at startup. With sources, it covers their workers too. Exits 0 once the lead has no workers left in any source, 1 if the lead's own Rex event stream ends. |
 | `rexroster tag <lead-block-id> [--task <text>] -- <cmd> [args...]` | Marks the terminal as the lead's worker, then replaces itself with `<cmd>`. |
-| `rexroster watch` | Runs the watcher in the foreground. Exits at once, with status 0, if a watcher is already running for this user and Rex server. |
+| `rexroster watch [--source …]…` | Runs the watcher in the foreground. Exits at once, with status 0, if a watcher is already running for this user and Rex server. |
 | `rexroster skill` | Prints the guide for AI agents, from [`docs/agent.md`](docs/agent.md). |
 | `rexroster lua [--loader]` | Prints a Lua snippet that adds rexroster's actions to Rex's command palette, or with `--loader`, a loader for `init.lua` that fetches it at config load (see [Palette actions](#palette-actions)). |
 
@@ -72,6 +72,27 @@ ESC ] 7501 ; state=idle:id=meta:app=rexlead:msg=<base64 of {"lead":…,"task":�
 
 The roster lists a block only when this record names its own lead.
 
+## Remote sources
+
+A lead can have workers on more than one Rex server: a lead on one machine can start a worker on another with `rex -S <host> run … -- rexroster tag <lead-block-id> …`, since the meta record names the lead by its block id only. To list and follow those workers, give each session they run in as a source:
+
+```sh
+rexroster events "$REX_BLOCK" --source bert:session:01a2…
+```
+
+A source is `<host>:<session-id>`. `<host>` is what `rex -S` takes: a host's label from `rex hosts`, or a server address such as `unix:///run/user/1000/rex/server.sock`. Leave it empty, as in `:session:01a2…`, for another session on the local server. `--source` can be repeated, and works on the roster, `open`, `events` and `watch`. Without it, those read the `sources` list in the config file (see [Options](#options)); with it, the config's list is not used. The lead's own session is always followed.
+
+What each command does with a source:
+
+- **The roster** lists its workers with the others, and adds a column naming each worker's source (`local` for the lead's own server). `Enter` on a worker in another source does nothing but say where it runs: it can't be moved into the lead's tab.
+- **`events`** merges every source into one stream. A worker in another source is named `<host>/<label>`, for example `bert/fix-login done`. If a source's event stream ends, `events` prints `rexroster events: bert: the rex event stream ended, reconnecting`, keeps that source's workers as they were, and tries again 5 seconds later, then every 5 seconds; `rexroster events: bert: reconnected` follows when it is back. A source that can't connect at startup gets a `can't connect, retrying` line. Only the end of the lead's own stream ends the command. It exits once no source has workers left. A source that was never reached counts as one that may still have workers, so a source that stays down keeps it running, as does the roster.
+- **The watcher** can't float a worker from another server into a local tab. With `notify = "cases"` it follows each source with a host itself, and opens a case when a worker there (a block `rexroster tag` marked) turns `blocked` or is found blocked when it connects, withdrawing it when the worker moves on. With `notify = "none"` it ignores other sources. Its sources are those of the command that started it: `open`'s `--source` flags, or else the config file's. `spawn` passes none, and a watcher already running keeps the sources it started with.
+- **`pin`** is unchanged: it only pins the lead's own session.
+
+With `--reports`, a remote worker's stop line looks for `<dir>/<label>#*.md` on the lead's machine, by its label without the host, so it shows a report only if one is copied there. Give workers labels that are unique across sources, or a local and a remote worker with the same label share their reports.
+
+`events` and the roster give up on a request to another server after 5 seconds. The roster connects another source only once its server has answered a check made in the background, so a host that is down doesn't hold it up.
+
 ## The roster
 
 By default the roster has no frame or title, because Rex's pane title already names it. In the compact view (the default) each worker takes one line:
@@ -80,6 +101,7 @@ By default the roster has no frame or title, because Rex's pane title already na
 - a glyph for the worker's state: that of its root status record (the one Claude Code reports), or, while that is idle or done, working or blocked if any of its subagents is: a turning braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`) while working, `◐` blocked, `✓` done, `✗` error, `○` idle, `·` starting
 - `▸` if the worker is shown
 - the label, in a column as wide as the longest label (6 to 20 characters)
+- the worker's source, when any worker is in [another source](#remote-sources)
 - how long it has been in its state, except while it is working, when this is blank. After subagents, this counts from when the last one stopped
 
 Press `v` for the expanded view. Each worker then has a line with its label and time, then the record's message wrapped to the pane width (at most 3 lines), then its task in dim text if that differs from the message. When there is no message, the task takes its place. When the record carries the worker's `cwd`, that path in the message shows as `.`, and a leading `cd <cwd> && ` or `cd <cwd>; ` is dropped.
@@ -154,7 +176,7 @@ rex do roster_show_worker block=fix-login   # a block id or label
 - When the record turns to any other state, or goes away, the watcher detaches the block again. A sub-task record going away (a Claude Code subagent finishing, say) changes nothing. If the block closed, there is nothing to do.
 - Blocks that are already in a window are left alone.
 
-It watches every session on the Rex server, including ones created later. The work is done by a Lua script built into the binary ([`lua/blocked-float.lua`](lua/blocked-float.lua)). The watcher replaces itself with `rex do -e <script> --all`, so in a process list it shows as `rex do`.
+It watches every session on the Rex server, including ones created later. Workers on other servers can't float; see [Remote sources](#remote-sources). The work is done by a Lua script built into the binary ([`lua/blocked-float.lua`](lua/blocked-float.lua)). The watcher replaces itself with `rex do -e <script> --all`, so in a process list it shows as `rex do`.
 
 `open` and `spawn` start the watcher in the background, in its own session with no terminal, so closing the shell or the roster does not stop it. Set `watch = false` in the config to turn this off.
 
@@ -162,7 +184,7 @@ Only one watcher runs per user per Rex server. It holds a lock file in `$XDG_RUN
 
 If the config file can't be parsed, `open` and `spawn` print a warning and don't start the watcher, and `rexroster watch` stops with the error.
 
-The watcher runs until the Rex server goes away or the process is killed. It reads `notify` when it starts, so restart it after changing that option: kill the `rex do` process, and the next `open` or `spawn` starts a new one.
+The watcher runs until the Rex server goes away or the process is killed. It reads `notify` and `sources` when it starts, so restart it after changing either: kill the `rex do` process, and the next `open` or `spawn` starts a new one. With `notify = "cases"` and remote sources, the watcher is a `rexroster watch` process with `rex do` as its child; kill the `rexroster watch` one (on Linux its children end with it; elsewhere kill its `rex do` and `rex … events` children too).
 
 ### Notifications
 
@@ -179,6 +201,7 @@ border = "rounded"   # "none" (default) or "rounded": a box titled "workers"
 view = "expanded"    # "compact" (default) or "expanded": the view the roster starts in
 watch = false        # true (default) or false: whether open and spawn start the watcher
 notify = "cases"     # "none" (default) or "cases": see Notifications above
+sources = ["bert:session:01a2…"]  # more sessions to follow: see Remote sources
 ```
 
 A missing file or key means the default, and unknown keys are ignored. If the file can't be parsed, the roster shows one error line and uses the defaults. `--border` and `--view` on the command line win over the file.

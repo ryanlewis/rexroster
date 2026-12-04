@@ -1,5 +1,6 @@
-//! The roster TUI: one `rex events` stream feeds the model; rows are redrawn
-//! in place (ratatui only writes the cells that changed).
+//! The roster TUI: the lead's session's `rex events` stream feeds the model,
+//! and each other source's stream feeds its own; rows are redrawn in place
+//! (ratatui only writes the cells that changed).
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -22,12 +23,14 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::{self, Border, Key, Options, View};
 use crate::events::{self, Event};
+use crate::feed::{Connect, Feed, Message, Streams};
 use crate::launch;
 use crate::lock::Lock;
 use crate::model::{Model, Needs, Row, short_age};
 use crate::pin::{self, Decision};
 use crate::rex::{self, Rex};
 use crate::size;
+use crate::source::{self, Source};
 
 /// Where a shown worker floats: centred, most of the tab.
 pub(crate) const SHOWN_BOUNDS: [f64; 4] = [0.1, 0.08, 0.8, 0.84];
@@ -74,13 +77,11 @@ const EXIT_UNCONFIRMED_AFTER: Duration = Duration::from_secs(30);
 /// terminal input. Both arrive on one channel, so either wakes it at once.
 enum Msg {
     Rex(Option<Event>),
+    /// From another source's stream.
+    Feed(Message),
+    /// Whether another source's server answered a probe, by index.
+    Reachable(usize, Result<(), String>),
     Term(TermEvent),
-}
-
-impl From<Option<Event>> for Msg {
-    fn from(e: Option<Event>) -> Self {
-        Msg::Rex(e)
-    }
 }
 
 /// Forward terminal input to the loop's channel.
@@ -100,10 +101,25 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Starts a check, off the loop's thread, that a remote's server answers.
+type Probe<'a> = dyn FnMut(usize, &Source) + 'a;
+
 struct App<'a> {
     rex: &'a dyn Rex,
     session: String,
     model: Model,
+    /// The other sources, whose workers are listed but can't be shown here.
+    remotes: Vec<Feed<'a>>,
+    /// Starts a remote's event stream.
+    connect: Box<Connect<'a>>,
+    /// Checks, off this thread, whether a remote's server answers; the
+    /// answer comes back as [`Msg::Reachable`]. A remote is only connected
+    /// once it has, so a host that is down never stalls the roster.
+    probe: Box<Probe<'a>>,
+    /// The remotes with a probe out.
+    probing: Vec<bool>,
+    /// Each remote's current problem, for the footer.
+    remote_errors: Vec<Option<String>>,
     selected: Option<String>,
     /// Where the rows were drawn, how many lines were scrolled off the top,
     /// and which worker each drawn line belongs to.
@@ -180,6 +196,8 @@ pub struct Settings {
     pub error: Option<String>,
     /// The lead's pin file.
     pub pin: PathBuf,
+    /// Sources besides the lead's own session.
+    pub sources: Vec<Source>,
 }
 
 /// The options panel: which option the cursor is on, and the options as they
@@ -261,12 +279,37 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
     let me = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
     let (tx, rx) = mpsc::channel();
     let input_tx = tx.clone();
+    let mut streams = Streams::new(tx.clone(), Msg::Feed);
+    let probe_tx = tx.clone();
     // Subscribe before the first refresh so nothing falls between them.
-    let mut child = events::spawn(&cli, &session, tx)?;
+    let mut child = events::spawn(&cli, &session, tx, Msg::Rex)?;
+    let clis: Vec<rex::Cli> = settings.sources.iter().map(Source::cli).collect();
+    let count = settings.sources.len();
+    let remotes = settings
+        .sources
+        .into_iter()
+        .zip(&clis)
+        .map(|(source, cli)| Feed::new(source, cli, Model::new(lead.clone(), None, now())))
+        .collect();
     let mut app = App {
         rex: &cli,
         session,
         model: Model::new(lead, me, now()),
+        remotes,
+        connect: Box::new(move |i, source: &Source, generation| {
+            streams.connect(i, source, generation)
+        }),
+        probe: Box::new(move |i, source: &Source| {
+            let (source, tx) = (source.clone(), probe_tx.clone());
+            std::thread::spawn(move || {
+                let res = rex::list_blocks(&source.cli(), &source.session)
+                    .map(drop)
+                    .map_err(|err| format!("{err:#}"));
+                let _ = tx.send(Msg::Reachable(i, res));
+            });
+        }),
+        probing: vec![false; count],
+        remote_errors: vec![None; count],
         selected: None,
         list_area: Rect::default(),
         offset: 0,
@@ -302,6 +345,7 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
             install_panic_hook();
             let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange);
             spawn_input(input_tx);
+            app.reconnect(now());
             // A worker minimized before the roster started gets no view event.
             app.sync(Needs {
                 view: true,
@@ -340,8 +384,8 @@ fn install_panic_hook() {
 impl App<'_> {
     fn run(&mut self, terminal: &mut DefaultTerminal, rx: &Receiver<Msg>) -> Result<()> {
         loop {
-            let rows = self.model.rows(now());
-            if !self.model.should_exit(now()) {
+            let rows = self.rows(now());
+            if !self.done(now()) {
                 self.confirm_failing_since = None;
             } else if self.confirm_exit(Instant::now(), rx) {
                 return Ok(());
@@ -379,6 +423,8 @@ impl App<'_> {
                     Msg::Rex(Some(Event::SessionLabel(label))) => self.on_label(&label),
                     Msg::Rex(Some(event)) => needs = needs.or(self.model.apply(event, now())),
                     Msg::Rex(None) => bail!("rex events stopped"),
+                    Msg::Feed(message) => self.on_feed(message),
+                    Msg::Reachable(i, res) => self.on_reachable(i, res, now()),
                     Msg::Term(ev) => {
                         if self.on_terminal_event(&ev, &rows) {
                             return Ok(());
@@ -387,6 +433,63 @@ impl App<'_> {
                 }
             }
             self.sync(needs);
+            self.reconnect(now());
+        }
+    }
+
+    /// Every worker: the lead's own session's, then each other source's.
+    fn rows(&self, now: u64) -> Vec<Row> {
+        let mut rows = self.model.rows(now);
+        for feed in &self.remotes {
+            rows.extend(feed.rows(now, false));
+        }
+        rows
+    }
+
+    /// Whether the roster is done: no source has workers left.
+    fn done(&self, now: u64) -> bool {
+        self.model.should_exit(now) && self.remotes.iter().all(|f| f.done(now))
+    }
+
+    /// An event from another source. Its session's renames are not ours to
+    /// revert. A stream that ends is said on the footer and retried.
+    fn on_feed(&mut self, (i, generation, event): Message) {
+        if let Some(feed) = self.remotes.get_mut(i)
+            && feed.take(generation, event, now())
+        {
+            self.remote_errors[i] = Some(format!(
+                "{}: rex event stream ended; reconnecting",
+                feed.source.name()
+            ));
+        }
+    }
+
+    /// Probe the other sources that are down and due a try.
+    fn reconnect(&mut self, now: u64) {
+        for (i, feed) in self.remotes.iter().enumerate() {
+            if feed.due(now) && !self.probing[i] {
+                self.probing[i] = true;
+                (self.probe)(i, &feed.source);
+            }
+        }
+    }
+
+    /// A probe's answer: connect a source that answered; say why one didn't
+    /// on the footer and try again in [`crate::feed::RETRY_SECS`].
+    fn on_reachable(&mut self, i: usize, res: Result<(), String>, now: u64) {
+        let Some(feed) = self.remotes.get_mut(i) else {
+            return;
+        };
+        self.probing[i] = false;
+        let res = res
+            .map_err(anyhow::Error::msg)
+            .and_then(|()| feed.connect(i, &mut *self.connect, now));
+        match res {
+            Ok(()) => self.remote_errors[i] = None,
+            Err(err) => {
+                feed.retry_at = now + crate::feed::RETRY_SECS;
+                self.remote_errors[i] = Some(format!("{}: {err:#}", feed.source.name()));
+            }
         }
     }
 
@@ -412,13 +515,13 @@ impl App<'_> {
             let due = at.saturating_duration_since(since) >= EXIT_UNCONFIRMED_AFTER;
             if due {
                 self.take_pending(rx);
-                if !self.model.should_exit(now()) {
+                if !self.done(now()) {
                     self.confirm_failing_since = None;
                 }
             }
             due
         };
-        let exit = confirmed && self.model.should_exit(now());
+        let exit = confirmed && self.done(now());
         self.report(res);
         if exit {
             self.leaving = lock.ok();
@@ -528,6 +631,13 @@ impl App<'_> {
             .as_deref()
             .or(self.config_error.as_deref())
             .or(self.pin_error.as_deref())
+            .or_else(|| {
+                self.remote_errors
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(String::as_str)
+            })
     }
 
     /// The last line shows key hints while focused, and an error whenever
@@ -916,6 +1026,13 @@ impl App<'_> {
 
     /// Show a detached worker as a centred float beside the lead, or hide a shown one.
     fn toggle(&mut self, block: &str) {
+        if let Some(feed) = self.remotes.iter().find(|f| f.model.holds(block)) {
+            self.error = Some(format!(
+                "this worker runs on {}; show it there",
+                feed.source.name()
+            ));
+            return;
+        }
         let s = &self.session;
         let res = if self.model.is_shown(block) {
             self.rex.call(
@@ -1176,6 +1293,8 @@ fn right_end(area: Rect, w: u16, gap: u16) -> Rect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Columns {
     pub label: usize,
+    /// The source column, 0 when every worker is in the lead's own session.
+    pub host: usize,
     pub age: usize,
 }
 
@@ -1189,11 +1308,22 @@ impl Columns {
             .filter_map(|r| idle_age(r).map(|a| short_age(a).len()))
             .max()
             .unwrap_or(0);
+        let host = if rows.iter().any(|r| r.host.is_some()) {
+            rows.iter().map(|r| host_of(r).width()).max().unwrap_or(0)
+        } else {
+            0
+        };
         Self {
             label: longest.clamp(LABEL_MIN, LABEL_MAX),
+            host: host.min(LABEL_MAX),
             age,
         }
     }
+}
+
+/// The source a row's worker runs in, for the source column.
+fn host_of(r: &Row) -> &str {
+    r.host.as_deref().unwrap_or(source::LOCAL)
 }
 
 /// How long a worker has sat in its state, or `None` while it is working:
@@ -1234,7 +1364,8 @@ fn pad(s: &str, width: usize) -> String {
 }
 
 /// One row: `›` when selected, the glyph, `▸` when shown, a space, the
-/// label, then the idle time right-aligned. No message: the expanded view
+/// label, the source when any worker is in another one, then the idle time
+/// right-aligned. No message: the expanded view
 /// puts that on the lines below.
 pub fn row_line(r: &Row, selected: bool, cols: Columns, elapsed: Duration) -> Line<'static> {
     let (g, style) = glyph(&r.state, elapsed);
@@ -1250,6 +1381,12 @@ pub fn row_line(r: &Row, selected: bool, cols: Columns, elapsed: Duration) -> Li
         Span::raw(if r.shown { "▸ " } else { "  " }),
         Span::styled(pad(&r.label, cols.label), strong),
     ];
+    if cols.host > 0 {
+        spans.push(Span::styled(
+            format!(" {}", pad(host_of(r), cols.host)),
+            dim,
+        ));
+    }
     if cols.age > 0 {
         let age = idle_age(r).map(short_age).unwrap_or_default();
         spans.push(Span::styled(format!(" {age:>w$}", w = cols.age), dim));
@@ -1435,6 +1572,7 @@ mod tests {
             age: Some(75),
             msg: "Running tests".into(),
             task: None,
+            host: None,
         }
     }
 
@@ -1443,6 +1581,11 @@ mod tests {
             rex,
             session: "s".into(),
             model: Model::new("block:lead".into(), Some("block:me".into()), 0),
+            remotes: Vec::new(),
+            connect: Box::new(|_, _, _| Ok(())),
+            probe: Box::new(|_, _| {}),
+            probing: Vec::new(),
+            remote_errors: Vec::new(),
             selected: None,
             list_area: Rect::default(),
             offset: 0,
@@ -1912,7 +2055,108 @@ mod tests {
             age,
             msg: msg.into(),
             task: None,
+            host: None,
         }
+    }
+
+    /// A roster whose lead has `fix` at home and `docs` in a session on bert.
+    fn with_remote<'a>(local: &'a Fake, bert: &'a Fake) -> App<'a> {
+        let meta = json!({"lead": "block:lead", "task": "t"}).to_string();
+        for (rex, block, label) in [(local, "block:a", "fix"), (bert, "block:b", "docs")] {
+            rex.on(
+                "session.list_blocks",
+                json!({"blocks": [{"block_id": block, "label": label, "placement": "detached"}]}),
+            );
+            rex.on(
+                &format!("{block} program_status"),
+                json!({"records": [
+                    {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+                    {"app": "claude-code", "state": "done"},
+                ]}),
+            );
+        }
+        let mut a = app(local);
+        a.model.refresh(local, "s", 0).unwrap();
+        let source = Source::parse("bert:session:away").unwrap();
+        a.remotes = vec![Feed::new(
+            source,
+            bert,
+            Model::new("block:lead".into(), None, 0),
+        )];
+        a.probing = vec![false];
+        a.remote_errors = vec![None];
+        a.reconnect(0);
+        assert!(a.probing[0]);
+        a.on_reachable(0, Ok(()), 0);
+        a
+    }
+
+    #[test]
+    fn workers_in_another_source_get_a_host_column() {
+        let (local, bert) = (Fake::default(), Fake::default());
+        let mut a = with_remote(&local, &bert);
+        let rows = a.rows(0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].host.as_deref(), Some("bert"));
+        assert_eq!(
+            render_at(&mut a, &rows, 30, 3),
+            [
+                " ✓  fix    local 0s           ",
+                " ✓  docs   bert  0s           ",
+                "                              ",
+            ]
+            .join("\n")
+        );
+        // With no other source, no column.
+        assert_eq!(Columns::for_rows(&a.model.rows(0)).host, 0);
+    }
+
+    #[test]
+    fn a_remote_worker_is_not_moved_into_this_session() {
+        let (local, bert) = (Fake::default(), Fake::default());
+        let mut a = with_remote(&local, &bert);
+        a.toggle("block:b");
+        assert!(local.params("session.move_block").is_empty());
+        assert!(bert.params("session.move_block").is_empty());
+        assert_eq!(
+            a.error.as_deref(),
+            Some("this worker runs on bert; show it there")
+        );
+    }
+
+    #[test]
+    fn a_remote_that_drops_out_keeps_its_rows_and_is_retried() {
+        let (local, bert) = (Fake::default(), Fake::default());
+        let mut a = with_remote(&local, &bert);
+        assert_eq!(a.remotes[0].generation, 1);
+        a.on_feed((0, 1, None));
+        assert_eq!(
+            a.shown_error(),
+            Some("bert: rex event stream ended; reconnecting")
+        );
+        // A local action that works doesn't hide it.
+        a.report(Ok(()));
+        assert!(a.shown_error().is_some());
+        assert_eq!(a.rows(now()).len(), 2);
+        // The local worker closing doesn't end the roster while bert's lives.
+        a.model.apply(Event::BlockClosed("block:a".into()), now());
+        assert!(!a.done(now()));
+        // Not probed again before RETRY_SECS; an unanswered probe waits.
+        a.reconnect(now());
+        assert!(!a.probing[0]);
+        let later = now() + crate::feed::RETRY_SECS;
+        a.reconnect(later);
+        assert!(a.probing[0]);
+        a.on_reachable(0, Err("no route".into()), later);
+        assert_eq!(a.shown_error(), Some("bert: no route"));
+        assert!(!a.remotes[0].live);
+        a.reconnect(later + crate::feed::RETRY_SECS);
+        a.on_reachable(0, Ok(()), later + crate::feed::RETRY_SECS);
+        assert!(a.remotes[0].live);
+        assert_eq!(a.shown_error(), None);
+        assert_eq!(a.remotes[0].generation, 2);
+        a.on_feed((0, 2, Some(Event::BlockClosed("block:b".into()))));
+        assert!(a.done(now()));
     }
 
     #[test]
@@ -1951,6 +2195,7 @@ mod tests {
             Columns::for_rows(&[r("ab")]),
             Columns {
                 label: LABEL_MIN,
+                host: 0,
                 age: 0
             }
         );

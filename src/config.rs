@@ -6,6 +6,7 @@
 //! view = "expanded"    # or "compact" (the default)
 //! watch = false        # or true (the default): open and spawn start the watcher
 //! notify = "cases"     # or "none" (the default): what the watcher does besides floating
+//! sources = ["bert:session:…"]  # more sessions to follow; see `crate::source`
 //! ```
 //!
 //! A missing file or key means the default, and unknown keys are ignored.
@@ -18,6 +19,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use toml_edit::{DocumentMut, value};
+
+use crate::source::Source;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum Border {
@@ -150,10 +153,14 @@ impl Options {
 }
 
 /// Parse the file's text. Missing keys are defaults; unknown keys are ignored.
+#[cfg(test)]
 pub fn parse(text: &str) -> Result<Options> {
-    let doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
-        anyhow::anyhow!("{}", e.message().lines().next().unwrap_or("invalid TOML"))
-    })?;
+    parse_with_sources(text).map(|(opts, _)| opts)
+}
+
+/// [`parse`], with the `sources` list.
+fn parse_with_sources(text: &str) -> Result<(Options, Vec<Source>)> {
+    let doc = parse_doc(text)?;
     let mut opts = Options::default();
     if let Some(item) = doc.get("border") {
         let s = item.as_str().unwrap_or_default();
@@ -175,7 +182,49 @@ pub fn parse(text: &str) -> Result<Options> {
         opts.notify = parse_name(s)
             .with_context(|| format!("notify must be \"none\" or \"cases\", not {item}"))?;
     }
-    Ok(opts)
+    let sources = sources_in(&doc)?;
+    Ok((opts, sources))
+}
+
+fn parse_doc(text: &str) -> Result<DocumentMut> {
+    text.parse().map_err(|e: toml_edit::TomlError| {
+        anyhow::anyhow!("{}", e.message().lines().next().unwrap_or("invalid TOML"))
+    })
+}
+
+/// The `sources` list: `"<host>:<session_id>"` strings. Missing means none.
+fn sources_in(doc: &DocumentMut) -> Result<Vec<Source>> {
+    let Some(item) = doc.get("sources") else {
+        return Ok(Vec::new());
+    };
+    let list = item.as_array().with_context(|| {
+        format!("sources must be a list of \"<host>:<session_id>\", not {item}")
+    })?;
+    list.iter()
+        .map(|v| {
+            let s = v
+                .as_str()
+                .with_context(|| format!("sources: {v} is not a string"))?;
+            Source::parse(s)
+        })
+        .collect()
+}
+
+/// Only the config file's `sources`, for `events`, which needs nothing else:
+/// a mistake in another key doesn't stop it. A missing file has none; one
+/// that can't be read, isn't TOML, or has a bad `sources` is an error.
+pub fn load_sources(path: Option<&Path>) -> Result<Vec<Source>> {
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("config {}", path.display())),
+    };
+    parse_doc(&text)
+        .and_then(|doc| sources_in(&doc))
+        .with_context(|| format!("config {}", path.display()))
 }
 
 /// The config file's path, if a config directory can be found.
@@ -196,19 +245,29 @@ fn path_from(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) 
 
 /// Load the options. A missing file gives the defaults with no error; an
 /// unreadable or malformed one gives the defaults and a one-line error.
+#[cfg(test)]
 pub fn load(path: Option<&Path>) -> (Options, Option<String>) {
+    let (opts, _, err) = load_with_sources(path);
+    (opts, err)
+}
+
+/// [`load`], with the `sources` list, which is empty when the file is.
+pub fn load_with_sources(path: Option<&Path>) -> (Options, Vec<Source>, Option<String>) {
     let Some(path) = path else {
-        return (Options::default(), None);
+        return (Options::default(), Vec::new(), None);
     };
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Options::default(), None),
-        Err(e) => return (Options::default(), Some(format!("config: {e}"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (Options::default(), Vec::new(), None);
+        }
+        Err(e) => return (Options::default(), Vec::new(), Some(format!("config: {e}"))),
     };
-    match parse(&text) {
-        Ok(opts) => (opts, None),
+    match parse_with_sources(&text) {
+        Ok((opts, sources)) => (opts, sources, None),
         Err(e) => (
             Options::default(),
+            Vec::new(),
             Some(format!("config {}: {e:#}", path.display())),
         ),
     }
@@ -218,9 +277,14 @@ pub fn load(path: Option<&Path>) -> (Options, Option<String>) {
 /// missing file gives the defaults. For the watcher, where falling back to
 /// the defaults could turn on what the file turned off.
 pub fn load_strict(path: Option<&Path>) -> Result<Options> {
-    match load(path) {
-        (opts, None) => Ok(opts),
-        (_, Some(err)) => bail!("{err}"),
+    load_strict_with_sources(path).map(|(opts, _)| opts)
+}
+
+/// [`load_strict`], with the `sources` list.
+pub fn load_strict_with_sources(path: Option<&Path>) -> Result<(Options, Vec<Source>)> {
+    match load_with_sources(path) {
+        (opts, sources, None) => Ok((opts, sources)),
+        (_, _, Some(err)) => bail!("{err}"),
     }
 }
 
@@ -470,6 +534,45 @@ mod tests {
             "watch = false\nnotify = \"cases\"\n"
         );
         assert_eq!(parse(&std::fs::read_to_string(&file).unwrap()).unwrap(), o);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_sources() {
+        let dir = temp_dir("sources");
+        let file = dir.join("config.toml");
+        let sources = |f: &Path| load_strict_with_sources(Some(f)).map(|(_, s)| s);
+        assert!(sources(&file).unwrap().is_empty());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &file,
+            "view = \"expanded\"\nsources = [\"bert:session:1\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sources(&file).unwrap(),
+            [Source::parse("bert:session:1").unwrap()]
+        );
+        assert_eq!(load(Some(&file)).0.view, View::Expanded);
+        // `events` reads only the sources, so another key's mistake is no
+        // reason for it to fail.
+        std::fs::write(
+            &file,
+            "view = \"sideways\"\nsources = [\"bert:session:1\"]\n",
+        )
+        .unwrap();
+        assert_eq!(load_sources(Some(&file)).unwrap().len(), 1);
+        assert!(sources(&file).is_err());
+        for bad in [
+            "sources = \"bert:session:1\"",
+            "sources = [1]",
+            "sources = [\"bert\"]",
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(sources(&file).is_err(), "{bad}");
+            assert!(load_sources(Some(&file)).is_err(), "{bad}");
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

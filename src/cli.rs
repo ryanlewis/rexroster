@@ -6,6 +6,28 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use crate::config::{Border, View};
+use crate::source::Source;
+
+/// More sessions to follow, besides the lead's own.
+#[derive(Debug, Clone, Default, Args)]
+pub struct Sources {
+    /// Also follow the lead's workers in this session, usually on another
+    /// Rex server: `<host>:<session_id>`, where `<host>` is what `rex -S`
+    /// takes, or empty for the local server. Repeatable. Replaces the config
+    /// file's `sources`.
+    #[arg(long = "source", value_name = "HOST:SESSION_ID", value_parser = Source::parse)]
+    pub list: Vec<Source>,
+}
+
+impl Sources {
+    /// The flags again, to pass on to another rexroster command.
+    pub fn to_args(&self) -> Vec<String> {
+        self.list
+            .iter()
+            .flat_map(|s| ["--source".to_owned(), s.to_string()])
+            .collect()
+    }
+}
 
 /// Display options. They override the config file for this run.
 #[derive(Debug, Clone, Copy, Default, Args)]
@@ -59,6 +81,9 @@ pub struct Cli {
     #[command(flatten)]
     pub display: Display,
 
+    #[command(flatten)]
+    pub sources: Sources,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -76,16 +101,43 @@ impl Cli {
             _ => Ok(self.display),
         }
     }
+
+    /// The `--source` flags for a subcommand, on the same terms as
+    /// [`Cli::subcommand_display`]: before `open`, `events` or `watch` they
+    /// apply to it unless it has its own, and before any other they are an
+    /// error.
+    pub fn subcommand_sources(&self) -> anyhow::Result<Vec<Source>> {
+        let own = match &self.command {
+            None => return Ok(self.sources.list.clone()),
+            Some(
+                Command::Open { sources, .. }
+                | Command::Events { sources, .. }
+                | Command::Watch { sources },
+            ) => sources,
+            Some(_) if !self.sources.list.is_empty() => {
+                anyhow::bail!("--source only applies to the roster, open, events and watch")
+            }
+            Some(_) => return Ok(Vec::new()),
+        };
+        Ok(if own.list.is_empty() {
+            self.sources.list.clone()
+        } else {
+            own.list.clone()
+        })
+    }
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Open the roster in a floating layer in the lead's tab, unless one is already open.
+    /// Open the roster in a floating layer in the lead's tab, unless one is
+    /// already open. A roster already open keeps its own sources.
     Open {
         /// The lead's block id.
         lead: String,
         #[command(flatten)]
         display: Display,
+        #[command(flatten)]
+        sources: Sources,
     },
     /// Start a detached worker block for a lead, then open its roster.
     Spawn {
@@ -105,8 +157,12 @@ pub enum Command {
     },
     /// Float detached workers that are blocked on a prompt into view, and
     /// sink them when they move on. One runs per user per Rex server; open
-    /// and spawn start it.
-    Watch,
+    /// and spawn start it. Workers in other sources can't float here: with
+    /// notify = "cases" they get a case, otherwise nothing.
+    Watch {
+        #[command(flatten)]
+        sources: Sources,
+    },
     /// Print one line per change in a lead's workers that the lead must act
     /// on: ready, stopped (with this turn's report), blocked, error, exited,
     /// closed. Starting work prints nothing. For an agent's background
@@ -118,6 +174,8 @@ pub enum Command {
         /// the first line of the report written during that turn.
         #[arg(long)]
         reports: Option<PathBuf>,
+        #[command(flatten)]
+        sources: Sources,
     },
     /// Tag this terminal as a lead's worker, then exec the command.
     Tag {
@@ -189,7 +247,7 @@ mod tests {
     #[test]
     fn watch_takes_no_arguments() {
         let cli = Cli::try_parse_from(["rexroster", "watch"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Watch)));
+        assert!(matches!(cli.command, Some(Command::Watch { .. })));
         assert!(Cli::try_parse_from(["rexroster", "watch", "x"]).is_err());
     }
 
@@ -205,7 +263,7 @@ mod tests {
         assert_eq!(cli.display.view, None);
         let cli = Cli::try_parse_from(["rexroster", "open", "L", "--view", "expanded"]).unwrap();
         match cli.command {
-            Some(Command::Open { lead, display }) => {
+            Some(Command::Open { lead, display, .. }) => {
                 assert_eq!(lead, "L");
                 assert_eq!(display.to_args(), ["--view", "expanded"]);
             }
@@ -237,5 +295,36 @@ mod tests {
         let cli = Cli::try_parse_from(["rexroster", "--border", "rounded", "tag", "L", "--", "x"])
             .unwrap();
         assert!(cli.subcommand_display().is_err());
+    }
+
+    #[test]
+    fn sources_repeat_and_reach_their_subcommand() {
+        let cli = Cli::try_parse_from([
+            "rexroster",
+            "events",
+            "L",
+            "--source",
+            "bert:session:1",
+            "--source",
+            ":session:2",
+        ])
+        .unwrap();
+        let sources = cli.subcommand_sources().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].host.as_deref(), Some("bert"));
+        assert_eq!(sources[1].host, None);
+        let cli =
+            Cli::try_parse_from(["rexroster", "--source", "b:session:1", "open", "L"]).unwrap();
+        let sources = cli.subcommand_sources().unwrap();
+        assert_eq!(
+            Sources { list: sources }.to_args(),
+            ["--source", "b:session:1"]
+        );
+        let cli = Cli::try_parse_from(["rexroster", "watch", "--source", "b:session:1"]).unwrap();
+        assert_eq!(cli.subcommand_sources().unwrap().len(), 1);
+        let cli =
+            Cli::try_parse_from(["rexroster", "--source", "b:session:1", "pin", "L"]).unwrap();
+        assert!(cli.subcommand_sources().is_err());
+        assert!(Cli::try_parse_from(["rexroster", "events", "L", "--source", "bert"]).is_err());
     }
 }
