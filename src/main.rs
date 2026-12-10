@@ -38,7 +38,8 @@ fn main() -> ExitCode {
 const AGENT_GUIDE: &str = include_str!("../docs/agent.md");
 
 fn run(cli: Cli) -> Result<()> {
-    // Checked by every command but skill and lua, before any REX_SESSION check.
+    // Checked by every command but skill and lua, before the session is found
+    // from REX_SESSION or REX_BLOCK.
     let flags = cli
         .subcommand_display()
         .and_then(|display| Ok((display, cli.subcommand_sources()?)));

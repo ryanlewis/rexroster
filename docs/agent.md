@@ -12,9 +12,17 @@ to arrange panes for them. For a single helper the user wants to watch, a plain
 `rex` split is simpler.
 
 `$REX_BLOCK` is your own block id, and the lead id in every rexroster command;
-`$REX_SESSION` is your session. If either is unset or not found, run
-`rex whoami --json`. `rex` means the `rex` command; if `command -v rex` finds
-nothing, call `"$REX_BIN_DIR/rex"`, which Rex sets in every terminal.
+`$REX_SESSION` is your session. Some Rex versions don't set `$REX_SESSION`;
+the `rex` commands below need it, so set it once first:
+
+```sh
+REX_SESSION=${REX_SESSION:-$(rex whoami --json | jq -r .session_id)}
+```
+
+rexroster finds the session from `$REX_BLOCK` by itself. If either is unset or
+not found, run `rex whoami --json`. `rex` means the `rex` command; if
+`command -v rex` finds nothing, call `"$REX_BIN_DIR/rex"`, which Rex sets in
+every terminal.
 
 ## Start a worker
 
