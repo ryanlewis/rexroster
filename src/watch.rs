@@ -60,7 +60,21 @@ fn args(notify: Notify) -> Vec<String> {
 /// another watcher holds the lock; otherwise returns only if exec fails.
 /// With `remotes` and `notify = "cases"`, it runs `rex do` as a child
 /// instead, and follows each remote source until that child ends.
-pub fn run(mut rex: Command, notify: Notify, remotes: &[Source], lock: &Path) -> Result<()> {
+pub fn run(rex: Command, notify: Notify, remotes: &[Source], lock: &Path) -> Result<()> {
+    run_with(rex, notify, remotes, lock, follow_remote)
+}
+
+/// [`run`], with `follow` run on its own thread for each remote source.
+fn run_with<F>(
+    mut rex: Command,
+    notify: Notify,
+    remotes: &[Source],
+    lock: &Path,
+    follow: F,
+) -> Result<()>
+where
+    F: Fn(&Source, &Streams) + Clone + Send + 'static,
+{
     let Some(held) = Lock::try_acquire(lock)? else {
         return Ok(());
     };
@@ -89,8 +103,8 @@ pub fn run(mut rex: Command, notify: Notify, remotes: &[Source], lock: &Path) ->
         // Started after the child, so no process of theirs inherits the lock.
         let streams = Streams::default();
         for source in remotes {
-            let (source, streams) = (source.clone(), streams.clone());
-            std::thread::spawn(move || follow_remote(&source, &streams));
+            let (source, streams, follow) = (source.clone(), streams.clone(), follow.clone());
+            std::thread::spawn(move || follow(&source, &streams));
         }
         let status = child.wait().context("running rex do")?;
         // Where a stream doesn't end with this process, end it now.
@@ -141,11 +155,21 @@ pub trait Cases {
 }
 
 /// The `cases` CLI on this machine's `PATH`.
-struct CasesCli;
+struct CasesCli {
+    bin: PathBuf,
+}
+
+impl Default for CasesCli {
+    fn default() -> Self {
+        Self {
+            bin: "cases".into(),
+        }
+    }
+}
 
 impl Cases for CasesCli {
     fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
-        let out = Command::new("cases")
+        let out = Command::new(&self.bin)
             .args(["open", "--json", "--kind", "stuck", "--urgency", "blocking"])
             .args(["--title", &format!("{worker} is waiting on a prompt")])
             .args([
@@ -163,7 +187,7 @@ impl Cases for CasesCli {
     }
 
     fn withdraw(&self, id: &str) {
-        let _ = Command::new("cases")
+        let _ = Command::new(&self.bin)
             .args(["withdraw", id, "--reason", "No longer blocked"])
             .stdin(Stdio::null())
             .output();
@@ -309,7 +333,8 @@ impl<'a> Notifier<'a> {
 /// when its stream ends or can't start.
 fn follow_remote(source: &Source, streams: &Streams) {
     let cli = source.cli();
-    let mut notifier = Notifier::new(source.clone(), &cli, &CasesCli);
+    let cases = CasesCli::default();
+    let mut notifier = Notifier::new(source.clone(), &cli, &cases);
     loop {
         let (tx, rx) = mpsc::channel();
         if let Ok(mut child) = events::spawn(&cli, &source.session, tx, |e| e) {
@@ -494,6 +519,412 @@ mod tests {
         let rex = Command::new("/nonexistent/rex");
         run(rex, Notify::None, &[], &path).unwrap();
         assert!(!start(Path::new("/nonexistent/rexroster"), &[], &path).unwrap());
+    }
+
+    #[test]
+    fn streams_end_only_the_listed_processes() {
+        use std::os::unix::process::ExitStatusExt;
+        let sleep = || Command::new("sleep").arg("30").spawn().unwrap();
+        let (mut kept, mut gone) = (sleep(), sleep());
+        let streams = Streams::default();
+        streams.add(kept.id());
+        streams.add(gone.id());
+        streams.remove(gone.id());
+        streams.kill_all();
+        assert_eq!(kept.wait().unwrap().signal(), Some(libc::SIGTERM));
+        // Time for a stray SIGTERM to land before this one.
+        std::thread::sleep(Duration::from_millis(100));
+        gone.kill().unwrap();
+        assert_eq!(gone.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    /// An executable `sh` script at `path`. Written by a child process, so no
+    /// fork in another test can inherit a write handle and make it busy.
+    fn sh_script(path: &Path, body: &str) {
+        let ok = Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 755 "$1""#,
+            ])
+            .arg("sh")
+            .arg(path)
+            .arg(body)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "writing {}", path.display());
+    }
+
+    /// Whether `lock` can be taken within a few seconds. A process spawned
+    /// by another test while the lock fd was inheritable may hold it briefly.
+    fn freed(lock: &Path) -> bool {
+        (0..500).any(|_| {
+            let free = Lock::try_acquire(lock).unwrap().is_some();
+            if !free {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            free
+        })
+    }
+
+    /// A follower that reports each source it is started for.
+    fn reporter(tx: mpsc::Sender<String>) -> impl Fn(&Source, &Streams) + Clone + Send + 'static {
+        let tx = std::sync::Arc::new(std::sync::Mutex::new(tx));
+        move |source: &Source, _: &Streams| {
+            let _ = tx.lock().unwrap().send(source.to_string());
+        }
+    }
+
+    #[test]
+    fn run_with_remotes_fails_when_rex_do_will_not_start() {
+        let dir = lock::temp_dir("watch-spawn");
+        let path = dir.join("watch.lock");
+        let (tx, rx) = mpsc::channel();
+        let remotes = [Source::parse("bert:session:away").unwrap()];
+        let rex = Command::new("/nonexistent/rex");
+        let err = run_with(rex, Notify::Cases, &remotes, &path, reporter(tx)).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("running rex do: "),
+            "{err:#}"
+        );
+        // No remote is followed without `rex do`.
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(freed(&path));
+    }
+
+    #[test]
+    fn run_with_remotes_reports_how_rex_do_ended() {
+        let dir = lock::temp_dir("watch-ended");
+        let path = dir.join("watch.lock");
+        let (tx, rx) = mpsc::channel();
+        let remotes = [Source::parse("bert:session:away").unwrap()];
+        let mut rex = Command::new("sh");
+        rex.args(["-c", "exit 3", "rex"]);
+        let err = run_with(rex, Notify::Cases, &remotes, &path, reporter(tx)).unwrap_err();
+        assert_eq!(format!("{err:#}"), "rex do ended: exit status: 3");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            "bert:session:away"
+        );
+        assert!(freed(&path));
+    }
+
+    #[test]
+    fn run_with_remotes_follows_each_until_rex_do_ends() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = lock::temp_dir("watch-follow");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("watch.lock");
+        let remotes = [
+            Source::parse("h1:session:a").unwrap(),
+            Source::parse("h2:session:b").unwrap(),
+        ];
+        // `rex do` checks its arguments and environment, then runs until
+        // both followers have a stream going.
+        let mut rex = Command::new("sh");
+        rex.args([
+            "-c",
+            r#"[ "$1 $2 $4" = "do -e --all" ] || exit 10
+               [ -z "${REX_SESSION+x}${REX_BLOCK+x}" ] || exit 11
+               while [ ! -e "$D/h1" ] || [ ! -e "$D/h2" ]; do sleep 0.01; done"#,
+            "rex",
+        ])
+        .env("D", &*dir)
+        .env("REX_SESSION", "session:mine")
+        .env("REX_BLOCK", "block:mine");
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Arc::new(std::sync::Mutex::new(tx));
+        let (d, lock) = (dir.to_path_buf(), path.clone());
+        let follow = move |source: &Source, streams: &Streams| {
+            let held = Lock::try_acquire(&lock).unwrap().is_none();
+            let mut stream = Command::new("sleep").arg("30").spawn().unwrap();
+            streams.add(stream.id());
+            std::fs::write(d.join(source.name()), "").unwrap();
+            let signal = stream.wait().unwrap().signal();
+            let _ = tx
+                .lock()
+                .unwrap()
+                .send((source.name().to_owned(), held, signal));
+        };
+        run_with(rex, Notify::Cases, &remotes, &path, follow).unwrap();
+        let mut got: Vec<_> = (0..2)
+            .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        got.sort();
+        // Each stream ran while the lock was held, and was ended with it.
+        assert_eq!(
+            got,
+            [
+                ("h1".to_owned(), true, Some(libc::SIGTERM)),
+                ("h2".to_owned(), true, Some(libc::SIGTERM)),
+            ]
+        );
+        assert!(freed(&path));
+    }
+
+    #[test]
+    fn start_reports_an_exe_that_will_not_start() {
+        let dir = lock::temp_dir("watch-start-fail");
+        let path = dir.join("watch.lock");
+        let err = start(Path::new("/nonexistent/rexroster"), &[], &path).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("starting /nonexistent/rexroster watch: "),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn start_runs_watch_detached_from_root() {
+        let dir = lock::temp_dir("watch-start");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("watch.lock");
+        let (exe, out) = (dir.join("rexroster"), dir.join("out"));
+        sh_script(
+            &exe,
+            &format!(
+                r#"{{ printf '%s\n' "$@"; pwd
+                   [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] && echo leader
+                   read -r line || echo no-stdin
+                }} > "{out}.tmp"; mv "{out}.tmp" "{out}""#,
+                out = out.display()
+            ),
+        );
+        let args = ["--source".to_owned(), "bert:session:away".to_owned()];
+        assert!(start(&exe, &args, &path).unwrap());
+        // The probe is let go: the new watcher takes the lock itself.
+        assert!(freed(&path));
+        let got = (0..1000)
+            .find_map(|_| {
+                std::fs::read_to_string(&out).ok().or_else(|| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    None
+                })
+            })
+            .expect("the watcher ran");
+        assert_eq!(
+            got,
+            "watch\n--source\nbert:session:away\n/\nleader\nno-stdin\n"
+        );
+    }
+
+    /// The `cases` CLI as a script that records its arguments in `<bin>.args`,
+    /// prints `out` and exits with `code`.
+    fn fake_cases(dir: &Path, name: &str, out: &str, code: i32) -> CasesCli {
+        let bin = dir.join(name);
+        let args = bin.with_extension("args");
+        sh_script(
+            &bin,
+            &format!(
+                r#"printf '%s\n' "$@" > "{}"
+printf '%s' '{out}'
+exit {code}"#,
+                args.display()
+            ),
+        );
+        CasesCli { bin }
+    }
+
+    fn args_of(cases: &CasesCli) -> String {
+        std::fs::read_to_string(cases.bin.with_extension("args")).unwrap()
+    }
+
+    #[test]
+    fn the_cases_cli_opens_a_stuck_case() {
+        let dir = lock::temp_dir("watch-cases-open");
+        lock::make_dir(&dir).unwrap();
+        let cases = fake_cases(&dir, "ok", r#"{"id":"c-1"}"#, 0);
+        assert_eq!(
+            cases.open("bert/docs", Some("Allow push?")).as_deref(),
+            Some("c-1")
+        );
+        assert_eq!(
+            args_of(&cases),
+            "open\n--json\n--kind\nstuck\n--urgency\nblocking\n\
+             --title\nbert/docs is waiting on a prompt\n--body\nAllow push?\n\
+             --worker\nbert/docs\n--label\nrex-watch\n"
+        );
+        for msg in [None, Some("")] {
+            assert_eq!(cases.open("w", msg).as_deref(), Some("c-1"));
+            assert!(
+                args_of(&cases).contains("\n--body\nBlocked with no message.\n"),
+                "{msg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cases_cli_gives_no_id_when_open_fails() {
+        let dir = lock::temp_dir("watch-cases-fail");
+        lock::make_dir(&dir).unwrap();
+        for (name, out, code) in [
+            ("exit1", r#"{"id":"c-1"}"#, 1),
+            ("garbage", "not json", 0),
+            ("noid", r#"{"id":7}"#, 0),
+        ] {
+            let cases = fake_cases(&dir, name, out, code);
+            assert_eq!(cases.open("w", None), None, "{name}");
+        }
+        let missing = CasesCli {
+            bin: dir.join("missing"),
+        };
+        assert_eq!(missing.open("w", None), None);
+        missing.withdraw("c-1");
+    }
+
+    #[test]
+    fn the_cases_cli_withdraws_a_case() {
+        let dir = lock::temp_dir("watch-cases-withdraw");
+        lock::make_dir(&dir).unwrap();
+        let cases = fake_cases(&dir, "withdraw", "", 1);
+        cases.withdraw("c-1");
+        assert_eq!(
+            args_of(&cases),
+            "withdraw\nc-1\n--reason\nNo longer blocked\n"
+        );
+        assert_eq!(CasesCli::default().bin, Path::new("cases"));
+    }
+
+    /// A worker `block:w` labelled `label`, blocked, on a fake server.
+    fn blocked_worker(rex: &crate::rex::fake::Fake, label: &str) {
+        use serde_json::json;
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:w", "label": label, "placement": "detached"}]}),
+        );
+        rex.on(
+            "block:w program_status",
+            json!({"records": [
+                {"id": "meta", "app": "rexlead", "state": "idle", "msg": "{}"},
+                {"app": "claude-code", "state": "blocked", "msg": "Allow push?"},
+            ]}),
+        );
+    }
+
+    fn sub(block: &str) -> Event {
+        Event::Status {
+            block: block.into(),
+            id: "sub".into(),
+            record: Record {
+                app: "claude-code".into(),
+                state: "working".into(),
+                msg: None,
+                updated_at: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_created_block_is_read_but_settled_on_its_next_status() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        n.refresh(true).unwrap();
+        blocked_worker(&rex, "docs");
+        n.apply(Event::BlockCreated("block:w".into()));
+        assert_eq!(
+            rex.methods(),
+            [
+                "session.list_blocks",
+                "session.list_blocks",
+                "block:w program_status"
+            ]
+        );
+        assert!(cases.log.borrow().is_empty());
+        // Any status on it settles it with the records read.
+        n.apply(sub("block:w"));
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+    }
+
+    #[test]
+    fn a_changed_block_keeps_its_records_and_takes_its_new_label() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        n.refresh(false).unwrap();
+        blocked_worker(&rex, "notes");
+        n.apply(Event::BlockChanged("block:w".into()));
+        assert_eq!(rex.params("block:w program_status").len(), 1);
+        n.apply(sub("block:w"));
+        assert_eq!(*cases.log.borrow(), ["open bert/notes: Allow push?"]);
+    }
+
+    #[test]
+    fn a_failed_refresh_leaves_the_blocks_as_they_were() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        n.refresh(true).unwrap();
+        rex.fail("session.list_blocks");
+        n.apply(Event::BlockCreated("block:x".into()));
+        n.apply(Event::BlockClosed("block:w".into()));
+        assert_eq!(
+            *cases.log.borrow(),
+            ["open bert/docs: Allow push?", "withdraw case-1"]
+        );
+    }
+
+    #[test]
+    fn a_block_whose_records_cannot_be_read_waits_for_its_status() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        rex.fail("block:w program_status");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(sub("block:w"));
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn removing_the_root_record_withdraws_the_case() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        n.refresh(true).unwrap();
+        let removed = |ids: &[&str]| Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        // Other records going doesn't unblock it; unknown blocks are ignored.
+        n.apply(removed(&["sub"]));
+        n.apply(Event::StatusRemoved {
+            block: "block:x".into(),
+            ids: vec![String::new()],
+        });
+        n.apply(Event::ViewChanged);
+        n.apply(Event::SessionLabel("away".into()));
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+        n.apply(removed(&["sub", ""]));
+        assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
+        // Closed with no case open: nothing to withdraw.
+        n.apply(Event::BlockClosed("block:w".into()));
+        n.apply(Event::BlockClosed("block:x".into()));
+        assert_eq!(cases.log.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_block_gone_from_the_list_has_its_case_withdrawn() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        n.refresh(true).unwrap();
+        rex.on("session.list_blocks", json!({"blocks": []}));
+        n.apply(Event::BlockChanged("block:w".into()));
+        assert_eq!(
+            *cases.log.borrow(),
+            ["open bert/docs: Allow push?", "withdraw case-1"]
+        );
     }
 
     /// Events, as `rex events --json` lines, and what the watcher does with
