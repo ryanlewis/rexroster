@@ -3707,7 +3707,8 @@ mod tests {
         assert!(a.panel.is_some());
         assert_eq!(a.config_error, None);
 
-        // Ctrl with another key acts as that key.
+        // Ctrl with another key acts as that key. Pins current behaviour;
+        // suspected bug: Ctrl+<key> was probably not meant to act (Ctrl+L focuses the lead).
         let mut a = app(&rex);
         let rows = [
             row("block:1", "a", "idle", false),
@@ -3754,13 +3755,19 @@ mod tests {
         let rex = Fake::default();
         let mut a = app(&rex);
         let rows = [row("block:1", "a", "idle", false)];
+        // Draw the list first, so a click that reached it would pick block:1.
+        render_at(&mut a, &rows, 32, 6);
         a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &rows);
         render_at(&mut a, &rows, 32, 6);
         // Line 2 is the second option, view.
         a.on_terminal_event(&left_click(3, 2), &rows);
         assert_eq!(a.opts.view, View::Expanded);
         assert_eq!(a.panel.as_ref().unwrap().cursor, 1);
-        // The heading and the hint line below the options do nothing.
+        // The heading and the hint line below the options do nothing. The hint
+        // line is ignored only because Panel::click drops index 4. Pins current
+        // behaviour; suspected bug: the click handler doesn't check
+        // m.row < panel_area.bottom(), so with a rounded border a click on the
+        // bottom border row cycles a hidden option and saves it.
         let before = a.opts;
         a.on_terminal_event(&left_click(3, 0), &rows);
         a.on_terminal_event(&left_click(3, 5), &rows);
@@ -3811,11 +3818,8 @@ mod tests {
         let rows = [row("block:1", "a", "idle", false)];
         render(&mut a, &rows);
         a.on_terminal_event(&left_click(5, 0), &rows);
-        let (block, t) = a.last_click.clone().unwrap();
-        let stale = t
-            .checked_sub(DOUBLE_CLICK + Duration::from_millis(50))
-            .unwrap();
-        a.last_click = Some((block, stale));
+        let t = a.last_click.as_ref().unwrap().1;
+        std::thread::sleep(DOUBLE_CLICK + Duration::from_millis(20));
         a.on_terminal_event(&left_click(5, 0), &rows);
         assert!(rex.methods().is_empty());
         assert!(a.last_click.as_ref().unwrap().1 > t, "the window restarts");
@@ -3843,6 +3847,8 @@ mod tests {
         a.fit.place = true;
         a.fit_layer();
         assert_eq!(rex.methods(), ["session.view"]);
+        // Pins current behaviour; suspected bug: fit.place is taken before the
+        // view is fetched, so a failed or layerless view drops the move for good.
         assert_eq!(a.fit.retry_at, None, "a move alone isn't retried");
 
         a.note_rows(3);
@@ -3864,6 +3870,8 @@ mod tests {
         assert!(a.error.as_deref().unwrap().contains("session.resize_layer"));
         // Where it was, not where the failed resize would have put it.
         assert_eq!(a.follow.set, Some([0.72, 0.02, 0.27, 0.12]));
+        // Pins current behaviour; suspected bug: a failed resize still counts as
+        // an attempt and sets last_resize, and is never retried.
         assert_eq!(a.fit.attempts, 1, "the attempt still counts");
     }
 }
