@@ -468,12 +468,30 @@ impl Model {
 pub fn parse_utc(s: &str) -> Option<u64> {
     let s = s.strip_suffix('Z').or_else(|| s.strip_suffix("+00:00"))?;
     let (date, time) = s.split_once('T')?;
-    let mut d = date.splitn(3, '-').map(str::parse::<i64>);
-    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let time = time.split('.').next()?;
-    let mut t = time.splitn(3, ':').map(str::parse::<i64>);
-    let (hh, mm, ss) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+    let mut d = date.splitn(3, '-');
+    let (y, m, day) = (
+        digits(d.next()?, 4)?,
+        digits(d.next()?, 2)?,
+        digits(d.next()?, 2)?,
+    );
+    let (time, frac) = time.split_once('.').unwrap_or((time, "0"));
+    if !is_digits(frac) {
+        return None;
+    }
+    let mut t = time.splitn(3, ':');
+    let (hh, mm, ss) = (
+        digits(t.next()?, 2)?,
+        digits(t.next()?, 2)?,
+        digits(t.next()?, 2)?,
+    );
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=12).contains(&m) || !(1..=month_days).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
         return None;
     }
     // Howard Hinnant's days_from_civil.
@@ -485,6 +503,16 @@ pub fn parse_utc(s: &str) -> Option<u64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
+/// Whether `s` is one or more ASCII digits.
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `s` as a number, if it is exactly `width` ASCII digits.
+fn digits(s: &str, width: usize) -> Option<i64> {
+    (s.len() == width && is_digits(s)).then(|| s.parse().ok())?
 }
 
 /// A short duration: `45s`, `12m`, `3h`, `2d`.
@@ -607,6 +635,10 @@ mod tests {
         assert_eq!(parse_utc("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_utc("2026-11-01T11:05:52.28996Z"), Some(T0));
         assert_eq!(parse_utc("2024-02-29T00:00:00+00:00"), Some(1_709_164_800));
+        assert_eq!(
+            parse_utc("1970-01-01T00:00:01.1234567890123456789Z"),
+            Some(1)
+        );
         assert_eq!(parse_utc("2026-11-01T11:05:52+01:00"), None);
         assert_eq!(parse_utc("garbage"), None);
     }
