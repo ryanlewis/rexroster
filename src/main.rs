@@ -15,13 +15,14 @@ mod tag;
 mod tui;
 mod watch;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use cli::{Cli, Command};
+use cli::{Cli, Command, Display};
+use source::Source;
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
@@ -95,9 +96,7 @@ fn run(cli: Cli) -> Result<()> {
 
 /// A session command's checked flags, and the Rex session it runs in. A bad
 /// flag is reported before a missing session.
-fn in_session(
-    flags: Result<(cli::Display, Vec<source::Source>)>,
-) -> Result<(cli::Display, Vec<source::Source>, String)> {
+fn in_session(flags: Result<(Display, Vec<Source>)>) -> Result<(Display, Vec<Source>, String)> {
     let (display, flagged) = flags?;
     let session = std::env::var("REX_SESSION")
         .ok()
@@ -124,7 +123,7 @@ fn lua(loader: bool) -> String {
 }
 
 /// `rexroster watch`.
-fn run_watch(flagged: &[source::Source]) -> Result<()> {
+fn run_watch(flagged: &[Source]) -> Result<()> {
     let path = config::path();
     let (opts, file) = config::load_strict_with_sources(path.as_deref())?;
     // The local server's sessions are heard already.
@@ -143,10 +142,10 @@ fn run_watch(flagged: &[source::Source]) -> Result<()> {
 /// The roster itself: `rexroster` with no subcommand.
 fn run_roster(
     lead: Option<String>,
-    pin_file: Option<std::path::PathBuf>,
+    pin_file: Option<PathBuf>,
     session: String,
-    display: cli::Display,
-    flagged: &[source::Source],
+    display: Display,
+    flagged: &[Source],
 ) -> Result<()> {
     let lead = lead.context("no lead: pass --lead <block-id> or set REXROSTER_LEAD")?;
     let path = config::path();
@@ -168,12 +167,7 @@ fn run_roster(
 }
 
 /// `rexroster open`: prints the new roster's layer id, if it opened one.
-fn run_open(
-    session: &str,
-    lead: &str,
-    display: cli::Display,
-    flagged: Vec<source::Source>,
-) -> Result<()> {
+fn run_open(session: &str, lead: &str, display: Display, flagged: Vec<Source>) -> Result<()> {
     let exe = std::env::current_exe().context("finding rexroster's own path")?;
     let mut flags = display.to_args();
     let source_flags = cli::Sources { list: flagged }.to_args();
@@ -214,8 +208,8 @@ fn run_spawn(session: &str, spec: &launch::Spawn) -> Result<()> {
 fn run_events(
     session: &str,
     lead: String,
-    reports: Option<std::path::PathBuf>,
-    flagged: &[source::Source],
+    reports: Option<PathBuf>,
+    flagged: &[Source],
 ) -> Result<()> {
     let (file, warning) = events_sources(flagged, config::path().as_deref());
     if let Some(warning) = warning {
