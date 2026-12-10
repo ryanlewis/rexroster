@@ -163,12 +163,14 @@ pub fn temp_dir(name: &str) -> TempDir {
     TempDir(dir)
 }
 
-/// Whether the lock at `path` can be taken within a few seconds. A process
+/// Whether the lock at `path` can be taken within half a second. A process
 /// another test forks while a lock's fd is open shares the lock until it
-/// execs, so a lock just released may still be held for a moment.
+/// execs, so a lock just released may still be held for a moment. Fork to
+/// exec takes microseconds, so the deadline is short: a lock released late
+/// should still fail.
 #[cfg(test)]
 pub fn freed(path: &Path) -> bool {
-    (0..500).any(|_| {
+    (0..50).any(|_| {
         let free = Lock::try_acquire(path).unwrap().is_some();
         if !free {
             std::thread::sleep(std::time::Duration::from_millis(10));

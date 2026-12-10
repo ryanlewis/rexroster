@@ -371,11 +371,7 @@ mod tests {
         assert!(held.get(), "renamed without the open lock");
         assert_eq!(read(&p).as_deref(), Some("old"));
         // Released once run returns.
-        assert!(
-            lock::Lock::try_acquire(&crate::launch::open_lock(&p))
-                .unwrap()
-                .is_some()
-        );
+        assert!(lock::freed(&crate::launch::open_lock(&p)));
     }
 
     #[test]
