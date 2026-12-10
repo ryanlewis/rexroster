@@ -154,7 +154,7 @@ pub trait Cases {
     fn withdraw(&self, id: &str);
 }
 
-/// The `cases` CLI on this machine's `PATH`.
+/// The `cases` CLI at `bin`: by default, `cases` on this machine's `PATH`.
 struct CasesCli {
     bin: PathBuf,
 }
@@ -625,7 +625,8 @@ mod tests {
             "-c",
             r#"[ "$1 $2 $4" = "do -e --all" ] || exit 10
                [ -z "${REX_SESSION+x}${REX_BLOCK+x}" ] || exit 11
-               while [ ! -e "$D/h1" ] || [ ! -e "$D/h2" ]; do sleep 0.01; done"#,
+               n=0; while [ ! -e "$D/h1" ] || [ ! -e "$D/h2" ]; do
+                 n=$((n + 1)); [ $n -lt 1000 ] || exit 12; sleep 0.01; done"#,
             "rex",
         ])
         .env("D", &*dir)
@@ -868,10 +869,12 @@ exit {code}"#,
     }
 
     #[test]
-    fn a_block_whose_records_cannot_be_read_waits_for_its_status() {
+    fn a_block_whose_records_cannot_be_read_is_not_taken_for_a_worker() {
         use crate::rex::fake::Fake;
         let rex = Fake::default();
         blocked_worker(&rex, "docs");
+        // Pins current behaviour: the meta record is never read, so a
+        // later blocked status opens no case until the next reconnect.
         rex.fail("block:w program_status");
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
