@@ -37,95 +37,29 @@ fn main() -> ExitCode {
 const AGENT_GUIDE: &str = include_str!("../docs/agent.md");
 
 fn run(cli: Cli) -> Result<()> {
-    // These print and need no Rex session, nor the display flags.
+    // Checked before REX_SESSION is, by every command but skill and lua.
+    let flags = cli
+        .subcommand_display()
+        .and_then(|display| Ok((display, cli.subcommand_sources()?)));
     match cli.command {
+        // These print and need no Rex session, nor the display flags.
         Some(Command::Skill) => {
             print!("{AGENT_GUIDE}");
-            return Ok(());
+            Ok(())
         }
-        Some(Command::Lua { loader: false }) => {
-            let exe = std::env::current_exe().ok();
-            print!("{}", palette::script(exe.as_deref()));
-            return Ok(());
+        Some(Command::Lua { loader }) => {
+            print!("{}", lua(loader));
+            Ok(())
         }
-        Some(Command::Lua { loader: true }) => {
-            // Prefer the PATH spelling of this binary (a stable symlink, say)
-            // over its own path; any other `rexroster` on PATH is not us.
-            let own = std::env::current_exe().ok();
-            let exe = own
-                .as_deref()
-                .and_then(|own| palette::find_on_path(std::env::var_os("PATH").as_deref(), own))
-                .or(own);
-            let exe = exe.as_deref().and_then(Path::to_str).unwrap_or("rexroster");
-            print!("{}", palette::loader(exe));
-            return Ok(());
-        }
-        _ => {}
-    }
-    let display = cli.subcommand_display()?;
-    let flagged = cli.subcommand_sources()?;
-    if let Some(Command::Watch { .. }) = cli.command {
         // The watcher hears every session, so it needs no REX_SESSION.
-        let path = config::path();
-        let (opts, file) = config::load_strict_with_sources(path.as_deref())?;
-        // The local server's sessions are heard already.
-        let remote: Vec<_> = source::extra("", &flagged, &file)
-            .into_iter()
-            .filter(|s| s.host.is_some())
-            .collect();
-        return watch::run(
-            rex::Cli::new().command(),
-            opts.notify,
-            &remote,
-            &watch::lock_path(),
-        );
-    }
-    let session = std::env::var("REX_SESSION")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .context("REX_SESSION is not set; run rexroster inside a Rex terminal")?;
-    match cli.command {
+        Some(Command::Watch { .. }) => run_watch(&flags?.1),
         None => {
-            let lead = cli
-                .lead
-                .context("no lead: pass --lead <block-id> or set REXROSTER_LEAD")?;
-            let path = config::path();
-            let (file, file_sources, error) = config::load_with_sources(path.as_deref());
-            let opts = file.with_flags(display.border, display.view);
-            let sources = source::extra(&session, &flagged, &file_sources);
-            let pin = cli
-                .pin_file
-                .unwrap_or_else(|| pin::path(&lock::dir(), &session, &lead));
-            tui::run(
-                lead,
-                session,
-                tui::Settings {
-                    opts,
-                    path,
-                    error,
-                    pin,
-                    sources,
-                },
-            )
+            let (display, flagged, session) = in_session(flags)?;
+            run_roster(cli.lead, cli.pin_file, session, display, &flagged)
         }
         Some(Command::Open { lead, .. }) => {
-            let exe = std::env::current_exe().context("finding rexroster's own path")?;
-            let mut flags = display.to_args();
-            let source_flags = cli::Sources { list: flagged }.to_args();
-            flags.extend(source_flags.iter().cloned());
-            let layer = launch::open(
-                &rex::Cli::new(),
-                &session,
-                &lead,
-                &exe,
-                &flags,
-                &lock::dir(),
-            )?;
-            if let Some(layer) = layer {
-                println!("{layer}");
-            }
-            start_watcher(&exe, &source_flags);
-            Ok(())
+            let (display, flagged, session) = in_session(flags)?;
+            run_open(&session, &lead, display, flagged)
         }
         Some(Command::Spawn {
             lead,
@@ -134,7 +68,7 @@ fn run(cli: Cli) -> Result<()> {
             cwd,
             cmd,
         }) => {
-            let exe = std::env::current_exe().context("finding rexroster's own path")?;
+            let (_, _, session) = in_session(flags)?;
             let spec = launch::Spawn {
                 lead: &lead,
                 name: &name,
@@ -142,55 +76,164 @@ fn run(cli: Cli) -> Result<()> {
                 cwd: cwd.as_deref(),
                 cmd: &cmd,
             };
-            let path = std::env::var_os("PATH");
-            let out = launch::spawn(
-                &rex::Cli::new(),
-                &session,
-                &spec,
-                &exe,
-                path.as_ref(),
-                &lock::dir(),
-            )?;
-            println!("{}", out.json);
-            if let Some(err) = out.pin_error {
-                eprintln!(
-                    "rexroster: the worker started, but the session name isn't pinned: {err}"
-                );
-            }
-            if let Some(err) = out.open_error {
-                eprintln!("rexroster: the worker started, but the roster didn't open: {err}");
-            }
-            start_watcher(&exe, &[]);
-            Ok(())
+            run_spawn(&session, &spec)
         }
         Some(Command::Events { lead, reports, .. }) => {
-            let (file, warning) = events_sources(&flagged, config::path().as_deref());
-            if let Some(warning) = warning {
-                // On stdout, where the lead's monitor reads it.
-                println!("{warning}");
-            }
-            let sources = source::extra(&session, &flagged, &file);
-            follow::run(&session, lead, reports, sources)
+            let (_, flagged, session) = in_session(flags)?;
+            run_events(&session, lead, reports, &flagged)
         }
-        Some(Command::Tag { lead, task, cmd }) => tag::run(&lead, task.as_deref(), &cmd),
+        Some(Command::Tag { lead, task, cmd }) => {
+            in_session(flags)?;
+            tag::run(&lead, task.as_deref(), &cmd)
+        }
         Some(Command::Pin { lead, label }) => {
-            let pinned = pin::run(
-                &rex::Cli::new(),
-                &session,
-                &lead,
-                label.as_deref(),
-                &lock::dir(),
-            )?;
-            println!("{}", pinned.label);
-            if let Some(warning) = pinned.warning {
-                eprintln!("rexroster: {warning}");
-            }
-            Ok(())
-        }
-        Some(Command::Watch { .. } | Command::Skill | Command::Lua { .. }) => {
-            unreachable!("handled above")
+            let (_, _, session) = in_session(flags)?;
+            run_pin(&session, &lead, label.as_deref())
         }
     }
+}
+
+/// A session command's checked flags, and the Rex session it runs in. A bad
+/// flag is reported before a missing session.
+fn in_session(
+    flags: Result<(cli::Display, Vec<source::Source>)>,
+) -> Result<(cli::Display, Vec<source::Source>, String)> {
+    let (display, flagged) = flags?;
+    let session = std::env::var("REX_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .context("REX_SESSION is not set; run rexroster inside a Rex terminal")?;
+    Ok((display, flagged, session))
+}
+
+/// What `rexroster lua` prints: the palette script, or with `loader` a
+/// loader for init.lua that fetches it.
+fn lua(loader: bool) -> String {
+    let own = std::env::current_exe().ok();
+    if !loader {
+        return palette::script(own.as_deref());
+    }
+    // Prefer the PATH spelling of this binary (a stable symlink, say) over
+    // its own path; any other `rexroster` on PATH is not us.
+    let exe = own
+        .as_deref()
+        .and_then(|own| palette::find_on_path(std::env::var_os("PATH").as_deref(), own))
+        .or(own);
+    let exe = exe.as_deref().and_then(Path::to_str).unwrap_or("rexroster");
+    palette::loader(exe)
+}
+
+/// `rexroster watch`.
+fn run_watch(flagged: &[source::Source]) -> Result<()> {
+    let path = config::path();
+    let (opts, file) = config::load_strict_with_sources(path.as_deref())?;
+    // The local server's sessions are heard already.
+    let remote: Vec<_> = source::extra("", flagged, &file)
+        .into_iter()
+        .filter(|s| s.host.is_some())
+        .collect();
+    watch::run(
+        rex::Cli::new().command(),
+        opts.notify,
+        &remote,
+        &watch::lock_path(),
+    )
+}
+
+/// The roster itself: `rexroster` with no subcommand.
+fn run_roster(
+    lead: Option<String>,
+    pin_file: Option<std::path::PathBuf>,
+    session: String,
+    display: cli::Display,
+    flagged: &[source::Source],
+) -> Result<()> {
+    let lead = lead.context("no lead: pass --lead <block-id> or set REXROSTER_LEAD")?;
+    let path = config::path();
+    let (file, file_sources, error) = config::load_with_sources(path.as_deref());
+    let opts = file.with_flags(display.border, display.view);
+    let sources = source::extra(&session, flagged, &file_sources);
+    let pin = pin_file.unwrap_or_else(|| pin::path(&lock::dir(), &session, &lead));
+    tui::run(
+        lead,
+        session,
+        tui::Settings {
+            opts,
+            path,
+            error,
+            pin,
+            sources,
+        },
+    )
+}
+
+/// `rexroster open`: prints the new roster's layer id, if it opened one.
+fn run_open(
+    session: &str,
+    lead: &str,
+    display: cli::Display,
+    flagged: Vec<source::Source>,
+) -> Result<()> {
+    let exe = std::env::current_exe().context("finding rexroster's own path")?;
+    let mut flags = display.to_args();
+    let source_flags = cli::Sources { list: flagged }.to_args();
+    flags.extend(source_flags.iter().cloned());
+    let layer = launch::open(&rex::Cli::new(), session, lead, &exe, &flags, &lock::dir())?;
+    if let Some(layer) = layer {
+        println!("{layer}");
+    }
+    start_watcher(&exe, &source_flags);
+    Ok(())
+}
+
+/// `rexroster spawn`: prints the worker's JSON line, and warns on stderr
+/// about what went wrong after the worker started.
+fn run_spawn(session: &str, spec: &launch::Spawn) -> Result<()> {
+    let exe = std::env::current_exe().context("finding rexroster's own path")?;
+    let path = std::env::var_os("PATH");
+    let out = launch::spawn(
+        &rex::Cli::new(),
+        session,
+        spec,
+        &exe,
+        path.as_ref(),
+        &lock::dir(),
+    )?;
+    println!("{}", out.json);
+    if let Some(err) = out.pin_error {
+        eprintln!("rexroster: the worker started, but the session name isn't pinned: {err}");
+    }
+    if let Some(err) = out.open_error {
+        eprintln!("rexroster: the worker started, but the roster didn't open: {err}");
+    }
+    start_watcher(&exe, &[]);
+    Ok(())
+}
+
+/// `rexroster events`.
+fn run_events(
+    session: &str,
+    lead: String,
+    reports: Option<std::path::PathBuf>,
+    flagged: &[source::Source],
+) -> Result<()> {
+    let (file, warning) = events_sources(flagged, config::path().as_deref());
+    if let Some(warning) = warning {
+        // On stdout, where the lead's monitor reads it.
+        println!("{warning}");
+    }
+    let sources = source::extra(session, flagged, &file);
+    follow::run(session, lead, reports, sources)
+}
+
+/// `rexroster pin`: prints the pinned label, and any warning on stderr.
+fn run_pin(session: &str, lead: &str, label: Option<&str>) -> Result<()> {
+    let pinned = pin::run(&rex::Cli::new(), session, lead, label, &lock::dir())?;
+    println!("{}", pinned.label);
+    if let Some(warning) = pinned.warning {
+        eprintln!("rexroster: {warning}");
+    }
+    Ok(())
 }
 
 /// Start the watcher in the background when the config wants one. A failure
