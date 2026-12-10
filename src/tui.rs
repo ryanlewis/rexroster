@@ -931,7 +931,11 @@ impl App<'_> {
                             View::Expanded => View::Compact,
                         };
                     }
-                    KeyCode::Char('o') => self.panel = Some(Panel::new(self.opts)),
+                    KeyCode::Char('o') => {
+                        self.panel = Some(Panel::new(self.opts));
+                        // Clicks wait for the draw that lays the panel out.
+                        self.panel_area = Rect::default();
+                    }
                     _ => {}
                 }
             }
@@ -3792,6 +3796,27 @@ mod tests {
         assert_eq!(a.opts, before);
         assert_eq!(a.panel.as_ref().unwrap().cursor, 0);
         // The last line it does show still works.
+        a.on_terminal_event(&left_click(3, 3), &[]);
+        assert_eq!(a.opts.view, View::Expanded);
+    }
+
+    #[test]
+    fn a_click_before_the_reopened_panel_is_drawn_does_nothing() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
+        render_at(&mut a, &[], 32, 6);
+        a.on_terminal_event(&TermEvent::Key(KeyCode::Esc.into()), &[]);
+        // The layout changes, then 'o' and a click arrive in one batch,
+        // with no draw in between.
+        a.opts.border = Border::Rounded;
+        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
+        let before = a.opts;
+        a.on_terminal_event(&left_click(3, 2), &[]);
+        assert_eq!(a.opts, before);
+        assert_eq!(a.panel.as_ref().unwrap().cursor, 0);
+        // Once drawn, clicks land on the new option lines.
+        render_at(&mut a, &[], 32, 6);
         a.on_terminal_event(&left_click(3, 3), &[]);
         assert_eq!(a.opts.view, View::Expanded);
     }
