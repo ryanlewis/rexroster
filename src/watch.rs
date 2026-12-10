@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -110,10 +110,11 @@ where
             let (source, streams, follow) = (source.clone(), streams.clone(), follow.clone());
             std::thread::spawn(move || follow(&source, &streams));
         }
-        let status = child.wait().context("running rex do")?;
+        let status = child.wait();
         // Where a stream doesn't end with this process, end it now.
         streams.kill_all();
         drop(held);
+        let status = status.context("running rex do")?;
         anyhow::ensure!(status.success(), "rex do ended: {status}");
         return Ok(());
     }
@@ -123,31 +124,119 @@ where
     Err(err).context("running rex do")
 }
 
+/// How long the watcher waits, as it stops, for streams being started.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
 /// The pids of the remote sources' `rex events` processes, to end when the
 /// watcher does. A listed pid is not yet reaped, so it is still that process.
 #[derive(Clone, Default)]
-struct Streams(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+struct Streams(Arc<(Mutex<StreamList>, Condvar)>);
+
+struct StreamList {
+    pids: Vec<u32>,
+    /// Followers holding a [`Starting`].
+    starting: usize,
+    /// Set once the watcher is stopping: no stream may start after that.
+    stopping: bool,
+    /// How long [`Streams::kill_all`] waits for streams being started.
+    stop_wait: Duration,
+}
+
+impl Default for StreamList {
+    fn default() -> Self {
+        Self {
+            pids: Vec::new(),
+            starting: 0,
+            stopping: false,
+            stop_wait: STOP_WAIT,
+        }
+    }
+}
+
+/// A follower's leave to start one stream, from [`Streams::start`]. Hand
+/// the stream to [`Starting::started`]; dropped unused, it starts none.
+struct Starting<'a>(&'a Streams);
+
+impl Starting<'_> {
+    /// List the stream's unreaped process `pid`, or end it if the watcher
+    /// is stopping (`None` if it didn't start). Whether it was listed: if
+    /// not, the follower should reap it and stop.
+    fn started(self, pid: Option<u32>) -> bool {
+        let mut list = self.0.list();
+        let Some(pid) = pid else {
+            return false;
+        };
+        if list.stopping {
+            term(pid);
+            return false;
+        }
+        list.pids.push(pid);
+        true
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.list().starting -= 1;
+        self.0.0.1.notify_all();
+    }
+}
 
 impl Streams {
-    fn add(&self, pid: u32) {
-        if let Ok(mut pids) = self.0.lock() {
-            pids.push(pid);
+    /// The list, even if a follower panicked holding it: it stays whole.
+    fn list(&self) -> MutexGuard<'_, StreamList> {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leave to start a stream, unless the watcher is stopping.
+    fn start(&self) -> Option<Starting<'_>> {
+        let mut list = self.list();
+        if list.stopping {
+            return None;
         }
+        list.starting += 1;
+        Some(Starting(self))
     }
 
     fn remove(&self, pid: u32) {
-        if let Ok(mut pids) = self.0.lock() {
-            pids.retain(|p| *p != pid);
-        }
+        self.list().pids.retain(|p| *p != pid);
     }
 
+    /// Whether the watcher is stopping, so followers should too.
+    fn stopping(&self) -> bool {
+        self.list().stopping
+    }
+
+    /// Wait up to `timeout` for the watcher to stop. Whether it did.
+    fn wait_stop(&self, timeout: Duration) -> bool {
+        let (list, _) = self
+            .0
+            .1
+            .wait_timeout_while(self.list(), timeout, |list| !list.stopping)
+            .unwrap_or_else(PoisonError::into_inner);
+        list.stopping
+    }
+
+    /// End every listed stream, and any being started, waiting up to
+    /// [`STOP_WAIT`] for those; none may start after this.
     fn kill_all(&self) {
-        if let Ok(pids) = self.0.lock() {
-            for pid in pids.iter().filter_map(|p| libc::pid_t::try_from(*p).ok()) {
-                // SAFETY: kill has no memory effects; the pid is our unreaped child.
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-            }
-        }
+        let mut list = self.list();
+        list.stopping = true;
+        list.pids.iter().copied().for_each(term);
+        self.0.1.notify_all();
+        let wait = list.stop_wait;
+        let _ = self
+            .0
+            .1
+            .wait_timeout_while(list, wait, |list| list.starting > 0);
+    }
+}
+
+/// Send SIGTERM to `pid`, an unreaped child of ours.
+fn term(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        // SAFETY: kill has no memory effects; the pid is our unreaped child.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
     }
 }
 
@@ -438,20 +527,35 @@ impl<'a> Notifier<'a> {
     }
 }
 
-/// Follow one remote source for good, reconnecting every [`RETRY_SECS`]
-/// when its stream ends or can't start.
+/// Follow one remote source until the watcher stops, reconnecting every
+/// [`RETRY_SECS`] when its stream ends or can't start.
 fn follow_remote(source: &Source, streams: &Streams) {
-    let cli = source.cli();
-    let cases = CasesCli::default();
-    let mut notifier = Notifier::new(source.clone(), &cli, &cases);
-    loop {
+    follow_remote_with(source, streams, &source.cli(), &CasesCli::default());
+}
+
+/// [`follow_remote`], through `cli` and `cases`.
+fn follow_remote_with(source: &Source, streams: &Streams, cli: &rex::Cli, cases: &dyn Cases) {
+    let mut notifier = Notifier::new(source.clone(), cli, cases);
+    while let Some(starting) = streams.start() {
         let (tx, rx) = mpsc::channel();
-        if let Ok(mut child) = events::spawn(&cli, &source.session, tx, |e| e) {
-            streams.add(child.id());
-            if notifier.refresh(true).is_ok() {
+        let spawned = events::spawn(cli, &source.session, tx, |e| e);
+        let listed = starting.started(spawned.as_ref().ok().map(std::process::Child::id));
+        if let Ok(mut child) = spawned {
+            if !listed {
+                // The watcher stopped while this stream started.
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            // No case opens once the watcher is stopping.
+            if !streams.stopping() && notifier.refresh(true).is_ok() {
                 // A quiet stream still retries the blocks whose read failed.
                 loop {
-                    match rx.recv_timeout(notifier.reread_after()) {
+                    let next = rx.recv_timeout(notifier.reread_after());
+                    if streams.stopping() {
+                        break;
+                    }
+                    match next {
                         Ok(Some(event)) => notifier.apply(event),
                         Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -465,7 +569,9 @@ fn follow_remote(source: &Source, streams: &Streams) {
             streams.remove(child.id());
             let _ = child.wait();
         }
-        std::thread::sleep(Duration::from_secs(RETRY_SECS));
+        if streams.wait_stop(Duration::from_secs(RETRY_SECS)) {
+            return;
+        }
     }
 }
 
@@ -642,8 +748,8 @@ mod tests {
         let sleep = || Command::new("sleep").arg("30").spawn().unwrap();
         let (mut kept, mut gone) = (sleep(), sleep());
         let streams = Streams::default();
-        streams.add(kept.id());
-        streams.add(gone.id());
+        add(&streams, kept.id());
+        add(&streams, gone.id());
         streams.remove(gone.id());
         streams.kill_all();
         assert_eq!(kept.wait().unwrap().signal(), Some(libc::SIGTERM));
@@ -651,6 +757,122 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         gone.kill().unwrap();
         assert_eq!(gone.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    /// List `pid` as a follower would: start, then started.
+    fn add(streams: &Streams, pid: u32) -> bool {
+        streams.start().unwrap().started(Some(pid))
+    }
+
+    /// Wait up to 10 s for `cond` on the stream list.
+    fn until(streams: &Streams, cond: impl Fn(&StreamList) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !cond(&streams.list()) {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_stream_being_started_as_the_watcher_stops_is_ended() {
+        use std::os::unix::process::ExitStatusExt;
+        let streams = Streams::default();
+        // Long enough that only the follower ends kill_all's wait.
+        streams.list().stop_wait = Duration::from_secs(600);
+        // A follower is starting its stream as `rex do` ends.
+        let starting = streams.start().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let stopper = streams.clone();
+        std::thread::spawn(move || {
+            stopper.kill_all();
+            let _ = done_tx.send(());
+        });
+        until(&streams, |list| list.stopping);
+        // kill_all waits for it.
+        assert!(done_rx.try_recv().is_err());
+        let mut late = Command::new("sleep").arg("5").spawn().unwrap();
+        assert!(!starting.started(Some(late.id())));
+        assert_eq!(late.wait().unwrap().signal(), Some(libc::SIGTERM));
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // And no stream starts after.
+        assert!(streams.start().is_none());
+    }
+
+    #[test]
+    fn a_follower_that_gives_up_starting_does_not_hold_up_the_stop() {
+        let streams = Streams::default();
+        streams.list().stop_wait = Duration::from_secs(600);
+        drop(streams.start().unwrap());
+        // Returns at once: nothing is being started.
+        streams.kill_all();
+        assert_eq!(streams.list().starting, 0);
+    }
+
+    #[test]
+    fn streams_still_end_after_a_follower_panicked_holding_the_list() {
+        use std::os::unix::process::ExitStatusExt;
+        let streams = Streams::default();
+        let holder = streams.clone();
+        let _ = std::thread::spawn(move || {
+            let _list = holder.list();
+            panic!("a follower panics");
+        })
+        .join();
+        assert!(streams.0.0.is_poisoned());
+        let mut stream = Command::new("sleep").arg("5").spawn().unwrap();
+        assert!(add(&streams, stream.id()));
+        streams.kill_all();
+        assert_eq!(stream.wait().unwrap().signal(), Some(libc::SIGTERM));
+    }
+
+    /// A fake `rex` in `dir`: `events` notes it ran and streams nothing
+    /// until ended; `api` lists no blocks.
+    fn fake_rex(dir: &Path) -> crate::rex::Cli {
+        let bin = dir.join("rex");
+        sh_script(
+            &bin,
+            &format!(
+                r#"case "$1" in
+  events) : > "{dir}/events"; exec sleep 30 ;;
+  api) echo '{{"blocks":[]}}' ;;
+esac"#,
+                dir = dir.display()
+            ),
+        );
+        crate::rex::Cli::with_bin(bin)
+    }
+
+    #[test]
+    fn a_follower_ends_its_stream_and_returns_when_the_watcher_stops() {
+        let dir = lock::temp_dir("watch-follower-stops");
+        lock::make_dir(&dir).unwrap();
+        let cli = fake_rex(&dir);
+        let streams = Streams::default();
+        let (done_tx, done_rx) = mpsc::channel();
+        let follower = streams.clone();
+        std::thread::spawn(move || {
+            let cases = FakeCases::default();
+            follow_remote_with(&away(), &follower, &cli, &cases);
+            let _ = done_tx.send(());
+        });
+        until(&streams, |list| list.pids.len() == 1);
+        streams.kill_all();
+        // It ends the stream and returns, without waiting out its retry.
+        done_rx
+            .recv_timeout(Duration::from_secs(RETRY_SECS))
+            .unwrap();
+        assert!(streams.list().pids.is_empty());
+    }
+
+    #[test]
+    fn a_follower_started_after_the_watcher_stops_starts_no_stream() {
+        let dir = lock::temp_dir("watch-follower-late");
+        lock::make_dir(&dir).unwrap();
+        let cli = fake_rex(&dir);
+        let streams = Streams::default();
+        streams.kill_all();
+        follow_remote_with(&away(), &streams, &cli, &FakeCases::default());
+        assert!(!dir.join("events").exists());
     }
 
     /// An executable `sh` script at `path`. Written by a child process, so no
@@ -740,7 +962,7 @@ mod tests {
         let follow = move |source: &Source, streams: &Streams| {
             let held = Lock::try_acquire(&lock).unwrap().is_none();
             let mut stream = Command::new("sleep").arg("30").spawn().unwrap();
-            streams.add(stream.id());
+            add(streams, stream.id());
             std::fs::write(d.join(source.name()), "").unwrap();
             let signal = stream.wait().unwrap().signal();
             let _ = tx.send((source.name().to_owned(), held, signal));
