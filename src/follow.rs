@@ -798,6 +798,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_state_file_restores_every_worker() {
+        let dir = reports_dir("restore");
+        let path = dir.join(STATE_FILE);
+        std::fs::write(
+            &path,
+            r#"{"block:a":{"label":"w-a","state":"done","turn":5,"since":7,"printed":false,"ready":true},
+                "block:b":{"label":"w-b","host":"bert","state":"working","turn":1,"since":2,"printed":true,"ready":false,"extra":1}}"#,
+        )
+        .unwrap();
+        let t = Tracker::load(&path);
+        assert!(t.primed && t.restored);
+        assert_eq!(t.seen.len(), 2);
+        let a = &t.seen["block:a"];
+        assert_eq!(
+            (a.label.as_str(), a.host.as_deref(), a.state.as_str()),
+            ("w-a", None, "done")
+        );
+        assert_eq!((a.turn, a.since, a.printed, a.ready), (5, 7, false, true));
+        let b = &t.seen["block:b"];
+        assert_eq!(b.host.as_deref(), Some("bert"));
+        assert_eq!(b.name(), source::qualify("bert", "w-b"));
+        // An empty object is a restart with no workers, not a fresh start.
+        std::fs::write(&path, "{}").unwrap();
+        let t = Tracker::load(&path);
+        assert!(t.primed && t.restored && t.seen.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_bad_worker_in_the_state_file_makes_a_fresh_start() {
+        let dir = reports_dir("bad-worker");
+        let path = dir.join(STATE_FILE);
+        let good = json!({"label":"w-a","host":"bert","state":"done","turn":5,"since":7,"printed":false,"ready":true});
+        let mut bad = Vec::new();
+        for key in ["label", "state", "turn", "since", "printed", "ready"] {
+            let mut missing = good.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            bad.push(missing);
+            let mut wrong = good.clone();
+            wrong[key] = json!([]);
+            bad.push(wrong);
+        }
+        // A host that isn't a string is no host, not a bad worker.
+        let mut odd_host = good.clone();
+        odd_host["host"] = json!(3);
+        std::fs::write(&path, json!({"block:a": odd_host}).to_string()).unwrap();
+        assert_eq!(Tracker::load(&path).seen["block:a"].host, None);
+        for worker in bad {
+            let state = json!({"block:good": good, "block:bad": worker});
+            std::fs::write(&path, state.to_string()).unwrap();
+            let t = Tracker::load(&path);
+            assert!(!t.primed && !t.restored && t.seen.is_empty(), "{state}");
+        }
+        // So is a file that isn't an object of workers.
+        for text in ["[]", "3", "null", r#"{"block:a":3}"#] {
+            std::fs::write(&path, text).unwrap();
+            let t = Tracker::load(&path);
+            assert!(!t.primed && t.seen.is_empty(), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     mod sources {
         use super::*;
         use crate::events::Event;
