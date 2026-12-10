@@ -315,7 +315,8 @@ mod tests {
             );
             assert_eq!(parse(&line(kind, "{}")), None, "{kind}");
         }
-        // Other block events, as in the fixtures, change nothing listed.
+        // Other block events change nothing listed: `block_owner_changed` is in
+        // the fixtures; the other two are made up.
         for kind in ["block_owner_changed", "block_moved", "label_changed"] {
             assert_eq!(parse(&line(kind, r#"{"block_id":"b"}"#)), None, "{kind}");
         }

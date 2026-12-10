@@ -856,7 +856,7 @@ mod tests {
         for text in ["[]", "3", "null", r#"{"block:a":3}"#] {
             std::fs::write(&path, text).unwrap();
             let t = Tracker::load(&path);
-            assert!(!t.primed && t.seen.is_empty(), "{text}");
+            assert!(!t.primed && !t.restored && t.seen.is_empty(), "{text}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
