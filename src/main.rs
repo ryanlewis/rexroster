@@ -38,7 +38,7 @@ fn main() -> ExitCode {
 const AGENT_GUIDE: &str = include_str!("../docs/agent.md");
 
 fn run(cli: Cli) -> Result<()> {
-    // Checked before REX_SESSION is, by every command but skill and lua.
+    // Checked by every command but skill and lua, before any REX_SESSION check.
     let flags = cli
         .subcommand_display()
         .and_then(|display| Ok((display, cli.subcommand_sources()?)));
@@ -230,8 +230,6 @@ fn run_pin(session: &str, lead: &str, label: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Start the watcher in the background when the config wants one. A failure
-/// is a warning: the roster and the worker don't depend on it.
 /// The config file's sources for `events`, unless `--source` flags replace
 /// them. A config file `events` can't read is no reason to stop following
 /// the lead's own workers: it gives a warning line and no sources.
@@ -253,6 +251,8 @@ fn events_sources(
     }
 }
 
+/// Start the watcher in the background when the config wants one. A failure
+/// is a warning: the roster and the worker don't depend on it.
 /// `args` are passed on to `watch`: `open`'s `--source` flags.
 fn start_watcher(exe: &std::path::Path, args: &[String]) {
     let opts = match config::load_strict(config::path().as_deref()) {
