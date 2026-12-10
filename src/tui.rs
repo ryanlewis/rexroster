@@ -1666,6 +1666,29 @@ mod tests {
         key(KeyCode::Char(c))
     }
 
+    thread_local! {
+        /// The directories `own_dir` made on this test's thread, removed
+        /// when the thread, and so the test, ends.
+        static OWN_DIRS: std::cell::RefCell<Vec<crate::lock::TempDir>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A directory no other test shares, kept until this test ends.
+    fn own_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = crate::lock::temp_dir(&format!("tui-app-{n}"));
+        let path = dir.to_path_buf();
+        OWN_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
+        path
+    }
+
+    #[test]
+    fn each_app_has_its_own_pin() {
+        let rex = Fake::default();
+        assert_ne!(app(&rex).pin, app(&rex).pin);
+    }
+
     fn app(rex: &dyn Rex) -> App<'_> {
         App {
             rex,
@@ -1694,7 +1717,7 @@ mod tests {
             config_path: None,
             panel: None,
             panel_area: Rect::default(),
-            pin: crate::lock::temp_dir("tui-pin").join("pin"),
+            pin: own_dir().join("pin"),
             guard: pin::Guard::default(),
             leaving: None,
             confirm_failing_since: None,
