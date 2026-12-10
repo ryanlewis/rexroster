@@ -167,17 +167,17 @@ mod tests {
         bin
     }
 
-    /// Everything `spawn` sends, up to and including the end of the stream.
-    fn received(rx: &std::sync::mpsc::Receiver<Option<Event>>) -> Vec<Option<Event>> {
+    /// Everything `spawn` sends from `cli`, up to and including the end of
+    /// the stream, once `rex events` has exited.
+    fn received(cli: &rex::Cli) -> Vec<Option<Event>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut child = spawn(cli, "session:s", tx, |e| e).unwrap();
         let mut got = Vec::new();
-        loop {
-            let msg = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-            let end = msg.is_none();
-            got.push(msg);
-            if end {
-                return got;
-            }
+        while got.last() != Some(&None) {
+            got.push(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
         }
+        child.wait().unwrap();
+        got
     }
 
     #[test]
@@ -185,17 +185,14 @@ mod tests {
         let dir = crate::lock::temp_dir("events-spawn");
         let out = format!("noise\n{CREATED}\n{CLOSED}\n");
         let cli = rex::Cli::with_bin(fake_rex(&dir, &out));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut child = spawn(&cli, "session:s", tx, |e| e).unwrap();
         assert_eq!(
-            received(&rx),
+            received(&cli),
             [
                 Some(Event::BlockCreated("b1".into())),
                 Some(Event::BlockClosed("b1".into())),
                 None
             ]
         );
-        child.wait().unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("args")).unwrap(),
             "events -s session:s --json\n"
@@ -206,10 +203,7 @@ mod tests {
     fn spawn_asks_another_server_with_a_timeout() {
         let dir = crate::lock::temp_dir("events-spawn-server");
         let cli = rex::Cli::with_bin(fake_rex(&dir, "")).on(Some("bert".into()));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut child = spawn(&cli, "session:s", tx, |e| e).unwrap();
-        assert_eq!(received(&rx), [None]);
-        child.wait().unwrap();
+        assert_eq!(received(&cli), [None]);
         assert_eq!(
             std::fs::read_to_string(dir.join("args")).unwrap(),
             "-S bert --timeout 5s events -s session:s --json\n"
@@ -221,13 +215,10 @@ mod tests {
         let dir = crate::lock::temp_dir("events-spawn-utf8");
         let out = format!("{CREATED}\n\\377\n{CLOSED}\n");
         let cli = rex::Cli::with_bin(fake_rex(&dir, &out));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut child = spawn(&cli, "session:s", tx, |e| e).unwrap();
         assert_eq!(
-            received(&rx),
+            received(&cli),
             [Some(Event::BlockCreated("b1".into())), None]
         );
-        child.wait().unwrap();
     }
 
     #[test]
