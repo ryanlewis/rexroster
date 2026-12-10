@@ -91,7 +91,8 @@ fn block_event(block: String, payload: &Value) -> Option<Event> {
         },
         // A removal names its records in `ids`; a null `ids` is the root.
         // A null inside `ids` names nothing: the watcher's Lua never sees it,
-        // as rex.json drops nulls from arrays. Nor does any other non-string.
+        // as rex.json drops nulls from arrays. Any other non-string names
+        // nothing too.
         "program_status_removed" | "program_status_cleared" => {
             let ids = match inner["ids"].as_array() {
                 Some(ids) => ids
