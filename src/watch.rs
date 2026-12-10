@@ -22,7 +22,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -36,6 +36,10 @@ use crate::rex::{self, Rex};
 use crate::source::Source;
 
 const SCRIPT: &str = include_str!("../lua/blocked-float.lua");
+
+/// How long a block whose records couldn't be read waits before it is read
+/// again, so a block that always fails doesn't stall the event stream.
+const REREAD_SECS: u64 = 30;
 
 /// The script to run: a line that sets `NOTIFY`, then the built-in script.
 pub fn script(notify: Notify) -> String {
@@ -205,13 +209,15 @@ struct Watched {
     case: Option<String>,
     /// Whether its records have been read since it was listed.
     read: bool,
+    /// When a block whose read failed may be read again.
+    retry_after: Option<Instant>,
 }
 
 impl Watched {
     /// Take in a record: the meta record marks a worker; the root is kept.
     fn record(&mut self, id: &str, record: Record) {
         if id == "meta" {
-            self.worker |= record.app == "rexlead";
+            self.worker = record.app == "rexlead";
         } else if id.is_empty() {
             self.root = Some(record);
         }
@@ -228,6 +234,8 @@ pub struct Notifier<'a> {
     rex: &'a dyn Rex,
     cases: &'a dyn Cases,
     blocks: HashMap<String, Watched>,
+    /// How long a failed read waits before it is tried again.
+    reread_after: Duration,
 }
 
 impl<'a> Notifier<'a> {
@@ -237,6 +245,7 @@ impl<'a> Notifier<'a> {
             rex,
             cases,
             blocks: HashMap::new(),
+            reread_after: Duration::from_secs(REREAD_SECS),
         }
     }
 
@@ -253,9 +262,10 @@ impl<'a> Notifier<'a> {
             keep
         });
         for info in list {
-            let read = self.was_read(&info.id);
+            let new = !self.blocks.contains_key(&info.id);
+            let due = self.due(&info.id);
             self.blocks.entry(info.id.clone()).or_default().label = info.label;
-            if (all || !read) && self.read(&info.id) {
+            if (all || new || due) && self.read(&info.id) {
                 self.settle(&info.id);
             }
         }
@@ -263,8 +273,8 @@ impl<'a> Notifier<'a> {
     }
 
     /// Read a listed block's records afresh. Whether they were read; a block
-    /// whose records couldn't be read is read again on its next refresh or
-    /// status event.
+    /// whose records couldn't be read is read again on its first refresh or
+    /// status event after [`REREAD_SECS`].
     fn read(&mut self, block: &str) -> bool {
         if !self.blocks.contains_key(block) {
             return false;
@@ -277,8 +287,11 @@ impl<'a> Notifier<'a> {
         };
         w.read = status.is_ok();
         let Ok(status) = status else {
+            w.retry_after = Some(Instant::now() + self.reread_after);
             return false;
         };
+        w.retry_after = None;
+        w.worker = false;
         w.root = None;
         for r in status["records"].as_array().into_iter().flatten() {
             if let Some(record) = Record::from_json(r) {
@@ -288,12 +301,11 @@ impl<'a> Notifier<'a> {
         true
     }
 
-    /// Read and settle a listed block whose records haven't been read.
-    /// Whether it was read now: its records are then fresher than the event
-    /// that prompted it.
+    /// Read and settle a listed block whose records haven't been read, if
+    /// it is due. Whether it was read now: its records are then fresher than
+    /// the event that prompted it.
     fn reread(&mut self, block: &str) -> bool {
-        let unread = self.blocks.get(block).is_some_and(|w| !w.read);
-        if !unread || !self.read(block) {
+        if !self.due(block) || !self.read(block) {
             return false;
         }
         self.settle(block);
@@ -310,8 +322,15 @@ impl<'a> Notifier<'a> {
                     self.cases.withdraw(&case);
                 }
             }
-            // A block that isn't listed is left alone until it is.
             Event::Status { block, id, record } => {
+                // A block missed by the listing is listed and read now; one
+                // the listing doesn't have is left alone.
+                if !self.blocks.contains_key(&block) {
+                    let _ = self.refresh(false);
+                    if self.was_read(&block) {
+                        return;
+                    }
+                }
                 if self.reread(&block) {
                     return;
                 }
@@ -324,10 +343,13 @@ impl<'a> Notifier<'a> {
                 if self.reread(&block) {
                     return;
                 }
-                if ids.iter().any(String::is_empty)
-                    && let Some(w) = self.blocks.get_mut(&block)
-                {
-                    w.root = None;
+                if let Some(w) = self.blocks.get_mut(&block) {
+                    if ids.iter().any(String::is_empty) {
+                        w.root = None;
+                    }
+                    if ids.iter().any(|id| id == "meta") {
+                        w.worker = false;
+                    }
                 }
                 self.settle(&block);
             }
@@ -338,6 +360,13 @@ impl<'a> Notifier<'a> {
     /// Whether `block`'s records have been read since it was listed.
     fn was_read(&self, block: &str) -> bool {
         self.blocks.get(block).is_some_and(|w| w.read)
+    }
+
+    /// Whether `block` is listed, unread, and past any wait after a failed read.
+    fn due(&self, block: &str) -> bool {
+        self.blocks
+            .get(block)
+            .is_some_and(|w| !w.read && w.retry_after.is_none_or(|t| Instant::now() >= t))
     }
 
     /// Open a case for `block` if it is a worker now blocked without one,
@@ -914,6 +943,7 @@ exit {code}"#,
         rex.fail("block:w program_status");
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
         n.refresh(true).unwrap();
         assert!(cases.log.borrow().is_empty());
         // Its next status reads that block alone, so it is known for a worker.
@@ -941,6 +971,7 @@ exit {code}"#,
         rex.fail("block:w program_status");
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
         n.refresh(true).unwrap();
         rex.heal();
         // Any refresh reads it, and settles it on what it read.
@@ -956,6 +987,7 @@ exit {code}"#,
         worker(&rex, "docs", "working");
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
         n.refresh(true).unwrap();
         blocked_worker(&rex, "docs");
         rex.fail("block:w program_status");
@@ -974,6 +1006,7 @@ exit {code}"#,
         rex.fail("block:w program_status");
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
         n.refresh(true).unwrap();
         rex.heal();
         // The read says working, which is newer than the queued event.
@@ -989,6 +1022,7 @@ exit {code}"#,
         rex.fail("block:w program_status");
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
         n.refresh(true).unwrap();
         rex.heal();
         n.apply(Event::StatusRemoved {
@@ -1001,20 +1035,97 @@ exit {code}"#,
     #[test]
     fn a_status_on_an_unlisted_block_is_ignored() {
         use crate::rex::fake::Fake;
+        use serde_json::json;
         let rex = Fake::default();
         blocked_worker(&rex, "docs");
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         n.apply(Event::BlockClosed("block:w".into()));
-        let calls = rex.methods().len();
-        n.apply(sub("block:w"));
+        rex.on("session.list_blocks", json!({"blocks": []}));
+        // A late event for the closed block: the listing doesn't have it.
         n.apply(root("block:w", "blocked"));
-        assert_eq!(rex.methods().len(), calls);
+        n.apply(sub("block:w"));
+        assert_eq!(rex.params("block:w program_status").len(), 1);
         assert_eq!(
             *cases.log.borrow(),
             ["open bert/docs: Allow push?", "withdraw case-1"]
         );
+    }
+
+    #[test]
+    fn a_status_on_a_block_the_listing_missed_reads_it() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        let rex = Fake::default();
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        // Its block_created was lost; its status is the first we hear of it.
+        blocked_worker(&rex, "docs");
+        n.apply(root("block:w", "working"));
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+        // It is tracked from then on.
+        rex.on("block:w program_status", json!({"records": []}));
+        n.apply(root("block:w", "working"));
+        assert_eq!(rex.params("block:w program_status").len(), 1);
+        assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
+    }
+
+    #[test]
+    fn a_failed_read_waits_before_it_is_tried_again() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        rex.fail("block:w program_status");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(sub("block:w"));
+        n.apply(Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: vec!["sub".into()],
+        });
+        n.apply(Event::BlockChanged("block:x".into()));
+        assert_eq!(rex.params("block:w program_status").len(), 1);
+        // A reconnect reads every block regardless.
+        n.refresh(true).unwrap();
+        assert_eq!(rex.params("block:w program_status").len(), 2);
+    }
+
+    #[test]
+    fn a_block_untagged_since_it_was_read_is_no_longer_a_worker() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        let rex = Fake::default();
+        worker(&rex, "docs", "working");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        // Read afresh without its meta record, it is not a worker.
+        rex.on(
+            "block:w program_status",
+            json!({"records": [{"app": "claude-code", "state": "blocked"}]}),
+        );
+        n.refresh(true).unwrap();
+        n.apply(root("block:w", "blocked"));
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn removing_the_meta_record_unmarks_the_worker() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        worker(&rex, "docs", "working");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: vec!["meta".into()],
+        });
+        n.apply(root("block:w", "blocked"));
+        assert!(cases.log.borrow().is_empty());
     }
 
     #[test]
