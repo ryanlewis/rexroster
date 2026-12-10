@@ -945,8 +945,9 @@ impl App<'_> {
                 if m.kind == MouseEventKind::Down(MouseButton::Left) && self.panel.is_some() =>
             {
                 let a = self.panel_area;
-                let inside = a.contains((m.column, m.row).into());
-                if inside && let Some(panel) = &mut self.panel {
+                if a.contains((m.column, m.row).into())
+                    && let Some(panel) = &mut self.panel
+                {
                     panel.click(usize::from(m.row - a.y), &mut self.opts);
                 }
             }
