@@ -389,11 +389,15 @@ impl App<'_> {
         B::Error: Send + Sync + 'static,
     {
         loop {
-            let rows = self.rows(now());
+            let mut rows = self.rows(now());
             if !self.done(now()) {
                 self.confirm_failing_since = None;
             } else if self.confirm_exit(Instant::now(), rx) {
                 return Ok(());
+            } else {
+                // The check refreshed the model, or took events off the
+                // channel: the rows may have changed.
+                rows = self.rows(now());
             }
             self.pass(terminal, &rows)?;
             let (held, first, mut needs) = self.wait(&rows, rx)?;
@@ -4143,6 +4147,29 @@ mod tests {
         res.unwrap();
         assert_eq!(rex.params("session.view").len(), 2);
         assert!(start.elapsed() < IDLE_TICK, "woke before the tick");
+    }
+
+    #[test]
+    fn a_worker_found_by_the_exit_check_is_drawn_at_once() {
+        // The model says done, but the confirming listing finds a worker.
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:a", "label": "fix", "placement": "detached"}]}),
+        );
+        let meta = json!({"lead": "block:lead", "task": "t"}).to_string();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"id": "meta", "app": "rexlead", "state": "idle", "msg": meta}]}),
+        );
+        let dir = crate::lock::temp_dir("tui-run-found");
+        let mut a = app(&rex);
+        a.pin = dir.join("pin");
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Term(press('q'))).unwrap();
+        let (res, screen) = run_loop(&mut a, &tx, &rx);
+        res.unwrap();
+        assert!(screen.contains("fix"), "{screen}");
     }
 
     #[test]
