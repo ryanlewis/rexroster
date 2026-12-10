@@ -3672,4 +3672,206 @@ mod tests {
         a.fit_if_due();
         assert!(a.fit.retry_at.is_some(), "the resize's fit is retried");
     }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> TermEvent {
+        TermEvent::Mouse(ratatui::crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn left_click(column: u16, row: u16) -> TermEvent {
+        mouse(MouseEventKind::Down(MouseButton::Left), column, row)
+    }
+
+    #[test]
+    fn ctrl_c_quits_even_from_the_panel() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let ctrl = |c| {
+            TermEvent::Key(ratatui::crossterm::event::KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::CONTROL,
+            ))
+        };
+        assert!(a.on_terminal_event(&ctrl('c'), &[]));
+        // Without Ctrl, c is an unbound key.
+        assert!(!a.on_terminal_event(&TermEvent::Key(KeyCode::Char('c').into()), &[]));
+
+        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
+        a.on_terminal_event(&TermEvent::Key(KeyCode::Enter.into()), &[]);
+        assert!(a.on_terminal_event(&ctrl('c'), &[]));
+        // The panel is left open: nothing is saved on the way out.
+        assert!(a.panel.is_some());
+        assert_eq!(a.config_error, None);
+
+        // Ctrl with another key acts as that key. Pins current behaviour;
+        // suspected bug: Ctrl+<key> was probably not meant to act (Ctrl+L focuses the lead).
+        let mut a = app(&rex);
+        let rows = [
+            row("block:1", "a", "idle", false),
+            row("block:2", "b", "idle", false),
+        ];
+        assert!(!a.on_terminal_event(&ctrl('j'), &rows));
+        assert_eq!(a.selected.as_deref(), Some("block:2"));
+    }
+
+    #[test]
+    fn a_key_release_does_nothing_and_an_unbound_key_only_clears_errors() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let rows = [row("block:1", "a", "idle", false)];
+        a.error = Some("boom".into());
+        a.config_error = Some("bad config".into());
+        a.pin_error = Some("pin".into());
+        let release = ratatui::crossterm::event::KeyEvent::new_with_kind(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert!(!a.on_terminal_event(&TermEvent::Key(release), &rows));
+        assert_eq!(a.error.as_deref(), Some("boom"), "a release isn't a press");
+
+        assert!(!a.on_terminal_event(&TermEvent::Key(KeyCode::Char('x').into()), &rows));
+        assert_eq!((a.error, a.config_error, a.pin_error), (None, None, None));
+        assert_eq!(a.selected, None);
+        assert_eq!(a.opts, Options::default());
+        assert!(a.panel.is_none());
+        assert!(rex.methods().is_empty());
+    }
+
+    #[test]
+    fn enter_with_no_workers_does_nothing() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        assert!(!a.on_terminal_event(&TermEvent::Key(KeyCode::Enter.into()), &[]));
+        assert!(rex.methods().is_empty());
+    }
+
+    #[test]
+    fn a_click_in_the_panel_cycles_the_option_under_it() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let rows = [row("block:1", "a", "idle", false)];
+        // Draw the list first, so a click that reached it would pick block:1.
+        render_at(&mut a, &rows, 32, 6);
+        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &rows);
+        render_at(&mut a, &rows, 32, 6);
+        // Line 2 is the second option, view.
+        a.on_terminal_event(&left_click(3, 2), &rows);
+        assert_eq!(a.opts.view, View::Expanded);
+        assert_eq!(a.panel.as_ref().unwrap().cursor, 1);
+        // The heading and the hint line below the options do nothing. The hint
+        // line is ignored only because Panel::click drops index 4. Pins current
+        // behaviour; suspected bug: the click handler doesn't check
+        // m.row < panel_area.bottom(), so with a rounded border a click on the
+        // bottom border row cycles a hidden option and saves it.
+        let before = a.opts;
+        a.on_terminal_event(&left_click(3, 0), &rows);
+        a.on_terminal_event(&left_click(3, 5), &rows);
+        // Nor does a click just past the panel's right edge.
+        a.on_terminal_event(&left_click(32, 2), &rows);
+        assert_eq!(a.opts, before);
+        assert_eq!(a.panel.as_ref().unwrap().cursor, 1);
+        // While the panel is open a click never picks a worker.
+        assert_eq!(a.selected, None);
+        assert!(a.last_click.is_none());
+        assert!(rex.methods().is_empty());
+    }
+
+    #[test]
+    fn a_click_off_the_rows_or_with_another_button_does_nothing() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let rows = [
+            row("block:1", "a", "idle", false),
+            row("block:2", "b", "idle", false),
+        ];
+        render(&mut a, &rows);
+        // Below the last worker.
+        a.on_terminal_event(&left_click(5, 4), &rows);
+        assert_eq!((a.selected.as_ref(), a.last_click.as_ref()), (None, None));
+        // Past the right edge.
+        a.on_terminal_event(&left_click(60, 1), &rows);
+        assert_eq!(a.selected, None);
+        // Lines drawn for rows that have since gone.
+        a.on_terminal_event(&left_click(5, 1), &rows[..1]);
+        assert_eq!(a.selected, None);
+        for kind in [
+            MouseEventKind::Down(MouseButton::Right),
+            MouseEventKind::Up(MouseButton::Left),
+            MouseEventKind::ScrollDown,
+        ] {
+            assert!(!a.on_terminal_event(&mouse(kind, 5, 1), &rows));
+        }
+        assert!(!a.on_terminal_event(&TermEvent::Paste("q".into()), &rows));
+        assert_eq!(a.selected, None);
+        assert!(rex.methods().is_empty());
+    }
+
+    #[test]
+    fn a_second_click_after_the_double_click_window_is_a_single_click() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let rows = [row("block:1", "a", "idle", false)];
+        render(&mut a, &rows);
+        a.on_terminal_event(&left_click(5, 0), &rows);
+        let t = a.last_click.as_ref().unwrap().1;
+        std::thread::sleep(DOUBLE_CLICK + Duration::from_millis(20));
+        a.on_terminal_event(&left_click(5, 0), &rows);
+        assert!(rex.methods().is_empty());
+        assert!(a.last_click.as_ref().unwrap().1 > t, "the window restarts");
+    }
+
+    #[test]
+    fn a_fit_needs_its_own_block() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        let mut a = app(&rex);
+        a.model.me = None;
+        a.note_rows(3);
+        a.fit_layer();
+        assert!(rex.methods().is_empty());
+        assert!(!a.fit.dirty, "the request is used up");
+        assert_eq!(a.fit.retry_at, None);
+    }
+
+    #[test]
+    fn a_view_without_the_roster_layer_retries_only_a_resize() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        let mut a = app(&rex);
+        a.model.me = Some("block:gone".into());
+        a.fit.place = true;
+        a.fit_layer();
+        assert_eq!(rex.methods(), ["session.view"]);
+        // Pins current behaviour; suspected bug: fit.place is taken before the
+        // view is fetched, so a failed or layerless view drops the move for good.
+        assert_eq!(a.fit.retry_at, None, "a move alone isn't retried");
+
+        a.note_rows(3);
+        a.fit_layer();
+        assert!(rex.params("session.resize_layer").is_empty());
+        assert!(a.fit.retry_at.is_some());
+        assert_eq!(a.fit.retries, 1);
+    }
+
+    #[test]
+    fn a_failed_resize_shows_and_is_not_taken_as_set() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        rex.fail("session.resize_layer");
+        let mut a = app(&rex);
+        a.model.me = Some("block:roster".into());
+        a.note_rows(3);
+        a.fit_layer();
+        assert!(a.error.as_deref().unwrap().contains("session.resize_layer"));
+        // Where it was, not where the failed resize would have put it.
+        assert_eq!(a.follow.set, Some([0.72, 0.02, 0.27, 0.12]));
+        // Pins current behaviour; suspected bug: a failed resize still counts as
+        // an attempt and sets last_resize, and is never retried.
+        assert_eq!(a.fit.attempts, 1, "the attempt still counts");
+    }
 }
