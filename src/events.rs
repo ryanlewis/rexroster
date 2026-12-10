@@ -122,7 +122,11 @@ where
     // A stream on a quiet session would otherwise outlive a killed caller.
     rex::die_with_parent(&mut cmd);
     let mut child = cmd.spawn().context("starting rex events")?;
-    let stdout = child.stdout.take().context("rex events has no stdout")?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("rex events has no stdout");
+    };
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
