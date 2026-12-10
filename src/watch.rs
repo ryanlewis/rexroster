@@ -670,18 +670,6 @@ mod tests {
         assert!(ok, "writing {}", path.display());
     }
 
-    /// Whether `lock` can be taken within a few seconds. A process spawned
-    /// by another test while the lock fd was inheritable may hold it briefly.
-    fn freed(lock: &Path) -> bool {
-        (0..500).any(|_| {
-            let free = Lock::try_acquire(lock).unwrap().is_some();
-            if !free {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            free
-        })
-    }
-
     /// A follower that reports each source it is started for.
     fn reporter(tx: mpsc::Sender<String>) -> impl Fn(&Source, &Streams) + Clone + Send + 'static {
         move |source: &Source, _: &Streams| {
@@ -703,7 +691,7 @@ mod tests {
         );
         // No remote is followed without `rex do`.
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
-        assert!(freed(&path));
+        assert!(lock::freed(&path));
     }
 
     #[test]
@@ -720,7 +708,7 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(10)).unwrap(),
             "bert:session:away"
         );
-        assert!(freed(&path));
+        assert!(lock::freed(&path));
     }
 
     #[test]
@@ -770,7 +758,7 @@ mod tests {
                 ("h2".to_owned(), true, Some(libc::SIGTERM)),
             ]
         );
-        assert!(freed(&path));
+        assert!(lock::freed(&path));
     }
 
     #[test]
@@ -803,7 +791,7 @@ mod tests {
         let args = ["--source".to_owned(), "bert:session:away".to_owned()];
         assert!(start(&exe, &args, &path).unwrap());
         // The probe is let go: the new watcher takes the lock itself.
-        assert!(freed(&path));
+        assert!(lock::freed(&path));
         let got = (0..1000)
             .find_map(|_| {
                 std::fs::read_to_string(&out).ok().or_else(|| {
