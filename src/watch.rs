@@ -497,7 +497,7 @@ mod tests {
         };
         rex.on("block:w program_status", records("working"));
         let cases = FakeCases::default();
-        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         assert!(cases.log.borrow().is_empty());
         // The stream drops; the worker blocks meanwhile; it comes back.
@@ -569,9 +569,8 @@ mod tests {
 
     /// A follower that reports each source it is started for.
     fn reporter(tx: mpsc::Sender<String>) -> impl Fn(&Source, &Streams) + Clone + Send + 'static {
-        let tx = std::sync::Arc::new(std::sync::Mutex::new(tx));
         move |source: &Source, _: &Streams| {
-            let _ = tx.lock().unwrap().send(source.to_string());
+            let _ = tx.send(source.to_string());
         }
     }
 
@@ -633,7 +632,6 @@ mod tests {
         .env("REX_SESSION", "session:mine")
         .env("REX_BLOCK", "block:mine");
         let (tx, rx) = mpsc::channel();
-        let tx = std::sync::Arc::new(std::sync::Mutex::new(tx));
         let (d, lock) = (dir.to_path_buf(), path.clone());
         let follow = move |source: &Source, streams: &Streams| {
             let held = Lock::try_acquire(&lock).unwrap().is_none();
@@ -641,10 +639,7 @@ mod tests {
             streams.add(stream.id());
             std::fs::write(d.join(source.name()), "").unwrap();
             let signal = stream.wait().unwrap().signal();
-            let _ = tx
-                .lock()
-                .unwrap()
-                .send((source.name().to_owned(), held, signal));
+            let _ = tx.send((source.name().to_owned(), held, signal));
         };
         run_with(rex, Notify::Cases, &remotes, &path, follow).unwrap();
         let mut got: Vec<_> = (0..2)
@@ -784,6 +779,10 @@ exit {code}"#,
         assert_eq!(CasesCli::default().bin, Path::new("cases"));
     }
 
+    fn away() -> Source {
+        Source::parse("bert:session:away").unwrap()
+    }
+
     /// A worker `block:w` labelled `label`, blocked, on a fake server.
     fn blocked_worker(rex: &crate::rex::fake::Fake, label: &str) {
         use serde_json::json;
@@ -818,7 +817,7 @@ exit {code}"#,
         use crate::rex::fake::Fake;
         let rex = Fake::default();
         let cases = FakeCases::default();
-        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         blocked_worker(&rex, "docs");
         n.apply(Event::BlockCreated("block:w".into()));
@@ -842,7 +841,7 @@ exit {code}"#,
         let rex = Fake::default();
         blocked_worker(&rex, "docs");
         let cases = FakeCases::default();
-        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(false).unwrap();
         blocked_worker(&rex, "notes");
         n.apply(Event::BlockChanged("block:w".into()));
@@ -857,7 +856,7 @@ exit {code}"#,
         let rex = Fake::default();
         blocked_worker(&rex, "docs");
         let cases = FakeCases::default();
-        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         rex.fail("session.list_blocks");
         n.apply(Event::BlockCreated("block:x".into()));
@@ -875,7 +874,7 @@ exit {code}"#,
         blocked_worker(&rex, "docs");
         rex.fail("block:w program_status");
         let cases = FakeCases::default();
-        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         n.apply(sub("block:w"));
         assert!(cases.log.borrow().is_empty());
@@ -887,7 +886,7 @@ exit {code}"#,
         let rex = Fake::default();
         blocked_worker(&rex, "docs");
         let cases = FakeCases::default();
-        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         let removed = |ids: &[&str]| Event::StatusRemoved {
             block: "block:w".into(),
@@ -917,7 +916,7 @@ exit {code}"#,
         let rex = Fake::default();
         blocked_worker(&rex, "docs");
         let cases = FakeCases::default();
-        let mut n = Notifier::new(Source::parse("bert:session:away").unwrap(), &rex, &cases);
+        let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         rex.on("session.list_blocks", json!({"blocks": []}));
         n.apply(Event::BlockChanged("block:w".into()));
