@@ -389,11 +389,15 @@ impl App<'_> {
         B::Error: Send + Sync + 'static,
     {
         loop {
-            let rows = self.rows(now());
+            let mut rows = self.rows(now());
             if !self.done(now()) {
                 self.confirm_failing_since = None;
             } else if self.confirm_exit(Instant::now(), rx) {
                 return Ok(());
+            } else {
+                // The check refreshed the model, or took events off the
+                // channel: the rows may have changed.
+                rows = self.rows(now());
             }
             self.pass(terminal, &rows)?;
             let (held, first, mut needs) = self.wait(&rows, rx)?;
@@ -4143,6 +4147,73 @@ mod tests {
         res.unwrap();
         assert_eq!(rex.params("session.view").len(), 2);
         assert!(start.elapsed() < IDLE_TICK, "woke before the tick");
+    }
+
+    #[test]
+    fn a_worker_found_by_the_exit_check_is_drawn_at_once() {
+        // The model says done, but the confirming listing finds a worker.
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:a", "label": "fix", "placement": "detached"}]}),
+        );
+        let meta = json!({"lead": "block:lead", "task": "t"}).to_string();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"id": "meta", "app": "rexlead", "state": "idle", "msg": meta}]}),
+        );
+        let dir = crate::lock::temp_dir("tui-run-found");
+        let mut a = app(&rex);
+        a.pin = dir.join("pin");
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Term(press('q'))).unwrap();
+        let (res, screen) = run_loop(&mut a, &tx, &rx);
+        res.unwrap();
+        assert!(screen.contains("fix"), "{screen}");
+        // The pass sized the layer for that worker's line too.
+        assert_eq!(a.fit.want, 1);
+    }
+
+    #[test]
+    fn keys_held_by_the_exit_check_act_on_the_worker_it_found() {
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let dir = crate::lock::temp_dir("tui-run-held-keys");
+        let mut a = app(&rex);
+        a.pin = dir.join("pin");
+        let Some(long_ago) =
+            Instant::now().checked_sub(EXIT_UNCONFIRMED_AFTER + Duration::from_secs(1))
+        else {
+            return; // A monotonic clock this young can't say "long ago".
+        };
+        a.confirm_failing_since = Some(long_ago);
+        let meta = crate::model::Record {
+            app: "rexlead".into(),
+            state: "idle".into(),
+            msg: Some(r#"{"lead":"block:lead"}"#.into()),
+            updated_at: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        // A worker starts while every listing fails; Enter and q wait behind it.
+        for msg in [
+            Msg::Rex(Some(Event::BlockCreated("block:a".into()))),
+            Msg::Rex(Some(Event::Status {
+                block: "block:a".into(),
+                id: "meta".into(),
+                record: meta,
+            })),
+            Msg::Term(key(KeyCode::Enter)),
+            Msg::Term(press('q')),
+        ] {
+            tx.send(msg).unwrap();
+        }
+        let (res, _) = run_loop(&mut a, &tx, &rx);
+        res.unwrap();
+        assert_eq!(
+            a.selected, None,
+            "Enter picks the first row without selecting"
+        );
+        assert_eq!(rex.params("session.move_block")[0]["block_id"], "block:a");
     }
 
     #[test]
