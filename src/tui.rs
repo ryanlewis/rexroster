@@ -8,7 +8,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use ratatui::DefaultTerminal;
+use ratatui::Terminal;
+use ratatui::backend::Backend;
 use ratatui::crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
@@ -382,7 +383,11 @@ fn install_panic_hook() {
 }
 
 impl App<'_> {
-    fn run(&mut self, terminal: &mut DefaultTerminal, rx: &Receiver<Msg>) -> Result<()> {
+    /// The event loop. Generic over the backend so tests can drive it.
+    fn run<B: Backend>(&mut self, terminal: &mut Terminal<B>, rx: &Receiver<Msg>) -> Result<()>
+    where
+        B::Error: Send + Sync + 'static,
+    {
         loop {
             let rows = self.rows(now());
             if !self.done(now()) {
@@ -3972,6 +3977,167 @@ mod tests {
         a.on_terminal_event(&TermEvent::Resize(52, 1), &rows);
         a.on_terminal_event(&left_click(5, 1), &rows);
         assert_eq!(a.selected, None);
+    }
+
+    /// An app whose roster has just started, so it isn't done yet.
+    fn starting<'a>(rex: &'a Fake, dir: &Path) -> App<'a> {
+        let mut a = app(rex);
+        a.model = Model::new("block:lead".into(), Some("block:me".into()), now());
+        a.pin = dir.join("pin");
+        a
+    }
+
+    /// Run the loop on `rx` in a 40x4 test terminal; the screen it left.
+    fn run_loop(a: &mut App, rx: &Receiver<Msg>) -> (Result<()>, String) {
+        let mut t = Terminal::new(TestBackend::new(40, 4)).unwrap();
+        let res = a.run(&mut t, rx);
+        let buf = t.backend().buffer().clone();
+        let screen = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (res, screen)
+    }
+
+    /// Send `msg` on `tx` after `after`, from another thread.
+    fn send_later(tx: &Sender<Msg>, after: Duration, msg: Msg) {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            let _ = tx.send(msg);
+        });
+    }
+
+    #[test]
+    fn the_loop_exits_without_drawing_once_the_roster_is_done() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", json!({"blocks": []}));
+        let dir = crate::lock::temp_dir("tui-run-done");
+        let mut a = app(&rex);
+        a.pin = dir.join("pin");
+        let (_tx, rx) = mpsc::channel();
+        let (res, screen) = run_loop(&mut a, &rx);
+        res.unwrap();
+        // The model said done; the listing confirmed it.
+        assert_eq!(rex.methods(), ["session.list_blocks"]);
+        assert!(screen.trim().is_empty(), "{screen}");
+    }
+
+    #[test]
+    fn q_quits_the_loop_after_a_draw() {
+        let rex = Fake::default();
+        let dir = crate::lock::temp_dir("tui-run-q");
+        let mut a = starting(&rex, &dir);
+        a.focused = true;
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Term(press('q'))).unwrap();
+        let (res, screen) = run_loop(&mut a, &rx);
+        res.unwrap();
+        assert!(screen.contains(FOOTER_SHORT), "{screen}");
+        // The first pass fits the layer; nothing else reached rex.
+        assert_eq!(rex.methods(), ["session.view"]);
+    }
+
+    #[test]
+    fn ctrl_c_quits_the_loop_from_the_options_panel() {
+        let rex = Fake::default();
+        let dir = crate::lock::temp_dir("tui-run-panel");
+        let mut a = starting(&rex, &dir);
+        a.panel = Some(Panel::new(a.opts));
+        let (tx, rx) = mpsc::channel();
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        tx.send(Msg::Term(TermEvent::Key(ctrl_c))).unwrap();
+        let (res, screen) = run_loop(&mut a, &rx);
+        res.unwrap();
+        assert!(screen.starts_with("Options"), "{screen}");
+    }
+
+    #[test]
+    fn the_loop_fails_when_the_rex_event_stream_ends_or_its_channel_closes() {
+        let rex = Fake::default();
+        let dir = crate::lock::temp_dir("tui-run-end");
+        let mut a = starting(&rex, &dir);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Rex(None)).unwrap();
+        let (res, _) = run_loop(&mut a, &rx);
+        assert_eq!(res.unwrap_err().to_string(), "rex events stopped");
+
+        drop(tx);
+        let (res, _) = run_loop(&mut a, &rx);
+        assert_eq!(res.unwrap_err().to_string(), "rex events stopped");
+    }
+
+    #[test]
+    fn the_loop_handles_a_batch_then_syncs_before_the_next_wait() {
+        let rex = Fake::default();
+        let dir = crate::lock::temp_dir("tui-run-batch");
+        let mut a = starting(&rex, &dir);
+        let (tx, rx) = mpsc::channel();
+        for msg in [
+            Msg::Rex(Some(Event::SessionLabel("x".into()))),
+            Msg::Rex(Some(Event::BlockCreated("block:w".into()))),
+            // No other source: these find nothing to update.
+            Msg::Feed((0, 0, None)),
+            Msg::Reachable(0, Ok(())),
+            Msg::Term(TermEvent::FocusGained),
+        ] {
+            tx.send(msg).unwrap();
+        }
+        send_later(&tx, Duration::from_millis(50), Msg::Term(press('q')));
+        let (res, screen) = run_loop(&mut a, &rx);
+        res.unwrap();
+        // The first pass fits the layer; the new block is listed after the
+        // batch, before the wait that q ends.
+        assert_eq!(rex.methods(), ["session.view", "session.list_blocks"]);
+        assert!(
+            screen.contains(FOOTER_SHORT),
+            "drawn again, focused: {screen}"
+        );
+    }
+
+    #[test]
+    fn the_loop_wakes_for_a_fit_retry_before_the_tick() {
+        let rex = Fake::default();
+        let dir = crate::lock::temp_dir("tui-run-retry");
+        let mut a = starting(&rex, &dir);
+        let (tx, rx) = mpsc::channel();
+        // The first pass's fit finds no layer and retries after RETRY_FIRST,
+        // well before the idle tick and before q arrives.
+        send_later(&tx, Duration::from_millis(500), Msg::Term(press('q')));
+        let (res, _) = run_loop(&mut a, &rx);
+        res.unwrap();
+        let views = rex.params("session.view").len();
+        assert!(views >= 2, "woke to retry the fit: {:?}", rex.methods());
+    }
+
+    #[test]
+    fn input_held_by_an_unconfirmed_exit_is_handled_first() {
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let dir = crate::lock::temp_dir("tui-run-held");
+        let mut a = app(&rex);
+        a.pin = dir.join("pin");
+        // Every listing has failed for longer than the exit waits.
+        let long_ago = Instant::now().checked_sub(EXIT_UNCONFIRMED_AFTER + Duration::from_secs(1));
+        a.confirm_failing_since = Some(long_ago.unwrap());
+        let (tx, rx) = mpsc::channel();
+        // A worker started meanwhile keeps the roster; the q queued behind it
+        // is handled from the held messages, without waiting.
+        tx.send(Msg::Rex(Some(Event::BlockCreated("block:w".into()))))
+            .unwrap();
+        tx.send(Msg::Term(press('q'))).unwrap();
+        let (res, _) = run_loop(&mut a, &rx);
+        res.unwrap();
+        assert!(a.held.is_empty());
+        assert_eq!(a.confirm_failing_since, None);
+        // The loop took the held needs; q quit before their sync.
+        assert_eq!(a.held_needs, Needs::default());
+        // The failed confirming listing, then the first pass's fit.
+        assert_eq!(rex.methods(), ["session.list_blocks", "session.view"]);
     }
 
     #[test]
