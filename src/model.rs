@@ -466,8 +466,11 @@ impl Model {
 
 /// Parse an RFC 3339 UTC time such as `2026-11-01T11:05:52.28996Z` into Unix seconds.
 pub fn parse_utc(s: &str) -> Option<u64> {
-    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix("+00:00"))?;
-    let (date, time) = s.split_once('T')?;
+    let s = s
+        .strip_suffix(['Z', 'z'])
+        .or_else(|| s.strip_suffix("+00:00"))
+        .or_else(|| s.strip_suffix("-00:00"))?;
+    let (date, time) = s.split_once(['T', 't'])?;
     let mut d = date.splitn(3, '-');
     let (y, m, day) = (
         digits(d.next()?, 4)?,
@@ -490,7 +493,12 @@ pub fn parse_utc(s: &str) -> Option<u64> {
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     };
-    if !(1..=12).contains(&m) || !(1..=month_days).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+    if !(1..=12).contains(&m)
+        || !(1..=month_days).contains(&day)
+        || hh > 23
+        || mm > 59
+        || ss > 59 && !(ss == 60 && hh == 23 && mm == 59)
+    {
         return None;
     }
     // Howard Hinnant's days_from_civil.
