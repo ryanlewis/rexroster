@@ -134,6 +134,7 @@ pub fn session_of_block(rex: &dyn Rex, block: &str) -> Result<String> {
     if r["status"] == "resolved" {
         return r["target"]["session_id"]
             .as_str()
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .context("rex resolved the block but gave no session_id");
     }
@@ -429,6 +430,15 @@ mod tests {
         rex.on(
             "target.resolve",
             json!({"results": [{"status": "resolved", "target": {"kind": "block"}}]}),
+        );
+        let err = session_of_block(&rex, "block:b").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "rex resolved the block but gave no session_id"
+        );
+        rex.on(
+            "target.resolve",
+            json!({"results": [{"status": "resolved", "target": {"session_id": ""}}]}),
         );
         let err = session_of_block(&rex, "block:b").unwrap_err();
         assert_eq!(

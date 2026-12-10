@@ -17,11 +17,12 @@ the `rex` commands below need it, so start each shell command that uses them
 with:
 
 ```sh
-REX_SESSION=${REX_SESSION:-$(rex whoami --json | jq -r .session_id)}
+export REX_SESSION=${REX_SESSION:-$(rex whoami --json | jq -er '.session_id // empty')}
 ```
 
-rexroster finds the session from `$REX_BLOCK` by itself. If either is unset or
-not found, run `rex whoami --json`. `rex` means the `rex` command; if
+If `$REX_SESSION` is still empty after that, you are not in a Rex terminal.
+rexroster finds the session from `$REX_BLOCK` by itself. If `$REX_BLOCK` is
+unset or not found, run `rex whoami --json`. `rex` means the `rex` command; if
 `command -v rex` finds nothing, call `"$REX_BIN_DIR/rex"`, which Rex sets in
 every terminal.
 
