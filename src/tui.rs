@@ -1666,6 +1666,43 @@ mod tests {
         key(KeyCode::Char(c))
     }
 
+    thread_local! {
+        /// The directories `own_dir` made on this test's thread, removed
+        /// when the thread ends. libtest runs each test on its own thread,
+        /// so that is when the test ends; with --test-threads=1 tests share
+        /// the main thread, and the directories stay until the run ends.
+        static OWN_DIRS: std::cell::RefCell<Vec<crate::lock::TempDir>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A directory no other test shares, kept until this test ends.
+    fn own_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = crate::lock::temp_dir(&format!("tui-app-{n}"));
+        let path = dir.to_path_buf();
+        OWN_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
+        path
+    }
+
+    #[test]
+    fn each_app_has_its_own_pin() {
+        let rex = Fake::default();
+        assert_ne!(app(&rex).pin, app(&rex).pin);
+        // A dir lasts while its thread runs, through later calls, and goes
+        // with the thread.
+        let dir = std::thread::spawn(|| {
+            let dir = own_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            own_dir();
+            assert!(dir.is_dir());
+            dir
+        })
+        .join()
+        .unwrap();
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+
     fn app(rex: &dyn Rex) -> App<'_> {
         App {
             rex,
@@ -1694,7 +1731,7 @@ mod tests {
             config_path: None,
             panel: None,
             panel_area: Rect::default(),
-            pin: crate::lock::temp_dir("tui-pin").join("pin"),
+            pin: own_dir().join("pin"),
             guard: pin::Guard::default(),
             leaving: None,
             confirm_failing_since: None,
@@ -3469,8 +3506,7 @@ mod tests {
     fn a_border_change_in_the_panel_resizes_once_and_saves() {
         let rex = Fake::default();
         sized(&rex, 6);
-        let dir = std::env::temp_dir().join(format!("rexroster-tui-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = own_dir();
         let mut a = app(&rex);
         a.model.me = Some("block:roster".into());
         a.config_path = Some(dir.join("config.toml"));
@@ -3495,7 +3531,6 @@ mod tests {
         assert_eq!(a.shown_error(), None);
         let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
         assert_eq!(text, "border = \"rounded\"\n");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
