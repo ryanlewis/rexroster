@@ -907,9 +907,13 @@ impl App<'_> {
                     return true;
                 }
                 if let Some(panel) = &mut self.panel {
+                    let before = self.opts;
                     let action = panel.key(k.code, &mut self.opts);
                     if action == PanelAction::Close {
                         self.close_panel();
+                        self.forget_hit_areas();
+                    } else if self.opts != before {
+                        self.forget_hit_areas();
                     }
                     return false;
                 }
@@ -930,11 +934,11 @@ impl App<'_> {
                             View::Compact => View::Expanded,
                             View::Expanded => View::Compact,
                         };
+                        self.forget_hit_areas();
                     }
                     KeyCode::Char('o') => {
                         self.panel = Some(Panel::new(self.opts));
-                        // Clicks wait for the draw that lays the panel out.
-                        self.panel_area = Rect::default();
+                        self.forget_hit_areas();
                     }
                     _ => {}
                 }
@@ -952,7 +956,11 @@ impl App<'_> {
                 if a.contains((m.column, m.row).into())
                     && let Some(panel) = &mut self.panel
                 {
+                    let before = self.opts;
                     panel.click(usize::from(m.row - a.y), &mut self.opts);
+                    if self.opts != before {
+                        self.forget_hit_areas();
+                    }
                 }
             }
             TermEvent::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -975,6 +983,7 @@ impl App<'_> {
             TermEvent::FocusGained => self.focused = true,
             TermEvent::FocusLost => self.focused = false,
             TermEvent::Resize(..) => {
+                self.forget_hit_areas();
                 self.fit.dirty = true;
                 let ours = self
                     .fit
@@ -989,6 +998,14 @@ impl App<'_> {
             _ => {}
         }
         false
+    }
+
+    /// The layout is about to change: ignore clicks until the next draw lays
+    /// it out again, rather than hit-test them against the old one.
+    fn forget_hit_areas(&mut self) {
+        self.list_area = Rect::default();
+        self.panel_area = Rect::default();
+        self.reset_area = Rect::default();
     }
 
     /// Close the options panel and save what changed in it.
@@ -3819,6 +3836,102 @@ mod tests {
         render_at(&mut a, &[], 32, 6);
         a.on_terminal_event(&left_click(3, 3), &[]);
         assert_eq!(a.opts.view, View::Expanded);
+    }
+
+    fn key_ev(code: KeyCode) -> TermEvent {
+        TermEvent::Key(code.into())
+    }
+
+    #[test]
+    fn a_click_after_a_panel_click_changes_the_border_waits_for_the_draw() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &[]);
+        render_at(&mut a, &[], 32, 6);
+        // One batch: a click on border shifts the option lines down a row,
+        // then a click meant for the old view line.
+        a.on_terminal_event(&left_click(3, 1), &[]);
+        assert_eq!(a.opts.border, Border::Rounded);
+        let before = a.opts;
+        a.on_terminal_event(&left_click(3, 3), &[]);
+        assert_eq!(a.opts, before);
+        render_at(&mut a, &[], 32, 7);
+        a.on_terminal_event(&left_click(3, 3), &[]);
+        assert_eq!(a.opts.view, View::Expanded);
+    }
+
+    #[test]
+    fn a_click_after_a_panel_key_changes_the_border_waits_for_the_draw() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &[]);
+        render_at(&mut a, &[], 32, 6);
+        a.on_terminal_event(&key_ev(KeyCode::Enter), &[]);
+        assert_eq!(a.opts.border, Border::Rounded);
+        let before = a.opts;
+        a.on_terminal_event(&left_click(3, 2), &[]);
+        assert_eq!(a.opts, before);
+    }
+
+    #[test]
+    fn a_click_after_closing_a_panel_that_changed_the_view_waits_for_the_draw() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let rows = [
+            row("block:1", "a", "idle", false),
+            row("block:2", "b", "idle", false),
+        ];
+        render(&mut a, &rows);
+        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &rows);
+        render(&mut a, &rows);
+        a.on_terminal_event(&key_ev(KeyCode::Down), &rows);
+        a.on_terminal_event(&key_ev(KeyCode::Enter), &rows);
+        assert_eq!(a.opts.view, View::Expanded);
+        // One batch: close, then a click on the compact list's second line.
+        a.on_terminal_event(&key_ev(KeyCode::Esc), &rows);
+        a.on_terminal_event(&left_click(5, 1), &rows);
+        assert_eq!((a.selected.as_ref(), a.last_click.as_ref()), (None, None));
+    }
+
+    #[test]
+    fn a_click_after_v_waits_for_the_draw() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let rows = [
+            row("block:1", "a", "idle", false),
+            row("block:2", "b", "idle", false),
+        ];
+        render(&mut a, &rows);
+        a.on_terminal_event(&key_ev(KeyCode::Char('v')), &rows);
+        a.on_terminal_event(&left_click(5, 1), &rows);
+        assert_eq!((a.selected.as_ref(), a.last_click.as_ref()), (None, None));
+        render(&mut a, &rows);
+        a.on_terminal_event(&left_click(5, 0), &rows);
+        assert_eq!(a.selected.as_deref(), Some("block:1"));
+    }
+
+    #[test]
+    fn a_click_after_a_resize_waits_for_the_draw() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &[]);
+        render_at(&mut a, &[], 32, 6);
+        // Shrunk to 3 rows: the notify line at row 4 is gone.
+        a.on_terminal_event(&TermEvent::Resize(32, 3), &[]);
+        let before = a.opts;
+        a.on_terminal_event(&left_click(3, 4), &[]);
+        assert_eq!(a.opts, before);
+
+        // The worker list too.
+        let mut a = app(&rex);
+        let rows = [
+            row("block:1", "a", "idle", false),
+            row("block:2", "b", "idle", false),
+        ];
+        render(&mut a, &rows);
+        a.on_terminal_event(&TermEvent::Resize(52, 1), &rows);
+        a.on_terminal_event(&left_click(5, 1), &rows);
+        assert_eq!(a.selected, None);
     }
 
     #[test]
