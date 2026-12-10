@@ -265,7 +265,7 @@ fn source_flags_before_other_subcommands_are_an_error_even_outside_rex() {
 }
 
 #[test]
-fn session_commands_need_rex_session() {
+fn session_commands_need_rex_session_or_rex_block() {
     let rig = Rig::new("no-session");
     let msg = "rexroster: neither REX_SESSION nor REX_BLOCK is set; run rexroster inside a Rex terminal\n";
     for args in [
