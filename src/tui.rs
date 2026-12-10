@@ -3485,7 +3485,7 @@ mod tests {
         // Compact -> expanded -> compact in the panel.
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&key(KeyCode::Char('o')), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         a.on_terminal_event(&key(KeyCode::Down), &[]);
         a.on_terminal_event(&key(KeyCode::Enter), &[]);
         assert!(a.expanded());
@@ -3749,12 +3749,7 @@ mod tests {
     fn ctrl_c_quits_even_from_the_panel() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        let ctrl = |c| {
-            TermEvent::Key(ratatui::crossterm::event::KeyEvent::new(
-                KeyCode::Char(c),
-                KeyModifiers::CONTROL,
-            ))
-        };
+        let ctrl = |c| TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
         assert!(a.on_terminal_event(&ctrl('c'), &[]));
         // Without Ctrl, c is an unbound key.
         assert!(!a.on_terminal_event(&press('c'), &[]));
@@ -3785,7 +3780,7 @@ mod tests {
         a.error = Some("boom".into());
         a.config_error = Some("bad config".into());
         a.pin_error = Some("pin".into());
-        let release = ratatui::crossterm::event::KeyEvent::new_with_kind(
+        let release = KeyEvent::new_with_kind(
             KeyCode::Char('q'),
             KeyModifiers::NONE,
             KeyEventKind::Release,
