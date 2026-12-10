@@ -242,8 +242,7 @@ impl<'a> Notifier<'a> {
 
     /// List the blocks: labels for all, and the records of new ones and of
     /// any not yet read, or with `all` (after a reconnect, when events may
-    /// have been missed) of every one, settling each against its fresh
-    /// records.
+    /// have been missed) of every one, settling each that was read.
     pub fn refresh(&mut self, all: bool) -> Result<()> {
         let list = rex::list_blocks(self.rex, &self.source.session)?;
         self.blocks.retain(|id, w| {
@@ -254,31 +253,51 @@ impl<'a> Notifier<'a> {
             keep
         });
         for info in list {
-            // A block whose records couldn't be read is read again.
-            let known = self.was_read(&info.id);
-            let w = self.blocks.entry(info.id.clone()).or_default();
-            w.label = info.label;
-            if known && !all {
-                continue;
-            }
-            let Ok(status) = self
-                .rex
-                .block_call(&self.source.session, &info.id, "program_status")
-            else {
-                continue;
-            };
-            w.read = true;
-            w.root = None;
-            for r in status["records"].as_array().into_iter().flatten() {
-                if let Some(record) = Record::from_json(r) {
-                    w.record(r["id"].as_str().unwrap_or_default(), record);
-                }
-            }
-            if all {
+            let read = self.was_read(&info.id);
+            self.blocks.entry(info.id.clone()).or_default().label = info.label;
+            if (all || !read) && self.read(&info.id) {
                 self.settle(&info.id);
             }
         }
         Ok(())
+    }
+
+    /// Read a listed block's records afresh. Whether they were read; a block
+    /// whose records couldn't be read is read again on its next refresh or
+    /// status event.
+    fn read(&mut self, block: &str) -> bool {
+        if !self.blocks.contains_key(block) {
+            return false;
+        }
+        let status = self
+            .rex
+            .block_call(&self.source.session, block, "program_status");
+        let Some(w) = self.blocks.get_mut(block) else {
+            return false;
+        };
+        w.read = status.is_ok();
+        let Ok(status) = status else {
+            return false;
+        };
+        w.root = None;
+        for r in status["records"].as_array().into_iter().flatten() {
+            if let Some(record) = Record::from_json(r) {
+                w.record(r["id"].as_str().unwrap_or_default(), record);
+            }
+        }
+        true
+    }
+
+    /// Read and settle a listed block whose records haven't been read.
+    /// Whether it was read now: its records are then fresher than the event
+    /// that prompted it.
+    fn reread(&mut self, block: &str) -> bool {
+        let unread = self.blocks.get(block).is_some_and(|w| !w.read);
+        if !unread || !self.read(block) {
+            return false;
+        }
+        self.settle(block);
+        true
     }
 
     pub fn apply(&mut self, event: Event) {
@@ -291,17 +310,20 @@ impl<'a> Notifier<'a> {
                     self.cases.withdraw(&case);
                 }
             }
+            // A block that isn't listed is left alone until it is.
             Event::Status { block, id, record } => {
-                if !self.was_read(&block) {
-                    let _ = self.refresh(false);
+                if self.reread(&block) {
+                    return;
                 }
-                self.blocks
-                    .entry(block.clone())
-                    .or_default()
-                    .record(&id, record);
+                if let Some(w) = self.blocks.get_mut(&block) {
+                    w.record(&id, record);
+                }
                 self.settle(&block);
             }
             Event::StatusRemoved { block, ids } => {
+                if self.reread(&block) {
+                    return;
+                }
                 if ids.iter().any(String::is_empty)
                     && let Some(w) = self.blocks.get_mut(&block)
                 {
@@ -799,6 +821,11 @@ exit {code}"#,
 
     /// A worker `block:w` labelled `label`, blocked, on a fake server.
     fn blocked_worker(rex: &crate::rex::fake::Fake, label: &str) {
+        worker(rex, label, "blocked");
+    }
+
+    /// A worker `block:w` labelled `label`, in `state`, on a fake server.
+    fn worker(rex: &crate::rex::fake::Fake, label: &str, state: &str) {
         use serde_json::json;
         rex.on(
             "session.list_blocks",
@@ -808,7 +835,7 @@ exit {code}"#,
             "block:w program_status",
             json!({"records": [
                 {"id": "meta", "app": "rexlead", "state": "idle", "msg": "{}"},
-                {"app": "claude-code", "state": "blocked", "msg": "Allow push?"},
+                {"app": "claude-code", "state": state, "msg": "Allow push?"},
             ]}),
         );
     }
@@ -827,7 +854,7 @@ exit {code}"#,
     }
 
     #[test]
-    fn a_created_block_is_read_but_settled_on_its_next_status() {
+    fn a_created_block_is_read_and_settled() {
         use crate::rex::fake::Fake;
         let rex = Fake::default();
         let cases = FakeCases::default();
@@ -843,9 +870,6 @@ exit {code}"#,
                 "block:w program_status"
             ]
         );
-        assert!(cases.log.borrow().is_empty());
-        // Any status on it settles it with the records read.
-        n.apply(sub("block:w"));
         assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
     }
 
@@ -853,14 +877,15 @@ exit {code}"#,
     fn a_changed_block_keeps_its_records_and_takes_its_new_label() {
         use crate::rex::fake::Fake;
         let rex = Fake::default();
-        blocked_worker(&rex, "docs");
+        worker(&rex, "docs", "working");
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(false).unwrap();
         blocked_worker(&rex, "notes");
         n.apply(Event::BlockChanged("block:w".into()));
         assert_eq!(rex.params("block:w program_status").len(), 1);
-        n.apply(sub("block:w"));
+        assert!(cases.log.borrow().is_empty());
+        n.apply(root("block:w", "blocked"));
         assert_eq!(*cases.log.borrow(), ["open bert/notes: Allow push?"]);
     }
 
@@ -891,13 +916,21 @@ exit {code}"#,
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         assert!(cases.log.borrow().is_empty());
-        // Its next status reads its records, so it is known for a worker.
+        // Its next status reads that block alone, so it is known for a worker.
         rex.heal();
         n.apply(sub("block:w"));
+        assert_eq!(
+            rex.methods(),
+            [
+                "session.list_blocks",
+                "block:w program_status",
+                "block:w program_status"
+            ]
+        );
         assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
         // Once read, a status doesn't read it again.
         n.apply(sub("block:w"));
-        assert_eq!(rex.params("block:w program_status").len(), 2);
+        assert_eq!(rex.methods().len(), 3);
     }
 
     #[test]
@@ -910,10 +943,78 @@ exit {code}"#,
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         rex.heal();
+        // Any refresh reads it, and settles it on what it read.
         n.apply(Event::BlockChanged("block:x".into()));
         assert_eq!(rex.params("block:w program_status").len(), 2);
-        n.apply(root("block:w", "blocked"));
         assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+    }
+
+    #[test]
+    fn a_block_that_fails_a_reconnect_read_is_read_again() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        worker(&rex, "docs", "working");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        blocked_worker(&rex, "docs");
+        rex.fail("block:w program_status");
+        n.refresh(true).unwrap();
+        rex.heal();
+        n.apply(sub("block:w"));
+        assert_eq!(rex.params("block:w program_status").len(), 3);
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+    }
+
+    #[test]
+    fn a_status_on_an_unread_block_is_settled_on_its_fresh_records() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        worker(&rex, "docs", "working");
+        rex.fail("block:w program_status");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        rex.heal();
+        // The read says working, which is newer than the queued event.
+        n.apply(root("block:w", "blocked"));
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_status_removal_reads_an_unread_block() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        rex.fail("block:w program_status");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        rex.heal();
+        n.apply(Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: vec!["sub".into()],
+        });
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+    }
+
+    #[test]
+    fn a_status_on_an_unlisted_block_is_ignored() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(Event::BlockClosed("block:w".into()));
+        let calls = rex.methods().len();
+        n.apply(sub("block:w"));
+        n.apply(root("block:w", "blocked"));
+        assert_eq!(rex.methods().len(), calls);
+        assert_eq!(
+            *cases.log.borrow(),
+            ["open bert/docs: Allow push?", "withdraw case-1"]
+        );
     }
 
     #[test]
