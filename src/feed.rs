@@ -170,3 +170,79 @@ impl<T: Send + 'static> Drop for Streams<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rex::fake::Fake;
+
+    fn feed(rex: &Fake) -> Feed<'_> {
+        let mut feed = Feed::new(
+            Source::parse("bert:session:away").unwrap(),
+            rex,
+            Model::new("block:lead".into(), None, 0),
+        );
+        feed.connect(1, &mut |_, _, _| Ok(()), 0).unwrap();
+        feed
+    }
+
+    fn lists(rex: &Fake) -> usize {
+        rex.params("session.list_blocks").len()
+    }
+
+    #[test]
+    fn a_structural_event_lists_the_blocks_again() {
+        let rex = Fake::default();
+        let mut feed = feed(&rex);
+        assert_eq!(lists(&rex), 1);
+        for event in [
+            Event::BlockCreated("block:w".into()),
+            Event::BlockChanged("block:w".into()),
+            Event::ViewChanged,
+        ] {
+            assert!(!feed.take(1, Some(event), 0));
+        }
+        assert_eq!(lists(&rex), 4);
+        // Other events don't; nor do those of a stopped stream.
+        assert!(!feed.take(1, Some(Event::BlockClosed("block:w".into())), 0));
+        assert!(!feed.take(0, Some(Event::BlockChanged("block:w".into())), 0));
+        assert_eq!(lists(&rex), 4);
+    }
+
+    #[test]
+    fn a_failed_listing_leaves_the_feed_live() {
+        let rex = Fake::default();
+        let mut feed = feed(&rex);
+        rex.fail("session.list_blocks");
+        assert!(!feed.take(1, Some(Event::BlockCreated("block:w".into())), 3));
+        assert!(feed.current(1));
+        assert!(!feed.due(3));
+    }
+
+    /// Whether process `pid` is gone, reaped by its parent.
+    fn gone(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) != 0 }
+    }
+
+    #[test]
+    fn stopping_a_stream_ends_its_process_and_dropping_ends_them_all() {
+        let (tx, _rx) = std::sync::mpsc::channel::<Message>();
+        let mut streams = Streams::new(tx, |m| m);
+        let sleep = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        };
+        let (a, b) = (sleep(), sleep());
+        let (pa, pb) = (a.id(), b.id());
+        streams.children.insert(0, a);
+        streams.children.insert(1, b);
+        streams.stop(0);
+        assert!(gone(pa));
+        assert!(!gone(pb));
+        drop(streams);
+        assert!(gone(pb));
+    }
+}
