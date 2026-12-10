@@ -396,8 +396,8 @@ impl App<'_> {
                 return Ok(());
             }
             self.pass(terminal, &rows)?;
-            let (first, mut needs) = self.wait(&rows, rx)?;
-            for msg in first.into_iter().chain(rx.try_iter()) {
+            let (held, first, mut needs) = self.wait(&rows, rx)?;
+            for msg in held.into_iter().chain(first).chain(rx.try_iter()) {
                 if self.handle(msg, &rows, &mut needs)? {
                     return Ok(());
                 }
@@ -424,24 +424,26 @@ impl App<'_> {
         Ok(())
     }
 
-    /// The messages to handle first, and what they already need fetched.
-    /// What `confirm_exit` took off the channel comes without waiting;
-    /// otherwise sleep until a message arrives, the tick is due or a fit is
-    /// to be retried.
-    fn wait(&mut self, rows: &[Row], rx: &Receiver<Msg>) -> Result<(Vec<Msg>, Needs)> {
+    /// The messages `confirm_exit` held, else the first to arrive, and what
+    /// they already need fetched. Held ones come without waiting; otherwise
+    /// sleep until a message arrives, the tick is due or a fit is to be
+    /// retried.
+    fn wait(&mut self, rows: &[Row], rx: &Receiver<Msg>) -> Result<(Vec<Msg>, Option<Msg>, Needs)> {
         let wait = self.fit.retry_at.map_or(tick(rows), |t| {
             tick(rows).min(t.saturating_duration_since(Instant::now()))
         });
-        let mut first = std::mem::take(&mut self.held);
+        let held = std::mem::take(&mut self.held);
         let needs = std::mem::take(&mut self.held_needs);
-        if first.is_empty() && needs == Needs::default() {
+        let first = if !held.is_empty() || needs != Needs::default() {
+            None
+        } else {
             match rx.recv_timeout(wait) {
-                Ok(msg) => first.push(msg),
-                Err(RecvTimeoutError::Timeout) => {}
+                Ok(msg) => Some(msg),
+                Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => bail!("rex events stopped"),
             }
-        }
-        Ok((first, needs))
+        };
+        Ok((held, first, needs))
     }
 
     /// Handle one message, adding what it needs fetched to `needs`. True
@@ -2073,10 +2075,9 @@ mod tests {
         .unwrap();
         assert!(!a.confirm_exit(t0 + EXIT_UNCONFIRMED_AFTER, &rx));
         // Handle what was held as the loop would.
+        let mut needs = Needs::default();
         for msg in std::mem::take(&mut a.held) {
-            if let Msg::Rex(Some(Event::SessionLabel(label))) = msg {
-                a.on_label(&label);
-            }
+            a.handle(msg, &[], &mut needs).unwrap();
         }
         // The rename came before the worker, so it stands.
         assert!(rex.params("session.set_label").is_empty());
