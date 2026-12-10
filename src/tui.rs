@@ -4170,6 +4170,50 @@ mod tests {
         let (res, screen) = run_loop(&mut a, &tx, &rx);
         res.unwrap();
         assert!(screen.contains("fix"), "{screen}");
+        // The pass sized the layer for that worker's line too.
+        assert_eq!(a.fit.want, 1);
+    }
+
+    #[test]
+    fn keys_held_by_the_exit_check_act_on_the_worker_it_found() {
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let dir = crate::lock::temp_dir("tui-run-held-keys");
+        let mut a = app(&rex);
+        a.pin = dir.join("pin");
+        let Some(long_ago) =
+            Instant::now().checked_sub(EXIT_UNCONFIRMED_AFTER + Duration::from_secs(1))
+        else {
+            return; // A monotonic clock this young can't say "long ago".
+        };
+        a.confirm_failing_since = Some(long_ago);
+        let meta = crate::model::Record {
+            app: "rexlead".into(),
+            state: "idle".into(),
+            msg: Some(r#"{"lead":"block:lead"}"#.into()),
+            updated_at: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        // A worker starts while every listing fails; Enter and q wait behind it.
+        for msg in [
+            Msg::Rex(Some(Event::BlockCreated("block:a".into()))),
+            Msg::Rex(Some(Event::Status {
+                block: "block:a".into(),
+                id: "meta".into(),
+                record: meta,
+            })),
+            Msg::Term(key(KeyCode::Enter)),
+            Msg::Term(press('q')),
+        ] {
+            tx.send(msg).unwrap();
+        }
+        let (res, _) = run_loop(&mut a, &tx, &rx);
+        res.unwrap();
+        assert_eq!(
+            a.selected, None,
+            "Enter picks the first row without selecting"
+        );
+        assert_eq!(rex.params("session.move_block")[0]["block_id"], "block:a");
     }
 
     #[test]
