@@ -612,6 +612,74 @@ mod tests {
     }
 
     #[test]
+    fn parse_utc_edges() {
+        // Leap second, leap day in a century leap year, the end of a year.
+        assert_eq!(parse_utc("1970-01-01T00:00:60Z"), Some(60));
+        assert_eq!(parse_utc("2000-02-29T00:00:00Z"), Some(951_782_400));
+        assert_eq!(parse_utc("1999-12-31T23:59:59Z"), Some(946_684_799));
+        assert_eq!(parse_utc("2000-01-01T00:00:00Z"), Some(946_684_800));
+        // Before the epoch doesn't fit in u64.
+        assert_eq!(parse_utc("1969-12-31T23:59:59Z"), None);
+        for bad in [
+            "2026-11-01 11:05:52Z",
+            "2026-11-01T11:05:52",
+            "2026-11T11:05:52Z",
+            "2026-11-01T11:05Z",
+            "x026-11-01T11:05:52Z",
+            "2026-x1-01T11:05:52Z",
+            "2026-11-x1T11:05:52Z",
+            "2026-11-01Tx1:05:52Z",
+            "2026-11-01T11:x5:52Z",
+            "2026-11-01T11:05:x2Z",
+            "2026-00-01T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-32T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:61Z",
+        ] {
+            assert_eq!(parse_utc(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_utc_rejects_invalid_fields() {
+        for bad in [
+            // Signed fields.
+            "2026-01-01T-1:00:00Z",
+            "2026-01-01T00:-1:00Z",
+            "2026-01-01T00:00:-1Z",
+            "2026-01-01T+1:00:00Z",
+            "2026-+1-01T00:00:00Z",
+            // Days the month doesn't have.
+            "2026-02-31T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            // Not RFC 3339 widths.
+            "2026-1-01T00:00:00Z",
+            "2026-01-01T0:00:00Z",
+            "02026-01-01T00:00:00Z",
+            // A fraction that isn't digits.
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.5xZ",
+        ] {
+            assert_eq!(parse_utc(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_updated_at_is_dropped() {
+        let r = Record::from_json(&json!({
+            "state": "working",
+            "updated_at": "2026-02-31T00:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(r.updated_at, None);
+    }
+
+    #[test]
     fn short_ages() {
         assert_eq!(short_age(5), "5s");
         assert_eq!(short_age(125), "2m");
