@@ -125,6 +125,23 @@ impl Rig {
             .collect()
     }
 
+    /// The files in the lock directory whose names pass `keep`.
+    fn lock_files(&self, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+        std::fs::read_dir(self.lock_dir())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(&keep))
+            .collect()
+    }
+
+    /// The session lists the lead's roster, so `open` has nothing to do.
+    fn roster_open(&self) {
+        self.reply(
+            "session.list_blocks",
+            &json!({ "blocks": [{ "block_id": "block:r", "label": ROSTER }] }),
+        );
+    }
+
     /// The params of every logged `rex api call <method>`.
     fn calls(&self, method: &str) -> Vec<Value> {
         let prefix = format!("api  {method} ");
@@ -335,17 +352,7 @@ fn watch_becomes_rex_do_on_every_session_and_steps_aside_for_another() {
     assert_eq!(out.stderr, "");
     assert_eq!(rig.log(), ["do  --all REX_SESSION=unset"]);
     // A second watcher, while the lock is held, exits quietly.
-    let locks: Vec<_> = std::fs::read_dir(rig.lock_dir())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| {
-            p.file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("watch-")
-        })
-        .collect();
+    let locks = rig.lock_files(|name| name.starts_with("watch-"));
     assert_eq!(locks.len(), 1, "{locks:?}");
     let held = std::fs::File::open(&locks[0]).unwrap();
     held.lock().unwrap();
@@ -426,10 +433,7 @@ fn open_prints_the_new_layer_and_passes_flags_to_the_roster() {
 #[test]
 fn open_prints_nothing_when_the_roster_is_open() {
     let rig = Rig::new("open-already");
-    rig.reply(
-        "session.list_blocks",
-        &json!({ "blocks": [{ "block_id": "block:r", "label": ROSTER }] }),
-    );
+    rig.roster_open();
     let out = rig.run(&["open", LEAD]);
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     assert_eq!(out.stdout, "");
@@ -454,10 +458,7 @@ fn open_fails_when_the_lead_is_in_no_window() {
 fn open_warns_and_starts_no_watcher_when_the_config_is_bad() {
     let rig = Rig::new("open-bad-config");
     rig.config("watch = \"yes\"\n");
-    rig.reply(
-        "session.list_blocks",
-        &json!({ "blocks": [{ "block_id": "block:r", "label": ROSTER }] }),
-    );
+    rig.roster_open();
     let out = rig.run(&["open", LEAD]);
     assert_eq!(out.code, Some(0));
     let want = format!(
@@ -473,10 +474,7 @@ fn open_warns_and_starts_no_watcher_when_the_config_is_bad() {
 fn open_starts_the_watcher_with_its_source_flags() {
     let rig = Rig::new("open-watcher");
     rig.config("");
-    rig.reply(
-        "session.list_blocks",
-        &json!({ "blocks": [{ "block_id": "block:r", "label": ROSTER }] }),
-    );
+    rig.roster_open();
     let out = rig.run(&["open", LEAD, "--source", ":session:other"]);
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     assert_eq!(out.stderr, "");
@@ -542,11 +540,7 @@ fn spawn_prints_the_block_and_layer_and_pins_the_session_name() {
             .len(),
         5
     );
-    let pins: Vec<_> = std::fs::read_dir(rig.lock_dir())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_none())
-        .collect();
+    let pins = rig.lock_files(|name| name.starts_with("pin-") && !name.contains('.'));
     assert_eq!(pins.len(), 1, "{pins:?}");
     // The one the roster is handed.
     assert_eq!(
