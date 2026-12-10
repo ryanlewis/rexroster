@@ -395,51 +395,67 @@ impl App<'_> {
             } else if self.confirm_exit(Instant::now(), rx) {
                 return Ok(());
             }
-            let lines = if self.panel.is_some() {
-                PANEL_LINES
-            } else {
-                total_lines(&rows, self.width, self.expanded())
-            };
-            self.note_rows(lines);
-            self.note_columns(self.wanted_columns(&rows));
-            self.fit_if_due();
-            terminal.draw(|f| self.draw(f, &rows))?;
-
-            // Sleep until a message arrives, the tick is due or a fit is to
-            // be retried, then take everything that is waiting.
-            let wait = self.fit.retry_at.map_or(tick(&rows), |t| {
-                tick(&rows).min(t.saturating_duration_since(Instant::now()))
-            });
-            // What `confirm_exit` took off the channel is handled first,
-            // without waiting.
-            let held = std::mem::take(&mut self.held);
-            let mut needs = std::mem::take(&mut self.held_needs);
-            let first = if !held.is_empty() || needs != Needs::default() {
-                None
-            } else {
-                match rx.recv_timeout(wait) {
-                    Ok(msg) => Some(msg),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => bail!("rex events stopped"),
-                }
-            };
-            for msg in held.into_iter().chain(first).chain(rx.try_iter()) {
-                match msg {
-                    Msg::Rex(Some(Event::SessionLabel(label))) => self.on_label(&label),
-                    Msg::Rex(Some(event)) => needs = needs.or(self.model.apply(event, now())),
-                    Msg::Rex(None) => bail!("rex events stopped"),
-                    Msg::Feed(message) => self.on_feed(message),
-                    Msg::Reachable(i, res) => self.on_reachable(i, res, now()),
-                    Msg::Term(ev) => {
-                        if self.on_terminal_event(&ev, &rows) {
-                            return Ok(());
-                        }
-                    }
+            self.pass(terminal, &rows)?;
+            let (first, mut needs) = self.wait(&rows, rx)?;
+            for msg in first.into_iter().chain(rx.try_iter()) {
+                if self.handle(msg, &rows, &mut needs)? {
+                    return Ok(());
                 }
             }
             self.sync(needs);
             self.reconnect(now());
         }
+    }
+
+    /// Size the layer for `rows`, then draw them.
+    fn pass<B: Backend>(&mut self, terminal: &mut Terminal<B>, rows: &[Row]) -> Result<()>
+    where
+        B::Error: Send + Sync + 'static,
+    {
+        let lines = if self.panel.is_some() {
+            PANEL_LINES
+        } else {
+            total_lines(rows, self.width, self.expanded())
+        };
+        self.note_rows(lines);
+        self.note_columns(self.wanted_columns(rows));
+        self.fit_if_due();
+        terminal.draw(|f| self.draw(f, rows))?;
+        Ok(())
+    }
+
+    /// The messages to handle first, and what they already need fetched.
+    /// What `confirm_exit` took off the channel comes without waiting;
+    /// otherwise sleep until a message arrives, the tick is due or a fit is
+    /// to be retried.
+    fn wait(&mut self, rows: &[Row], rx: &Receiver<Msg>) -> Result<(Vec<Msg>, Needs)> {
+        let wait = self.fit.retry_at.map_or(tick(rows), |t| {
+            tick(rows).min(t.saturating_duration_since(Instant::now()))
+        });
+        let mut first = std::mem::take(&mut self.held);
+        let needs = std::mem::take(&mut self.held_needs);
+        if first.is_empty() && needs == Needs::default() {
+            match rx.recv_timeout(wait) {
+                Ok(msg) => first.push(msg),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => bail!("rex events stopped"),
+            }
+        }
+        Ok((first, needs))
+    }
+
+    /// Handle one message, adding what it needs fetched to `needs`. True
+    /// when the roster should quit.
+    fn handle(&mut self, msg: Msg, rows: &[Row], needs: &mut Needs) -> Result<bool> {
+        match msg {
+            Msg::Rex(Some(Event::SessionLabel(label))) => self.on_label(&label),
+            Msg::Rex(Some(event)) => *needs = needs.or(self.model.apply(event, now())),
+            Msg::Rex(None) => bail!("rex events stopped"),
+            Msg::Feed(message) => self.on_feed(message),
+            Msg::Reachable(i, res) => self.on_reachable(i, res, now()),
+            Msg::Term(ev) => return Ok(self.on_terminal_event(&ev, rows)),
+        }
+        Ok(false)
     }
 
     /// Every worker: the lead's own session's, then each other source's.
