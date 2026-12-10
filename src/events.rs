@@ -76,26 +76,36 @@ pub fn parse(line: &str) -> Option<Event> {
 
 fn block_event(block: String, payload: &Value) -> Option<Event> {
     let inner = &payload["payload"];
-    let id = inner["id"].as_str().unwrap_or_default().to_owned();
+    // No id is the root record; one that isn't a string names nothing, so
+    // an event that needs it is ignored.
+    let id = || match &inner["id"] {
+        Value::Null => Some(String::new()),
+        id => id.as_str().map(str::to_owned),
+    };
     match payload["name"].as_str()? {
         "program_status_changed" => match Record::from_json(&inner["record"]) {
-            Some(record) => Some(Event::Status { block, id, record }),
+            Some(record) => Some(Event::Status {
+                block,
+                id: id()?,
+                record,
+            }),
             None => Some(Event::StatusRemoved {
                 block,
-                ids: vec![id],
+                ids: vec![id()?],
             }),
         },
         // A removal names its records in `ids`; a null `ids` is the root.
         // A null inside `ids` names nothing: the watcher's Lua never sees it,
-        // as rex.json drops nulls from arrays.
+        // as rex.json drops nulls from arrays. Any other non-string names
+        // nothing too.
         "program_status_removed" | "program_status_cleared" => {
             let ids = match inner["ids"].as_array() {
                 Some(ids) => ids
                     .iter()
-                    .filter(|i| !i.is_null())
-                    .map(|i| i.as_str().unwrap_or_default().to_owned())
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
                     .collect(),
-                None => vec![id],
+                None => vec![id()?],
             };
             Some(Event::StatusRemoved { block, ids })
         }
@@ -387,10 +397,10 @@ mod tests {
         };
         assert_eq!((block.as_str(), id.as_str()), ("b", "sub1"));
         assert_eq!(record.state, "working");
-        // No id, or one that isn't a string, is the root record.
+        // No id, or a null one, is the root record.
         for inner in [
             format!(r#"{{"record":{rec}}}"#),
-            format!(r#"{{"id":5,"record":{rec}}}"#),
+            format!(r#"{{"id":null,"record":{rec}}}"#),
         ] {
             let Some(Event::Status { id, .. }) =
                 parse(&block_line("program_status_changed", &inner))
@@ -398,6 +408,18 @@ mod tests {
                 panic!("not a status: {inner}");
             };
             assert_eq!(id, "", "{inner}");
+        }
+        // An id that isn't a string names no record we know: the event is
+        // ignored, whether it sets a record or removes one.
+        for inner in [
+            format!(r#"{{"id":5,"record":{rec}}}"#),
+            r#"{"id":5,"record":null}"#.to_owned(),
+        ] {
+            assert_eq!(
+                parse(&block_line("program_status_changed", &inner)),
+                None,
+                "{inner}"
+            );
         }
     }
 
@@ -414,10 +436,18 @@ mod tests {
             assert_eq!(parse(&block_line(name, r#"{"id":"m"}"#)), removed(&["m"]));
             assert_eq!(parse(&block_line(name, r#"{"ids":null}"#)), removed(&[""]));
             assert_eq!(parse(&block_line(name, "{}")), removed(&[""]));
-            // Nulls name nothing; a non-string is the root.
+            // Nulls and other non-strings name nothing.
             assert_eq!(
                 parse(&block_line(name, r#"{"id":"m","ids":["a",null,3]}"#)),
-                removed(&["a", ""])
+                removed(&["a"])
+            );
+            assert_eq!(parse(&block_line(name, r#"{"ids":[3]}"#)), removed(&[]));
+            // With no `ids`, an `id` that isn't a string: ignored. With
+            // `ids`, the `id` doesn't matter.
+            assert_eq!(parse(&block_line(name, r#"{"id":5}"#)), None);
+            assert_eq!(
+                parse(&block_line(name, r#"{"id":5,"ids":["a"]}"#)),
+                removed(&["a"])
             );
             assert_eq!(parse(&block_line(name, r#"{"ids":[]}"#)), removed(&[]));
         }
