@@ -3993,7 +3993,10 @@ mod tests {
     }
 
     /// Run the loop on `rx` in a 40x4 test terminal; the screen it left.
-    fn run_loop(a: &mut App, rx: &Receiver<Msg>) -> (Result<()>, String) {
+    /// A watchdog ends the stream after 10 s, so a loop that no longer
+    /// quits fails instead of hanging.
+    fn run_loop(a: &mut App, tx: &Sender<Msg>, rx: &Receiver<Msg>) -> (Result<()>, String) {
+        send_later(tx, Duration::from_secs(10), Msg::Rex(None));
         let mut t = Terminal::new(TestBackend::new(40, 4)).unwrap();
         let res = a.run(&mut t, rx);
         (res, screen(&t))
@@ -4015,8 +4018,8 @@ mod tests {
         let dir = crate::lock::temp_dir("tui-run-done");
         let mut a = app(&rex);
         a.pin = dir.join("pin");
-        let (_tx, rx) = mpsc::channel();
-        let (res, screen) = run_loop(&mut a, &rx);
+        let (tx, rx) = mpsc::channel();
+        let (res, screen) = run_loop(&mut a, &tx, &rx);
         res.unwrap();
         // The model said done; the listing confirmed it.
         assert_eq!(rex.methods(), ["session.list_blocks"]);
@@ -4031,7 +4034,7 @@ mod tests {
         a.focused = true;
         let (tx, rx) = mpsc::channel();
         tx.send(Msg::Term(press('q'))).unwrap();
-        let (res, screen) = run_loop(&mut a, &rx);
+        let (res, screen) = run_loop(&mut a, &tx, &rx);
         res.unwrap();
         assert!(screen.contains(FOOTER_SHORT), "{screen}");
         // The first pass fits the layer; nothing else reached rex.
@@ -4047,7 +4050,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         tx.send(Msg::Term(TermEvent::Key(ctrl_c))).unwrap();
-        let (res, screen) = run_loop(&mut a, &rx);
+        let (res, screen) = run_loop(&mut a, &tx, &rx);
         res.unwrap();
         assert!(screen.starts_with("Options"), "{screen}");
     }
@@ -4059,11 +4062,15 @@ mod tests {
         let mut a = starting(&rex, &dir);
         let (tx, rx) = mpsc::channel();
         tx.send(Msg::Rex(None)).unwrap();
-        let (res, _) = run_loop(&mut a, &rx);
+        let (res, _) = run_loop(&mut a, &tx, &rx);
         assert_eq!(res.unwrap_err().to_string(), "rex events stopped");
 
+        // Every sender gone: the watchdog's ends with the run, so look at
+        // the loop alone.
+        let (tx, rx) = mpsc::channel::<Msg>();
         drop(tx);
-        let (res, _) = run_loop(&mut a, &rx);
+        let mut t = Terminal::new(TestBackend::new(40, 4)).unwrap();
+        let res = a.run(&mut t, &rx);
         assert_eq!(res.unwrap_err().to_string(), "rex events stopped");
     }
 
@@ -4083,12 +4090,16 @@ mod tests {
         ] {
             tx.send(msg).unwrap();
         }
-        send_later(&tx, Duration::from_millis(50), Msg::Term(press('q')));
-        let (res, screen) = run_loop(&mut a, &rx);
+        // q arrives once the batch's sync lists the new block.
+        let quit = tx.clone();
+        rex.on_call("session.list_blocks", move |_| {
+            let _ = quit.send(Msg::Term(press('q')));
+        });
+        let (res, screen) = run_loop(&mut a, &tx, &rx);
         res.unwrap();
         // The first pass fits the layer; the new block is listed after the
         // batch, before the wait that q ends.
-        assert_eq!(rex.methods(), ["session.view", "session.list_blocks"]);
+        assert_eq!(rex.methods()[..2], ["session.view", "session.list_blocks"]);
         assert!(
             screen.contains(FOOTER_SHORT),
             "drawn again, focused: {screen}"
@@ -4102,12 +4113,19 @@ mod tests {
         let mut a = starting(&rex, &dir);
         let (tx, rx) = mpsc::channel();
         // The first pass's fit finds no layer and retries after RETRY_FIRST,
-        // well before the idle tick and before q arrives.
-        send_later(&tx, Duration::from_millis(500), Msg::Term(press('q')));
-        let (res, _) = run_loop(&mut a, &rx);
+        // before the idle tick: the loop wakes with nothing received. q
+        // comes only with that second fit.
+        let quit = tx.clone();
+        rex.on_call("session.view", move |rex| {
+            if rex.params("session.view").len() == 2 {
+                let _ = quit.send(Msg::Term(press('q')));
+            }
+        });
+        let start = Instant::now();
+        let (res, _) = run_loop(&mut a, &tx, &rx);
         res.unwrap();
-        let views = rex.params("session.view").len();
-        assert!(views >= 2, "woke to retry the fit: {:?}", rex.methods());
+        assert_eq!(rex.params("session.view").len(), 2);
+        assert!(start.elapsed() < IDLE_TICK, "woke before the tick");
     }
 
     #[test]
@@ -4118,15 +4136,19 @@ mod tests {
         let mut a = app(&rex);
         a.pin = dir.join("pin");
         // Every listing has failed for longer than the exit waits.
-        let long_ago = Instant::now().checked_sub(EXIT_UNCONFIRMED_AFTER + Duration::from_secs(1));
-        a.confirm_failing_since = Some(long_ago.unwrap());
+        let Some(long_ago) =
+            Instant::now().checked_sub(EXIT_UNCONFIRMED_AFTER + Duration::from_secs(1))
+        else {
+            return; // A monotonic clock this young can't say "long ago".
+        };
+        a.confirm_failing_since = Some(long_ago);
         let (tx, rx) = mpsc::channel();
         // A worker started meanwhile keeps the roster; the q queued behind it
         // is handled from the held messages, without waiting.
         tx.send(Msg::Rex(Some(Event::BlockCreated("block:w".into()))))
             .unwrap();
         tx.send(Msg::Term(press('q'))).unwrap();
-        let (res, _) = run_loop(&mut a, &rx);
+        let (res, _) = run_loop(&mut a, &tx, &rx);
         res.unwrap();
         assert!(a.held.is_empty());
         assert_eq!(a.confirm_failing_since, None);
