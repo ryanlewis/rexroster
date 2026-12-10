@@ -3812,8 +3812,10 @@ mod tests {
         render(&mut a, &rows);
         a.on_terminal_event(&left_click(5, 0), &rows);
         let (block, t) = a.last_click.clone().unwrap();
-        let stale = t.checked_sub(DOUBLE_CLICK + Duration::from_millis(50));
-        a.last_click = Some((block, stale.unwrap()));
+        let stale = t
+            .checked_sub(DOUBLE_CLICK + Duration::from_millis(50))
+            .unwrap();
+        a.last_click = Some((block, stale));
         a.on_terminal_event(&left_click(5, 0), &rows);
         assert!(rex.methods().is_empty());
         assert!(a.last_click.as_ref().unwrap().1 > t, "the window restarts");
