@@ -153,17 +153,16 @@ mod tests {
     const CREATED: &str = r#"{"type":"session_event","payload":{"event":{"type":"block_created","payload":{"block_id":"b1"}}}}"#;
     const CLOSED: &str = r#"{"type":"session_event","payload":{"event":{"type":"block_closed","payload":{"block_id":"b1"}}}}"#;
 
-    /// A fake `rex` that records its arguments in `args` and prints `out`.
-    fn fake_rex(dir: &std::path::Path, out: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+    /// A fake `rex` in `dir` that records its arguments in `args` there and
+    /// prints `out`. It links to a script in testdata rather than writing
+    /// one: exec'ing a file just written can fail with ETXTBSY while other
+    /// tests start processes.
+    fn fake_rex(dir: &std::path::Path, out: &[u8]) -> std::path::PathBuf {
         std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("out"), out).unwrap();
         let bin = dir.join("rex");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nprintf '{out}'\n",
-            dir.join("args").display()
-        );
-        std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fake-rex-events.sh");
+        std::os::unix::fs::symlink(script, &bin).unwrap();
         bin
     }
 
@@ -184,7 +183,7 @@ mod tests {
     fn spawn_sends_each_event_then_none_at_the_end() {
         let dir = crate::lock::temp_dir("events-spawn");
         let out = format!("noise\n{CREATED}\n{CLOSED}\n");
-        let cli = rex::Cli::with_bin(fake_rex(&dir, &out));
+        let cli = rex::Cli::with_bin(fake_rex(&dir, out.as_bytes()));
         assert_eq!(
             received(&cli),
             [
@@ -202,7 +201,7 @@ mod tests {
     #[test]
     fn spawn_asks_another_server_with_a_timeout() {
         let dir = crate::lock::temp_dir("events-spawn-server");
-        let cli = rex::Cli::with_bin(fake_rex(&dir, "")).on(Some("bert".into()));
+        let cli = rex::Cli::with_bin(fake_rex(&dir, b"")).on(Some("bert".into()));
         assert_eq!(received(&cli), [None]);
         assert_eq!(
             std::fs::read_to_string(dir.join("args")).unwrap(),
@@ -213,7 +212,7 @@ mod tests {
     #[test]
     fn spawn_stops_reading_at_a_line_that_is_not_utf8() {
         let dir = crate::lock::temp_dir("events-spawn-utf8");
-        let out = format!("{CREATED}\n\\377\n{CLOSED}\n");
+        let out = [CREATED.as_bytes(), b"\n\xff\n", CLOSED.as_bytes(), b"\n"].concat();
         let cli = rex::Cli::with_bin(fake_rex(&dir, &out));
         assert_eq!(
             received(&cli),
