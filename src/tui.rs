@@ -945,7 +945,7 @@ impl App<'_> {
                 if m.kind == MouseEventKind::Down(MouseButton::Left) && self.panel.is_some() =>
             {
                 let a = self.panel_area;
-                let inside = m.column >= a.x && m.column < a.right() && m.row >= a.y;
+                let inside = a.contains((m.column, m.row).into());
                 if inside && let Some(panel) = &mut self.panel {
                     panel.click(usize::from(m.row - a.y), &mut self.opts);
                 }
@@ -3763,11 +3763,7 @@ mod tests {
         a.on_terminal_event(&left_click(3, 2), &rows);
         assert_eq!(a.opts.view, View::Expanded);
         assert_eq!(a.panel.as_ref().unwrap().cursor, 1);
-        // The heading and the hint line below the options do nothing. The hint
-        // line is ignored only because Panel::click drops index 4. Pins current
-        // behaviour; suspected bug: the click handler doesn't check
-        // m.row < panel_area.bottom(), so with a rounded border a click on the
-        // bottom border row cycles a hidden option and saves it.
+        // The heading and the hint line below the options do nothing.
         let before = a.opts;
         a.on_terminal_event(&left_click(3, 0), &rows);
         a.on_terminal_event(&left_click(3, 5), &rows);
@@ -3779,6 +3775,24 @@ mod tests {
         assert_eq!(a.selected, None);
         assert!(a.last_click.is_none());
         assert!(rex.methods().is_empty());
+    }
+
+    #[test]
+    fn a_click_below_the_options_a_short_panel_shows_does_nothing() {
+        // Rounded, 5 rows: the panel shows only border and view, on lines 2-3.
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        a.opts.border = Border::Rounded;
+        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
+        render_at(&mut a, &[], 32, 5);
+        let before = a.opts;
+        // The bottom border sits where the hidden watch option would be.
+        a.on_terminal_event(&left_click(3, 4), &[]);
+        assert_eq!(a.opts, before);
+        assert_eq!(a.panel.as_ref().unwrap().cursor, 0);
+        // The last line it does show still works.
+        a.on_terminal_event(&left_click(3, 3), &[]);
+        assert_eq!(a.opts.view, View::Expanded);
     }
 
     #[test]
