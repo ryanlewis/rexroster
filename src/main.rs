@@ -109,7 +109,7 @@ fn rex_env() -> Result<RexEnv> {
     var("REX_SESSION")
         .map(RexEnv::Session)
         .or_else(|| var("REX_BLOCK").map(RexEnv::Block))
-        .context("REX_SESSION is not set; run rexroster inside a Rex terminal")
+        .context("neither REX_SESSION nor REX_BLOCK is set; run rexroster inside a Rex terminal")
 }
 
 /// A session command's checked flags, and the Rex session it runs in: from

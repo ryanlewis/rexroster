@@ -262,7 +262,7 @@ fn source_flags_before_other_subcommands_are_an_error_even_outside_rex() {
 #[test]
 fn session_commands_need_rex_session() {
     let rig = Rig::new("no-session");
-    let msg = "rexroster: REX_SESSION is not set; run rexroster inside a Rex terminal\n";
+    let msg = "rexroster: neither REX_SESSION nor REX_BLOCK is set; run rexroster inside a Rex terminal\n";
     for args in [
         &[][..],
         &["open", LEAD],
@@ -275,7 +275,7 @@ fn session_commands_need_rex_session() {
             let mut cmd = rig.cmd(args);
             match session {
                 None => cmd.env_remove("REX_SESSION"),
-                Some(s) => cmd.env("REX_SESSION", s).env("REX_BLOCK", ""),
+                Some(s) => cmd.env("REX_SESSION", s),
             };
             let out = run(&mut cmd);
             assert_eq!(out.code, Some(1), "{args:?}");
@@ -318,10 +318,18 @@ fn without_rex_session_the_session_comes_from_rex_block() {
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     assert_eq!(rig.log().len(), before);
 
+    // An empty REX_SESSION counts as unset.
+    let out = run(rig
+        .cmd(&["pin", LEAD])
+        .env("REX_SESSION", "")
+        .env("REX_BLOCK", LEAD));
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(rig.calls("target.resolve").len(), 2);
+
     // REX_SESSION still wins when it is set.
     let out = run(rig.cmd(&["pin", LEAD]).env("REX_BLOCK", LEAD));
     assert_eq!(out.code, Some(0), "{}", out.stderr);
-    assert_eq!(rig.calls("target.resolve").len(), 1);
+    assert_eq!(rig.calls("target.resolve").len(), 2);
 }
 
 #[test]
