@@ -907,13 +907,15 @@ impl App<'_> {
                     return true;
                 }
                 if let Some(panel) = &mut self.panel {
-                    let before = self.opts;
+                    let border = self.opts.border;
                     let action = panel.key(k.code, &mut self.opts);
+                    // The list was forgotten when the panel opened, so only a
+                    // border change, which moves the panel's lines, matters.
+                    if self.opts.border != border {
+                        self.forget_hit_areas();
+                    }
                     if action == PanelAction::Close {
                         self.close_panel();
-                        self.forget_hit_areas();
-                    } else if self.opts != before {
-                        self.forget_hit_areas();
                     }
                     return false;
                 }
@@ -956,9 +958,9 @@ impl App<'_> {
                 if a.contains((m.column, m.row).into())
                     && let Some(panel) = &mut self.panel
                 {
-                    let before = self.opts;
+                    let border = self.opts.border;
                     panel.click(usize::from(m.row - a.y), &mut self.opts);
-                    if self.opts != before {
+                    if self.opts.border != border {
                         self.forget_hit_areas();
                     }
                 }
@@ -3871,6 +3873,18 @@ mod tests {
         let before = a.opts;
         a.on_terminal_event(&left_click(3, 2), &[]);
         assert_eq!(a.opts, before);
+    }
+
+    #[test]
+    fn a_double_click_on_an_option_that_keeps_the_layout_cycles_it_twice() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &[]);
+        render_at(&mut a, &[], 32, 6);
+        // Both clicks on the view line arrive in one batch.
+        a.on_terminal_event(&left_click(3, 2), &[]);
+        a.on_terminal_event(&left_click(3, 2), &[]);
+        assert_eq!(a.opts.view, View::Compact, "cycled there and back");
     }
 
     #[test]
