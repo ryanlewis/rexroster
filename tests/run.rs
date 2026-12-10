@@ -1,6 +1,7 @@
 //! Characterisation tests for `main::run`: each subcommand's dispatch, run
 //! against a fake `rex` that logs its calls and answers from files.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -45,16 +46,20 @@ exit 0
 "#;
 
 /// The directory holding the fake `rex`, under Cargo's scratch directory for
-/// integration tests. It is replaced only when its text changes, and then by
-/// a rename, so no test execs a file another thread may still have open for
-/// writing.
+/// integration tests and named by a hash of the script, so test binaries
+/// built from different versions of it never run each other's. It is
+/// written once, by a rename, so no test execs a file another thread may
+/// still have open for writing.
 fn fake_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-rex");
+        let mut hash = DefaultHasher::new();
+        FAKE_REX.hash(&mut hash);
+        let dir =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fake-rex-{:016x}", hash.finish()));
         std::fs::create_dir_all(&dir).unwrap();
         let rex = dir.join("rex");
-        if std::fs::read_to_string(&rex).ok().as_deref() != Some(FAKE_REX) {
+        if !rex.is_file() {
             let tmp = dir.join(format!("rex.{}", std::process::id()));
             std::fs::write(&tmp, FAKE_REX).unwrap();
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -424,7 +429,8 @@ fn watch_becomes_rex_do_on_every_session_and_steps_aside_for_another() {
     let locks = rig.lock_files(|name| name.starts_with("watch-"));
     assert_eq!(locks.len(), 1, "{locks:?}");
     let held = std::fs::File::open(&locks[0]).unwrap();
-    held.lock().unwrap();
+    // Not `lock`: a holder leaked by the first run must fail the test, not hang it.
+    held.try_lock().unwrap();
     let out = rig.run(&["watch"]);
     assert_eq!(out.code, Some(0));
     assert_eq!(out.stderr, "");
@@ -689,7 +695,14 @@ fn events_prints_a_config_warning_on_stdout_and_carries_on() {
         "--reports",
         missing.to_str().unwrap(),
     ]);
+    assert_eq!(out.code, Some(1));
     assert_eq!(out.stdout, "");
+    assert!(
+        out.stderr
+            .starts_with(&format!("rexroster: --reports {}: ", missing.display())),
+        "{}",
+        out.stderr
+    );
 }
 
 #[test]

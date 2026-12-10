@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -35,6 +36,11 @@ pub fn meta_record(lead: &str, task: Option<&str>, cwd: Option<&str>) -> Vec<u8>
 /// a redirected stdout, and to stdout otherwise. Writing it is best-effort:
 /// the command runs whether or not the tag landed.
 pub fn run(lead: &str, task: Option<&str>, cmd: &[OsString]) -> Result<()> {
+    run_on(Path::new("/dev/tty"), lead, task, cmd)
+}
+
+/// [`run`], with the record going to `tty` in place of `/dev/tty`.
+fn run_on(tty: &Path, lead: &str, task: Option<&str>, cmd: &[OsString]) -> Result<()> {
     let Some((program, args)) = cmd.split_first() else {
         bail!("tag needs a command after --");
     };
@@ -46,7 +52,7 @@ pub fn run(lead: &str, task: Option<&str>, cmd: &[OsString]) -> Result<()> {
     let record = meta_record(lead, task, cwd.as_deref());
     let wrote = OpenOptions::new()
         .write(true)
-        .open("/dev/tty")
+        .open(tty)
         .and_then(|mut tty| tty.write_all(&record).and_then(|()| tty.flush()));
     if wrote.is_err() {
         let mut out = std::io::stdout().lock();
@@ -67,6 +73,31 @@ mod tests {
             .and_then(|s| s.strip_suffix("\x1b\\"))
             .expect("framing");
         serde_json::from_slice(&STANDARD.decode(msg).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn needs_a_command() {
+        let err = run("L", None, &[]).unwrap_err();
+        assert_eq!(err.to_string(), "tag needs a command after --");
+    }
+
+    #[test]
+    fn writes_the_record_to_the_tty_then_runs_the_command() {
+        let dir = crate::lock::temp_dir("tag-tty");
+        std::fs::create_dir_all(&dir).unwrap();
+        let tty = dir.join("tty");
+        std::fs::write(&tty, "").unwrap();
+        // A command that can't run returns, so the test process survives.
+        let err = run_on(&tty, "L", Some("t"), &["/nonexistent/cmd".into()]).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("running /nonexistent/cmd: "),
+            "{err:#}"
+        );
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(
+            std::fs::read(&tty).unwrap(),
+            meta_record("L", Some("t"), cwd.to_str())
+        );
     }
 
     #[test]
