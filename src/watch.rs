@@ -234,8 +234,12 @@ pub struct Notifier<'a> {
     rex: &'a dyn Rex,
     cases: &'a dyn Cases,
     blocks: HashMap<String, Watched>,
-    /// How long a failed read waits before it is tried again.
+    /// How long a failed read waits before it is tried again, and how long
+    /// a block found unlisted is taken to stay so.
     reread_after: Duration,
+    /// Blocks closed or found unlisted, until when their events are ignored
+    /// without listing the blocks again.
+    unlisted: HashMap<String, Instant>,
 }
 
 impl<'a> Notifier<'a> {
@@ -246,6 +250,7 @@ impl<'a> Notifier<'a> {
             cases,
             blocks: HashMap::new(),
             reread_after: Duration::from_secs(REREAD_SECS),
+            unlisted: HashMap::new(),
         }
     }
 
@@ -254,6 +259,8 @@ impl<'a> Notifier<'a> {
     /// have been missed) of every one, settling each that was read.
     pub fn refresh(&mut self, all: bool) -> Result<()> {
         let list = rex::list_blocks(self.rex, &self.source.session)?;
+        self.unlisted
+            .retain(|id, _| !list.iter().any(|b| &b.id == id));
         self.blocks.retain(|id, w| {
             let keep = list.iter().any(|b| &b.id == id);
             if !keep && let Some(case) = w.case.take() {
@@ -321,12 +328,24 @@ impl<'a> Notifier<'a> {
                 if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
                     self.cases.withdraw(&case);
                 }
+                self.mark_unlisted(block);
             }
             Event::Status { block, id, record } => {
                 // A block missed by the listing is listed and read now; one
-                // the listing doesn't have is left alone.
+                // the listing doesn't have is left alone for a while.
                 if !self.blocks.contains_key(&block) {
+                    if self
+                        .unlisted
+                        .get(&block)
+                        .is_some_and(|until| Instant::now() < *until)
+                    {
+                        return;
+                    }
                     let _ = self.refresh(false);
+                    if !self.blocks.contains_key(&block) {
+                        self.mark_unlisted(block);
+                        return;
+                    }
                     if self.was_read(&block) {
                         return;
                     }
@@ -355,6 +374,32 @@ impl<'a> Notifier<'a> {
             }
             Event::ViewChanged | Event::SessionLabel(_) => {}
         }
+    }
+
+    /// Read and settle every block whose wait after a failed read is over,
+    /// for when no event about it comes.
+    pub fn reread_due(&mut self) {
+        let due: Vec<String> = self
+            .blocks
+            .keys()
+            .filter(|id| self.due(id))
+            .cloned()
+            .collect();
+        for block in due {
+            self.reread(&block);
+        }
+    }
+
+    /// How long a failed read waits before it is tried again.
+    pub fn reread_after(&self) -> Duration {
+        self.reread_after
+    }
+
+    /// Ignore `block`'s events for a while, forgetting any whose time is up.
+    fn mark_unlisted(&mut self, block: String) {
+        let now = Instant::now();
+        self.unlisted.retain(|_, until| now < *until);
+        self.unlisted.insert(block, now + self.reread_after);
     }
 
     /// Whether `block`'s records have been read since it was listed.
@@ -404,8 +449,14 @@ fn follow_remote(source: &Source, streams: &Streams) {
         if let Ok(mut child) = events::spawn(&cli, &source.session, tx, |e| e) {
             streams.add(child.id());
             if notifier.refresh(true).is_ok() {
-                while let Ok(Some(event)) = rx.recv() {
-                    notifier.apply(event);
+                // A quiet stream still retries the blocks whose read failed.
+                loop {
+                    match rx.recv_timeout(notifier.reread_after()) {
+                        Ok(Some(event)) => notifier.apply(event),
+                        Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    notifier.reread_due();
                 }
             }
             let _ = child.kill();
@@ -1091,6 +1142,68 @@ exit {code}"#,
         // A reconnect reads every block regardless.
         n.refresh(true).unwrap();
         assert_eq!(rex.params("block:w program_status").len(), 2);
+    }
+
+    #[test]
+    fn a_quiet_block_is_not_read_again_before_its_wait_is_over() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        rex.fail("block:w program_status");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        rex.heal();
+        // Not yet due: nothing is read.
+        n.reread_due();
+        assert_eq!(rex.params("block:w program_status").len(), 1);
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_quiet_block_is_read_again_once_its_wait_is_over() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        rex.fail("block:w program_status");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
+        n.refresh(true).unwrap();
+        rex.heal();
+        // No event about it: it is read and gets its case.
+        n.reread_due();
+        assert_eq!(rex.params("block:w program_status").len(), 2);
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+        // Once read, it isn't read again.
+        n.reread_due();
+        assert_eq!(rex.params("block:w program_status").len(), 2);
+    }
+
+    #[test]
+    fn events_for_an_unlisted_block_list_the_blocks_once_a_while() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        let lists = || rex.params("session.list_blocks").len();
+        // A closed block's late events list nothing.
+        n.apply(Event::BlockClosed("block:gone".into()));
+        for _ in 0..5 {
+            n.apply(root("block:gone", "blocked"));
+        }
+        assert_eq!(lists(), 0);
+        // An unknown block is looked for once, then left alone.
+        for _ in 0..5 {
+            n.apply(root("block:new", "blocked"));
+        }
+        assert_eq!(lists(), 1);
+        // Once its time is up, it is looked for again.
+        n.reread_after = Duration::ZERO;
+        n.apply(root("block:x", "blocked"));
+        n.apply(root("block:x", "blocked"));
+        assert_eq!(lists(), 3);
+        assert!(cases.log.borrow().is_empty());
     }
 
     #[test]
