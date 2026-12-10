@@ -67,6 +67,12 @@ impl Cli {
         Self { bin, server: None }
     }
 
+    /// A CLI that runs `bin` in place of `rex`, for tests.
+    #[cfg(test)]
+    pub fn with_bin(bin: PathBuf) -> Self {
+        Self { bin, server: None }
+    }
+
     /// The same CLI on `server`, a host's label or a server address; `None`
     /// is the default server.
     pub fn on(self, server: Option<String>) -> Self {
@@ -131,10 +137,12 @@ pub fn session_of_block(rex: &dyn Rex, block: &str) -> Result<String> {
         json!({ "kinds": ["block"], "queries": [block] }),
     )?;
     let r = &v["results"][0];
-    if r["status"] == "resolved"
-        && let Some(session) = r["target"]["session_id"].as_str()
-    {
-        return Ok(session.to_owned());
+    if r["status"] == "resolved" {
+        return r["target"]["session_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .context("rex resolved the block but gave no session_id");
     }
     bail!(
         "{}",
@@ -425,6 +433,24 @@ mod tests {
         );
         let err = session_of_block(&rex, "block:b").unwrap_err();
         assert_eq!(err.to_string(), "ambiguous");
+        rex.on(
+            "target.resolve",
+            json!({"results": [{"status": "resolved", "target": {"kind": "block"}}]}),
+        );
+        let err = session_of_block(&rex, "block:b").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "rex resolved the block but gave no session_id"
+        );
+        rex.on(
+            "target.resolve",
+            json!({"results": [{"status": "resolved", "target": {"session_id": ""}}]}),
+        );
+        let err = session_of_block(&rex, "block:b").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "rex resolved the block but gave no session_id"
+        );
         rex.on("target.resolve", Value::Null);
         let err = session_of_block(&rex, "block:b").unwrap_err();
         assert_eq!(err.to_string(), "rex gave no answer");
