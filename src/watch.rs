@@ -255,7 +255,7 @@ impl<'a> Notifier<'a> {
         });
         for info in list {
             // A block whose records couldn't be read is read again.
-            let known = self.blocks.get(&info.id).is_some_and(|w| w.read);
+            let known = self.was_read(&info.id);
             let w = self.blocks.entry(info.id.clone()).or_default();
             w.label = info.label;
             if known && !all {
@@ -292,7 +292,7 @@ impl<'a> Notifier<'a> {
                 }
             }
             Event::Status { block, id, record } => {
-                if !self.blocks.get(&block).is_some_and(|w| w.read) {
+                if !self.was_read(&block) {
                     let _ = self.refresh(false);
                 }
                 self.blocks
@@ -311,6 +311,11 @@ impl<'a> Notifier<'a> {
             }
             Event::ViewChanged | Event::SessionLabel(_) => {}
         }
+    }
+
+    /// Whether `block`'s records have been read since it was listed.
+    fn was_read(&self, block: &str) -> bool {
+        self.blocks.get(block).is_some_and(|w| w.read)
     }
 
     /// Open a case for `block` if it is a worker now blocked without one,
