@@ -190,6 +190,21 @@ mod tests {
         rex.params("session.list_blocks").len()
     }
 
+    /// The lead's worker `block:w` turning up on the stream.
+    fn tag(feed: &mut Feed, now: u64) {
+        let meta = Event::Status {
+            block: "block:w".into(),
+            id: "meta".into(),
+            record: crate::model::Record {
+                app: "rexlead".into(),
+                state: "idle".into(),
+                msg: Some(r#"{"lead":"block:lead"}"#.into()),
+                updated_at: None,
+            },
+        };
+        assert!(!feed.take(1, Some(meta), now));
+    }
+
     #[test]
     fn a_structural_event_lists_the_blocks_again() {
         let rex = Fake::default();
@@ -204,8 +219,12 @@ mod tests {
         }
         assert_eq!(lists(&rex), 4);
         // Other events don't; nor do those of a stopped stream.
+        tag(&mut feed, 0);
+        assert!(feed.model.holds("block:w"));
+        assert!(!feed.take(0, Some(Event::BlockClosed("block:w".into())), 0));
+        assert!(feed.model.holds("block:w"));
         assert!(!feed.take(1, Some(Event::BlockClosed("block:w".into())), 0));
-        assert!(!feed.take(0, Some(Event::BlockChanged("block:w".into())), 0));
+        assert!(!feed.model.holds("block:w"));
         assert_eq!(lists(&rex), 4);
     }
 
@@ -213,8 +232,13 @@ mod tests {
     fn a_failed_listing_leaves_the_feed_live() {
         let rex = Fake::default();
         let mut feed = feed(&rex);
+        tag(&mut feed, 3);
+        let rows = feed.rows(3, true);
+        assert_eq!(rows.len(), 1);
         rex.fail("session.list_blocks");
-        assert!(!feed.take(1, Some(Event::BlockCreated("block:w".into())), 3));
+        assert!(!feed.take(1, Some(Event::BlockChanged("block:w".into())), 3));
+        assert_eq!(lists(&rex), 2);
+        assert_eq!(feed.rows(3, true), rows);
         assert!(feed.current(1));
         assert!(!feed.due(3));
     }
@@ -222,7 +246,8 @@ mod tests {
     /// Whether process `pid` is gone, reaped by its parent.
     fn gone(pid: u32) -> bool {
         // SAFETY: signal 0 only checks that the process exists.
-        unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) != 0 }
+        let alive = unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) } == 0;
+        !alive && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
 
     #[test]
@@ -235,10 +260,14 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
-        let (a, b) = (sleep(), sleep());
-        let (pa, pb) = (a.id(), b.id());
-        streams.children.insert(0, a);
-        streams.children.insert(1, b);
+        // Into the streams at once, so a failed spawn leaves none running.
+        let mut pids = Vec::new();
+        for index in 0..2 {
+            let child = sleep();
+            pids.push(child.id());
+            streams.children.insert(index, child);
+        }
+        let (pa, pb) = (pids[0], pids[1]);
         streams.stop(0);
         assert!(gone(pa));
         assert!(!gone(pb));
