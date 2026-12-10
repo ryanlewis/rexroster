@@ -1,0 +1,725 @@
+//! Characterisation tests for `main::run`: each subcommand's dispatch, run
+//! against a fake `rex` that logs its calls and answers from files.
+
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+
+const LEAD: &str = "block:0000-lead-a1b2c3";
+const ROSTER: &str = "roster-a1b2c3";
+const SESSION: &str = "session:test";
+
+/// A fake `rex`. It logs each call to `$FAKE_REX/log`, one line per call:
+/// `api <server> <method> <params>` for `rex api call`, otherwise
+/// `<subcommand> <server> <last arg> REX_SESSION=<value or unset>`. The nth
+/// call of a method (or subcommand), from 0, prints `<key>.<n>.json` or fails
+/// with `<key>.<n>.fail` as stderr, falling back to `<key>.json` and
+/// `<key>.fail`; otherwise it exits with `<key>.exit`, or 0.
+const FAKE_REX: &str = r#"#!/bin/sh
+dir=$FAKE_REX
+server=
+if [ "$1" = -S ]; then server=$2; shift 4; fi
+if [ "$1" = api ]; then
+  key=$3
+  printf 'api %s %s %s\n' "$server" "$3" "$4" >> "$dir/log"
+else
+  key=$1
+  eval "last=\${$#}"
+  printf '%s %s %s REX_SESSION=%s\n' "$1" "$server" "$last" "${REX_SESSION-unset}" >> "$dir/log"
+fi
+n=$(cat "$dir/$key.n" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$dir/$key.n"
+for f in "$dir/$key.$n" "$dir/$key"; do
+  if [ -f "$f.fail" ]; then cat "$f.fail" >&2; exit 1; fi
+  if [ -f "$f.json" ]; then cat "$f.json"; exit 0; fi
+done
+if [ -f "$dir/$key.exit" ]; then exit "$(cat "$dir/$key.exit")"; fi
+exit 0
+"#;
+
+/// The directory holding the fake `rex`, under Cargo's scratch directory for
+/// integration tests. It is replaced only when its text changes, and then by
+/// a rename, so no test execs a file another thread may still have open for
+/// writing.
+fn fake_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake-rex");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rex = dir.join("rex");
+        if std::fs::read_to_string(&rex).ok().as_deref() != Some(FAKE_REX) {
+            let tmp = dir.join(format!("rex.{}", std::process::id()));
+            std::fs::write(&tmp, FAKE_REX).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp, &rex).unwrap();
+        }
+        dir
+    })
+}
+
+/// One test's world: the fake rex's state, a config directory and a lock
+/// directory, all under one folder that is removed when the test ends.
+struct Rig {
+    root: PathBuf,
+}
+
+struct Out {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Rig {
+    fn new(name: &str) -> Rig {
+        // Canonical, as `tag` records it: the temp dir may be a symlink.
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("rexroster-run-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for sub in ["fake", "cfg/rexroster", "run", "empty"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        let rig = Rig { root };
+        // Most tests don't want a watcher started behind them.
+        rig.config("watch = false\n");
+        rig
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.root.join("cfg/rexroster/config.toml")
+    }
+
+    fn config(&self, text: &str) {
+        std::fs::write(self.config_path(), text).unwrap();
+    }
+
+    fn lock_dir(&self) -> PathBuf {
+        self.root.join("run/rexroster")
+    }
+
+    fn reply(&self, key: &str, v: &Value) {
+        std::fs::write(self.root.join(format!("fake/{key}.json")), v.to_string()).unwrap();
+    }
+
+    fn fail(&self, key: &str, msg: &str) {
+        std::fs::write(self.root.join(format!("fake/{key}.fail")), msg).unwrap();
+    }
+
+    fn exit(&self, key: &str, code: i32) {
+        std::fs::write(self.root.join(format!("fake/{key}.exit")), code.to_string()).unwrap();
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("fake/log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The params of every logged `rex api call <method>`.
+    fn calls(&self, method: &str) -> Vec<Value> {
+        let prefix = format!("api  {method} ");
+        self.log()
+            .iter()
+            .filter_map(|l| l.strip_prefix(&prefix))
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect()
+    }
+
+    /// `rexroster <args>` in a clean environment inside a Rex session, with
+    /// no controlling terminal.
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rexroster"));
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", fake_bin().display()))
+            .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join("cfg"))
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("REX_BIN_DIR", fake_bin())
+            .env("FAKE_REX", self.root.join("fake"))
+            .env("REX_SESSION", SESSION)
+            .current_dir(&self.root)
+            .stdin(Stdio::null());
+        // Coverage runs need their profile settings to reach the binary.
+        for (k, v) in std::env::vars_os() {
+            if k.to_str()
+                .is_some_and(|k| k.starts_with("LLVM_") || k.starts_with("CARGO_LLVM_COV"))
+            {
+                cmd.env(k, v);
+            }
+        }
+        // SAFETY: setsid is async-signal-safe, as pre_exec needs.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Out {
+        run(&mut self.cmd(args))
+    }
+
+    /// A view with the lead in a floating layer of `window:1`.
+    fn view(&self, label: &str) {
+        self.reply(
+            "session.view",
+            &json!({
+                "session_id": SESSION,
+                "label": label,
+                "windows": [{
+                    "window_id": "window:1",
+                    "layers": [{
+                        "layer_id": "layer:lead",
+                        "kind": "floating",
+                        "bounds": [0.1, 0.1, 0.5, 0.5],
+                        "blocks": [{ "block_id": LEAD }],
+                    }],
+                }],
+            }),
+        );
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn run(cmd: &mut Command) -> Out {
+    let out = cmd.output().unwrap();
+    Out {
+        code: out.status.code(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+// --- Checks before the session -------------------------------------------
+
+#[test]
+fn display_flags_before_other_subcommands_are_an_error_even_outside_rex() {
+    let rig = Rig::new("display-flags");
+    for sub in [&["spawn", LEAD, "w", "--", "true"][..], &["pin", LEAD]] {
+        let mut args = vec!["--view", "expanded"];
+        args.extend(sub);
+        let out = run(rig.cmd(&args).env_remove("REX_SESSION"));
+        assert_eq!(out.code, Some(1));
+        assert_eq!(
+            out.stderr,
+            "rexroster: --border and --view only apply to the roster and to open\n"
+        );
+        assert_eq!(out.stdout, "");
+    }
+    assert!(rig.log().is_empty());
+}
+
+#[test]
+fn source_flags_before_other_subcommands_are_an_error_even_outside_rex() {
+    let rig = Rig::new("source-flags");
+    let out = run(rig
+        .cmd(&["--source", "bert:session:1", "tag", LEAD, "--", "true"])
+        .env_remove("REX_SESSION"));
+    assert_eq!(out.code, Some(1));
+    assert_eq!(
+        out.stderr,
+        "rexroster: --source only applies to the roster, open, events and watch\n"
+    );
+}
+
+#[test]
+fn session_commands_need_rex_session() {
+    let rig = Rig::new("no-session");
+    let msg = "rexroster: REX_SESSION is not set; run rexroster inside a Rex terminal\n";
+    for args in [
+        &[][..],
+        &["open", LEAD],
+        &["spawn", LEAD, "w", "--", "true"],
+        &["events", LEAD],
+        &["tag", LEAD, "--", "true"],
+        &["pin", LEAD],
+    ] {
+        for session in [None, Some("")] {
+            let mut cmd = rig.cmd(args);
+            match session {
+                None => cmd.env_remove("REX_SESSION"),
+                Some(s) => cmd.env("REX_SESSION", s),
+            };
+            let out = run(&mut cmd);
+            assert_eq!(out.code, Some(1), "{args:?}");
+            assert_eq!(out.stderr, msg, "{args:?}");
+            assert_eq!(out.stdout, "", "{args:?}");
+        }
+    }
+    assert!(rig.log().is_empty());
+}
+
+// --- The roster ------------------------------------------------------------
+
+#[test]
+fn roster_needs_a_lead() {
+    let rig = Rig::new("roster-no-lead");
+    let out = rig.run(&[]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(
+        out.stderr,
+        "rexroster: no lead: pass --lead <block-id> or set REXROSTER_LEAD\n"
+    );
+}
+
+#[test]
+fn roster_takes_the_lead_from_the_environment_and_starts_rex_events_first() {
+    let rig = Rig::new("roster-no-rex");
+    // A broken config file is not fatal to the roster: it shows the error.
+    rig.config("view = \n");
+    let empty = rig.root.join("empty");
+    for lead in [rig.cmd(&["--lead", LEAD, "--source", "bert:session:1"]), {
+        let mut cmd = rig.cmd(&[]);
+        cmd.env("REXROSTER_LEAD", LEAD);
+        cmd
+    }] {
+        let mut cmd = lead;
+        cmd.env("REX_BIN_DIR", &empty).env("PATH", &empty);
+        let out = run(&mut cmd);
+        assert_eq!(out.code, Some(1));
+        assert!(
+            out.stderr.starts_with("rexroster: starting rex events: "),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(out.stdout, "");
+    }
+}
+
+// --- watch -----------------------------------------------------------------
+
+#[test]
+fn watch_refuses_a_bad_config_file() {
+    let rig = Rig::new("watch-bad-config");
+    rig.config("notify = \"loud\"\n");
+    let out = run(rig.cmd(&["watch"]).env_remove("REX_SESSION"));
+    assert_eq!(out.code, Some(1));
+    let want = format!(
+        "rexroster: config {}: notify must be ",
+        rig.config_path().display()
+    );
+    assert!(out.stderr.starts_with(&want), "{}", out.stderr);
+    assert_eq!(out.stderr.lines().count(), 1, "{}", out.stderr);
+    assert!(rig.log().is_empty());
+}
+
+#[test]
+fn watch_becomes_rex_do_on_every_session_and_steps_aside_for_another() {
+    let rig = Rig::new("watch-exec");
+    rig.config("");
+    // A local --source is heard already: with no remote one, `watch` execs
+    // `rex do`, so its exit status is rex's own and rexroster says nothing.
+    rig.exit("do", 3);
+    let out = rig.run(&["watch", "--source", ":session:other"]);
+    assert_eq!(out.code, Some(3));
+    assert_eq!(out.stderr, "");
+    assert_eq!(rig.log(), ["do  --all REX_SESSION=unset"]);
+    // A second watcher, while the lock is held, exits quietly.
+    let locks: Vec<_> = std::fs::read_dir(rig.lock_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("watch-")
+        })
+        .collect();
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    let held = std::fs::File::open(&locks[0]).unwrap();
+    held.lock().unwrap();
+    let out = rig.run(&["watch"]);
+    assert_eq!(out.code, Some(0));
+    assert_eq!(out.stderr, "");
+    assert_eq!(rig.log().len(), 1);
+}
+
+#[test]
+fn watch_with_cases_and_a_remote_source_runs_rex_do_as_a_child() {
+    let rig = Rig::new("watch-child");
+    rig.config("notify = \"cases\"\nsources = [\"bert:session:1\"]\n");
+    rig.exit("do", 3);
+    let out = rig.run(&["watch"]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(out.stderr, "rexroster: rex do ended: exit status: 3\n");
+    assert!(
+        rig.log()
+            .contains(&"do  --all REX_SESSION=unset".to_owned()),
+        "{:?}",
+        rig.log()
+    );
+}
+
+// --- open ------------------------------------------------------------------
+
+#[test]
+fn open_prints_the_new_layer_and_passes_flags_to_the_roster() {
+    let rig = Rig::new("open");
+    rig.reply("session.list_blocks", &json!({ "blocks": [] }));
+    rig.view("lead");
+    rig.reply("session.new_layer", &json!({ "layer_id": "layer:9" }));
+    let out = rig.run(&[
+        "--border",
+        "rounded",
+        "--source",
+        "bert:session:1",
+        "open",
+        LEAD,
+        "--view",
+        "expanded",
+    ]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "layer:9\n");
+    assert_eq!(out.stderr, "");
+    let layers = rig.calls("session.new_layer");
+    assert_eq!(layers.len(), 1);
+    let block = &layers[0]["layout"]["block"];
+    assert_eq!(block["label"], ROSTER);
+    let command: Vec<&str> = block["options"]["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(command[0], env!("CARGO_BIN_EXE_rexroster"));
+    assert_eq!(command[1..3], ["--lead", LEAD]);
+    assert_eq!(command[3], "--pin-file");
+    assert!(
+        command[4].starts_with(rig.lock_dir().to_str().unwrap()),
+        "{}",
+        command[4]
+    );
+    assert_eq!(
+        command[5..],
+        [
+            "--border",
+            "rounded",
+            "--view",
+            "expanded",
+            "--source",
+            "bert:session:1"
+        ]
+    );
+}
+
+#[test]
+fn open_prints_nothing_when_the_roster_is_open() {
+    let rig = Rig::new("open-already");
+    rig.reply(
+        "session.list_blocks",
+        &json!({ "blocks": [{ "block_id": "block:r", "label": ROSTER }] }),
+    );
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "");
+    assert!(rig.calls("session.new_layer").is_empty());
+}
+
+#[test]
+fn open_fails_when_the_lead_is_in_no_window() {
+    let rig = Rig::new("open-no-window");
+    rig.reply("session.list_blocks", &json!({ "blocks": [] }));
+    rig.reply("session.view", &json!({ "windows": [] }));
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(
+        out.stderr,
+        format!("rexroster: lead {LEAD} is not in a window of this session\n")
+    );
+    assert_eq!(out.stdout, "");
+}
+
+#[test]
+fn open_warns_and_starts_no_watcher_when_the_config_is_bad() {
+    let rig = Rig::new("open-bad-config");
+    rig.config("watch = \"yes\"\n");
+    rig.reply(
+        "session.list_blocks",
+        &json!({ "blocks": [{ "block_id": "block:r", "label": ROSTER }] }),
+    );
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!(out.code, Some(0));
+    let want = format!(
+        "rexroster: not starting the watcher: config {}: watch must be ",
+        rig.config_path().display()
+    );
+    assert!(out.stderr.starts_with(&want), "{}", out.stderr);
+    assert_eq!(out.stderr.lines().count(), 1, "{}", out.stderr);
+    assert_eq!(out.stdout, "");
+}
+
+#[test]
+fn open_starts_the_watcher_with_its_source_flags() {
+    let rig = Rig::new("open-watcher");
+    rig.config("");
+    rig.reply(
+        "session.list_blocks",
+        &json!({ "blocks": [{ "block_id": "block:r", "label": ROSTER }] }),
+    );
+    let out = rig.run(&["open", LEAD, "--source", ":session:other"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stderr, "");
+    // The watcher runs detached; wait for it to reach `rex do`.
+    let want = "do  --all REX_SESSION=unset".to_owned();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !rig.log().contains(&want) {
+        assert!(Instant::now() < deadline, "{:?}", rig.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// --- spawn -----------------------------------------------------------------
+
+#[test]
+fn spawn_prints_the_block_and_layer_and_pins_the_session_name() {
+    let rig = Rig::new("spawn");
+    rig.reply("session.list_blocks", &json!({ "blocks": [] }));
+    rig.view("lead-name");
+    rig.reply("session.new_block", &json!({ "block_id": "block:w1" }));
+    rig.reply("session.new_layer", &json!({ "layer_id": "layer:9" }));
+    let out = rig.run(&[
+        "spawn", LEAD, "w1", "--task", "fix it", "--cwd", "sub", "--", "claude", "-p",
+    ]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "{\"block_id\":\"block:w1\",\"roster_layer_id\":\"layer:9\"}\n"
+    );
+    assert_eq!(out.stderr, "");
+    let blocks = rig.calls("session.new_block");
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["label"], "w1");
+    let options = &blocks[0]["options"];
+    assert_eq!(
+        options["command"],
+        json!([
+            env!("CARGO_BIN_EXE_rexroster"),
+            "tag",
+            LEAD,
+            "--task",
+            "fix it",
+            "--",
+            "claude",
+            "-p"
+        ])
+    );
+    assert_eq!(
+        options["cwd"],
+        rig.root.join("sub").to_str().unwrap(),
+        "{options}"
+    );
+    assert_eq!(
+        options["path_prepend"],
+        json!([fake_bin().to_str().unwrap(), "/usr/bin", "/bin"])
+    );
+    // The roster opens with no flags of spawn's.
+    let layers = rig.calls("session.new_layer");
+    assert_eq!(
+        layers[0]["layout"]["block"]["options"]["command"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    let pins: Vec<_> = std::fs::read_dir(rig.lock_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_none())
+        .collect();
+    assert_eq!(pins.len(), 1, "{pins:?}");
+    // The one the roster is handed.
+    assert_eq!(
+        layers[0]["layout"]["block"]["options"]["command"][4],
+        pins[0].to_str().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pins[0]).unwrap().trim(),
+        "lead-name"
+    );
+}
+
+#[test]
+fn spawn_warns_when_the_pin_and_the_roster_fail() {
+    let rig = Rig::new("spawn-warnings");
+    rig.fail("session.list_blocks", "no listing");
+    rig.reply("session.new_block", &json!({ "block_id": "block:w1" }));
+    let out = rig.run(&["spawn", LEAD, "w1", "--", "true"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "{\"block_id\":\"block:w1\",\"roster_layer_id\":null}\n"
+    );
+    assert_eq!(
+        out.stderr,
+        "rexroster: the worker started, but the session name isn't pinned: \
+         calling session.list_blocks: rex api failed: no listing\n\
+         rexroster: the worker started, but the roster didn't open: \
+         calling session.list_blocks: rex api failed: no listing\n"
+    );
+}
+
+#[test]
+fn spawn_fails_when_the_block_cannot_be_made() {
+    let rig = Rig::new("spawn-fails");
+    rig.reply("session.list_blocks", &json!({ "blocks": [] }));
+    rig.view("lead");
+    rig.fail("session.new_block", "nope");
+    let out = rig.run(&["spawn", LEAD, "w1", "--", "true"]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(
+        out.stderr,
+        "rexroster: calling session.new_block: rex api failed: nope\n"
+    );
+    assert_eq!(out.stdout, "");
+}
+
+// --- events ----------------------------------------------------------------
+
+#[test]
+fn events_prints_a_config_warning_on_stdout_and_carries_on() {
+    let rig = Rig::new("events-bad-config");
+    rig.config("sources = 3\n");
+    let missing = rig.root.join("missing");
+    let out = rig.run(&["events", LEAD, "--reports", missing.to_str().unwrap()]);
+    assert_eq!(out.code, Some(1));
+    // One line, before anything else: the lead's monitor reads it.
+    let want = format!(
+        "rexroster events: following no sources from the config: config {}: sources must be ",
+        rig.config_path().display()
+    );
+    assert!(out.stdout.starts_with(&want), "{}", out.stdout);
+    assert_eq!(out.stdout.lines().count(), 1, "{}", out.stdout);
+    assert!(out.stdout.ends_with('\n'));
+    assert!(
+        out.stderr
+            .starts_with(&format!("rexroster: --reports {}: ", missing.display())),
+        "{}",
+        out.stderr
+    );
+    // --source flags replace the file, so it isn't read.
+    let out = rig.run(&[
+        "events",
+        LEAD,
+        "--source",
+        "bert:session:1",
+        "--reports",
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(out.stdout, "");
+}
+
+#[test]
+fn events_fails_when_the_event_stream_ends() {
+    let rig = Rig::new("events-ends");
+    rig.reply("session.list_blocks", &json!({ "blocks": [] }));
+    let out = rig.run(&["events", LEAD]);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    assert_eq!(out.stdout, "rexroster events: the rex event stream ended\n");
+    assert_eq!(out.stderr, "rexroster: the rex event stream ended\n");
+}
+
+// --- tag -------------------------------------------------------------------
+
+#[test]
+fn tag_writes_the_meta_record_then_runs_the_command() {
+    let rig = Rig::new("tag");
+    let out = rig.run(&["tag", LEAD, "--task", "t", "--", "sh", "-c", "printf ran"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    // No terminal, so the record goes to stdout.
+    let (record, rest) = out
+        .stdout
+        .strip_prefix("\x1b]7501;state=idle:id=meta:app=rexlead:msg=")
+        .and_then(|s| s.split_once("\x1b\\"))
+        .unwrap_or_else(|| panic!("{:?}", out.stdout));
+    assert_eq!(rest, "ran");
+    let meta: Value = serde_json::from_slice(&STANDARD.decode(record).unwrap()).unwrap();
+    assert_eq!(
+        meta,
+        json!({ "lead": LEAD, "task": "t", "cwd": rig.root.to_str().unwrap() })
+    );
+}
+
+#[test]
+fn tag_fails_when_the_command_cannot_run() {
+    let rig = Rig::new("tag-missing");
+    let out = rig.run(&["tag", LEAD, "--", "/nonexistent/cmd"]);
+    assert_eq!(out.code, Some(1));
+    assert!(
+        out.stderr
+            .starts_with("rexroster: running /nonexistent/cmd: "),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stdout.starts_with("\x1b]7501;"), "{:?}", out.stdout);
+}
+
+// --- pin -------------------------------------------------------------------
+
+#[test]
+fn pin_prints_the_label_it_pinned() {
+    let rig = Rig::new("pin");
+    rig.view("old");
+    let out = rig.run(&["pin", LEAD, "new"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "new\n");
+    assert_eq!(out.stderr, "");
+    assert_eq!(
+        rig.calls("session.set_label"),
+        [json!({ "session_id": SESSION, "label": "new" })]
+    );
+    // Without a label, the current one.
+    let out = rig.run(&["pin", LEAD]);
+    assert_eq!(out.stdout, "old\n");
+}
+
+#[test]
+fn pin_warns_when_the_rename_is_unknown() {
+    let rig = Rig::new("pin-unknown");
+    rig.view("old");
+    std::fs::rename(
+        rig.root.join("fake/session.view.json"),
+        rig.root.join("fake/session.view.0.json"),
+    )
+    .unwrap();
+    rig.fail("session.view", "gone");
+    rig.fail("session.set_label", "lost");
+    let out = rig.run(&["pin", LEAD, "new"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "new\n");
+    assert_eq!(
+        out.stderr,
+        "rexroster: pinned \"new\", but whether the session was renamed to it is unknown: \
+         calling session.set_label: rex api failed: lost; \
+         reading the label back failed too: calling session.view: rex api failed: gone\n"
+    );
+}
+
+#[test]
+fn pin_refuses_an_empty_label() {
+    let rig = Rig::new("pin-empty");
+    let out = rig.run(&["pin", LEAD, ""]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(out.stderr, "rexroster: the label is empty\n");
+    assert!(rig.log().is_empty());
+}
