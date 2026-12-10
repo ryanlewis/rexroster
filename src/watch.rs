@@ -134,7 +134,8 @@ struct Streams(Arc<(Mutex<StreamList>, Condvar)>);
 
 struct StreamList {
     pids: Vec<u32>,
-    /// Followers holding a [`Starting`].
+    /// [`Starting`] guards held: by followers starting a stream, or
+    /// opening a case.
     starting: usize,
     /// Set once the watcher is stopping: no stream may start after that.
     stopping: bool,
@@ -153,8 +154,9 @@ impl Default for StreamList {
     }
 }
 
-/// A follower's leave to start one stream, from [`Streams::start`]. Hand
-/// the stream to [`Starting::started`]; dropped unused, it starts none.
+/// A follower's leave to start one stream or open one case, from
+/// [`Streams::start`]; [`Streams::kill_all`] waits while it is held. Hand a
+/// stream to [`Starting::started`]; dropped unused, it starts none.
 struct Starting<'a>(&'a Streams);
 
 impl Starting<'_> {
@@ -218,7 +220,8 @@ impl Streams {
     }
 
     /// End every listed stream, and any being started, waiting up to
-    /// [`STOP_WAIT`] for those; none may start after this.
+    /// [`STOP_WAIT`] for those and for cases being opened; none may start
+    /// after this.
     fn kill_all(&self) {
         let mut list = self.list();
         list.stopping = true;
@@ -329,8 +332,8 @@ pub struct Notifier<'a> {
     /// Blocks closed or found unlisted, until when their events are ignored
     /// without listing the blocks again.
     unlisted: HashMap<String, Instant>,
-    /// Whether the watcher is stopping: no case opens once it is.
-    stop: Option<&'a dyn Fn() -> bool>,
+    /// The watcher's streams: no case opens once it is stopping.
+    streams: Option<&'a Streams>,
 }
 
 impl<'a> Notifier<'a> {
@@ -342,15 +345,15 @@ impl<'a> Notifier<'a> {
             blocks: HashMap::new(),
             reread_after: Duration::from_secs(REREAD_SECS),
             unlisted: HashMap::new(),
-            stop: None,
+            streams: None,
         }
     }
 
-    /// Open no case once `stop` says the watcher is stopping: one that
-    /// opened then might outlive the watcher, never to be withdrawn.
-    pub fn with_stop(self, stop: &'a dyn Fn() -> bool) -> Self {
+    /// Open no case once the watcher is stopping: one that opened then
+    /// might outlive the watcher, never to be withdrawn.
+    fn with_streams(self, streams: &'a Streams) -> Self {
         Self {
-            stop: Some(stop),
+            streams: Some(streams),
             ..self
         }
     }
@@ -519,17 +522,28 @@ impl<'a> Notifier<'a> {
     /// or withdraw its case if it is no longer blocked.
     fn settle(&mut self, block: &str) {
         let name = self.source.name().to_owned();
-        let cases = self.cases;
-        let stopping = self.stop.is_some_and(|stop| stop());
+        let (cases, streams) = (self.cases, self.streams);
         let Some(w) = self.blocks.get_mut(block) else {
             return;
         };
         let blocked = w.worker && w.root.as_ref().is_some_and(|r| r.state == "blocked");
         match (&w.case, blocked) {
-            (None, true) if !stopping => {
+            (None, true) => {
+                // None once the watcher is stopping; it waits for this one.
+                let busy = match streams.map(Streams::start) {
+                    Some(None) => return,
+                    busy => busy.flatten(),
+                };
                 let msg = w.root.as_ref().and_then(|r| r.msg.as_deref());
                 // A case that didn't open is tried again on the next change.
                 w.case = cases.open(&crate::source::qualify(&name, &w.label), msg);
+                // Stopped while it opened: take it back before letting go.
+                if streams.is_some_and(Streams::stopping)
+                    && let Some(case) = w.case.take()
+                {
+                    cases.withdraw(&case);
+                }
+                drop(busy);
             }
             (Some(case), false) => {
                 cases.withdraw(case);
@@ -548,8 +562,7 @@ fn follow_remote(source: &Source, streams: &Streams) {
 
 /// [`follow_remote`], through `cli` and `cases`.
 fn follow_remote_with(source: &Source, streams: &Streams, cli: &rex::Cli, cases: &dyn Cases) {
-    let stop = || streams.stopping();
-    let mut notifier = Notifier::new(source.clone(), cli, cases).with_stop(&stop);
+    let mut notifier = Notifier::new(source.clone(), cli, cases).with_streams(streams);
     while let Some(starting) = streams.start() {
         let (tx, rx) = mpsc::channel();
         let spawned = events::spawn(cli, &source.session, tx, |e| e);
@@ -1430,11 +1443,9 @@ exit {code}"#,
         assert!(cases.log.borrow().is_empty());
     }
 
-    #[test]
-    fn no_case_opens_once_the_watcher_is_stopping() {
-        use crate::rex::fake::Fake;
+    /// Two blocked workers, `block:a` and `block:b`, on a fake server.
+    fn two_blocked_workers(rex: &crate::rex::fake::Fake) {
         use serde_json::json;
-        let rex = Fake::default();
         rex.on(
             "session.list_blocks",
             json!({"blocks": [
@@ -1448,15 +1459,58 @@ exit {code}"#,
         ]});
         rex.on("block:a program_status", blocked.clone());
         rex.on("block:b program_status", blocked);
-        // The watcher stops while the refresh reads block:b.
-        let stop = || !rex.params("block:b program_status").is_empty();
+    }
+
+    #[test]
+    fn no_case_opens_once_the_watcher_is_stopping() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        two_blocked_workers(&rex);
+        let streams = Streams::default();
+        streams.kill_all();
         let cases = FakeCases::default();
-        let mut n = Notifier::new(away(), &rex, &cases).with_stop(&stop);
+        let mut n = Notifier::new(away(), &rex, &cases).with_streams(&streams);
         n.refresh(true).unwrap();
-        assert_eq!(*cases.log.borrow(), ["open bert/a: Allow push?"]);
-        // Cases already open are still withdrawn.
-        n.apply(Event::BlockClosed("block:a".into()));
-        assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    /// [`FakeCases`] where the watcher stops while the first case opens.
+    struct StopDuringOpen<'a> {
+        cases: FakeCases,
+        streams: &'a Streams,
+    }
+
+    impl Cases for StopDuringOpen<'_> {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+            // kill_all would wait for this open: it is still held.
+            assert_eq!(self.streams.list().starting, 1);
+            self.streams.list().stopping = true;
+            self.cases.open(worker, msg)
+        }
+
+        fn withdraw(&self, id: &str) {
+            self.cases.withdraw(id);
+        }
+    }
+
+    #[test]
+    fn a_case_that_opens_as_the_watcher_stops_is_withdrawn() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        two_blocked_workers(&rex);
+        let streams = Streams::default();
+        let cases = StopDuringOpen {
+            cases: FakeCases::default(),
+            streams: &streams,
+        };
+        let mut n = Notifier::new(away(), &rex, &cases).with_streams(&streams);
+        n.refresh(true).unwrap();
+        // Withdrawn before kill_all could return, and block:b never opens.
+        assert_eq!(
+            *cases.cases.log.borrow(),
+            ["open bert/a: Allow push?", "withdraw case-1"]
+        );
+        assert_eq!(streams.list().starting, 0);
     }
 
     #[test]
