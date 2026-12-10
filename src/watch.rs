@@ -203,6 +203,8 @@ struct Watched {
     root: Option<Record>,
     /// The case opened while it is blocked.
     case: Option<String>,
+    /// Whether its records have been read since it was listed.
+    read: bool,
 }
 
 impl Watched {
@@ -238,9 +240,10 @@ impl<'a> Notifier<'a> {
         }
     }
 
-    /// List the blocks: labels for all, and the records of new ones, or with
-    /// `all` (after a reconnect, when events may have been missed) of every
-    /// one, settling each against its fresh records.
+    /// List the blocks: labels for all, and the records of new ones and of
+    /// any not yet read, or with `all` (after a reconnect, when events may
+    /// have been missed) of every one, settling each against its fresh
+    /// records.
     pub fn refresh(&mut self, all: bool) -> Result<()> {
         let list = rex::list_blocks(self.rex, &self.source.session)?;
         self.blocks.retain(|id, w| {
@@ -251,7 +254,8 @@ impl<'a> Notifier<'a> {
             keep
         });
         for info in list {
-            let known = self.blocks.contains_key(&info.id);
+            // A block whose records couldn't be read is read again.
+            let known = self.blocks.get(&info.id).is_some_and(|w| w.read);
             let w = self.blocks.entry(info.id.clone()).or_default();
             w.label = info.label;
             if known && !all {
@@ -263,6 +267,7 @@ impl<'a> Notifier<'a> {
             else {
                 continue;
             };
+            w.read = true;
             w.root = None;
             for r in status["records"].as_array().into_iter().flatten() {
                 if let Some(record) = Record::from_json(r) {
@@ -287,6 +292,9 @@ impl<'a> Notifier<'a> {
                 }
             }
             Event::Status { block, id, record } => {
+                if !self.blocks.get(&block).is_some_and(|w| w.read) {
+                    let _ = self.refresh(false);
+                }
                 self.blocks
                     .entry(block.clone())
                     .or_default()
@@ -869,18 +877,38 @@ exit {code}"#,
     }
 
     #[test]
-    fn a_block_whose_records_cannot_be_read_is_not_taken_for_a_worker() {
+    fn a_block_whose_records_cannot_be_read_is_read_again_on_its_next_status() {
         use crate::rex::fake::Fake;
         let rex = Fake::default();
         blocked_worker(&rex, "docs");
-        // Pins current behaviour: the meta record is never read, so a
-        // later blocked status opens no case until the next reconnect.
         rex.fail("block:w program_status");
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
-        n.apply(sub("block:w"));
         assert!(cases.log.borrow().is_empty());
+        // Its next status reads its records, so it is known for a worker.
+        rex.heal();
+        n.apply(sub("block:w"));
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+        // Once read, a status doesn't read it again.
+        n.apply(sub("block:w"));
+        assert_eq!(rex.params("block:w program_status").len(), 2);
+    }
+
+    #[test]
+    fn a_block_whose_records_cannot_be_read_is_read_again_on_the_next_refresh() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        rex.fail("block:w program_status");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        rex.heal();
+        n.apply(Event::BlockChanged("block:x".into()));
+        assert_eq!(rex.params("block:w program_status").len(), 2);
+        n.apply(root("block:w", "blocked"));
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
     }
 
     #[test]
