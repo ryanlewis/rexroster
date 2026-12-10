@@ -1115,6 +1115,11 @@ impl App<'_> {
             ));
             return;
         }
+        // Gone since the rows were drawn, as when it closed earlier in the
+        // same batch of events: nothing to show or hide.
+        if !self.model.holds(block) {
+            return;
+        }
         let s = &self.session;
         let res = if self.model.is_shown(block) {
             self.rex.call(
@@ -2451,6 +2456,7 @@ mod tests {
     fn keys_move_and_toggle() {
         let rex = Fake::default();
         let mut a = app(&rex);
+        hold(&mut a, &["block:1", "block:2"]);
         let rows = [
             row("block:1", "a", "idle", false),
             row("block:2", "b", "idle", false),
@@ -2484,6 +2490,59 @@ mod tests {
         assert!(a.on_terminal_event(&press('q'), &rows));
     }
 
+    /// Make `blocks` the lead's workers in `a`'s model, as their meta
+    /// records would.
+    fn hold(a: &mut App, blocks: &[&str]) {
+        for block in blocks {
+            let meta = crate::model::Record {
+                app: "rexlead".into(),
+                state: "idle".into(),
+                msg: Some(r#"{"lead":"block:lead"}"#.into()),
+                updated_at: None,
+            };
+            a.model.apply(
+                Event::Status {
+                    block: (*block).into(),
+                    id: "meta".into(),
+                    record: meta,
+                },
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn a_toggle_on_a_worker_closed_earlier_in_the_batch_does_nothing() {
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:a", "label": "fix", "placement": "detached"}]}),
+        );
+        let meta = json!({"lead": "block:lead", "task": "t"}).to_string();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"id": "meta", "app": "rexlead", "state": "idle", "msg": meta}]}),
+        );
+        let mut a = app(&rex);
+        a.model.refresh(&rex, "s", 0).unwrap();
+        let rows = a.rows(0);
+        render(&mut a, &rows);
+        rex.calls.borrow_mut().clear();
+        // One batch: the worker closes, then Enter and a double-click on the
+        // rows drawn before.
+        let mut needs = Needs::default();
+        let closed = Msg::Rex(Some(Event::BlockClosed("block:a".into())));
+        a.handle(closed, &rows, &mut needs).unwrap();
+        a.handle(Msg::Term(key(KeyCode::Enter)), &rows, &mut needs)
+            .unwrap();
+        a.handle(Msg::Term(left_click(5, 0)), &rows, &mut needs)
+            .unwrap();
+        a.handle(Msg::Term(left_click(5, 0)), &rows, &mut needs)
+            .unwrap();
+        assert!(rex.methods().is_empty(), "{:?}", rex.methods());
+        assert_eq!(a.error, None);
+    }
+
     #[test]
     fn enter_hides_a_shown_worker() {
         let rex = Fake::default();
@@ -2493,6 +2552,7 @@ mod tests {
         );
         let mut a = app(&rex);
         a.model.refresh(&rex, "s", 0).unwrap();
+        hold(&mut a, &["block:1"]);
         rex.calls.borrow_mut().clear();
         a.toggle("block:1");
         assert_eq!(rex.methods(), ["session.detach_block"]);
@@ -2502,6 +2562,7 @@ mod tests {
     fn double_click_toggles_the_row() {
         let rex = Fake::default();
         let mut a = app(&rex);
+        hold(&mut a, &["block:1", "block:2"]);
         let rows = [
             row("block:1", "a", "idle", false),
             row("block:2", "b", "idle", false),
@@ -3727,6 +3788,7 @@ mod tests {
     fn a_double_click_follows_the_worker_not_the_row() {
         let rex = Fake::default();
         let mut a = app(&rex);
+        hold(&mut a, &["block:1", "block:2"]);
         let one = row("block:1", "a", "idle", false);
         let two = row("block:2", "b", "idle", false);
         let click = TermEvent::Mouse(ratatui::crossterm::event::MouseEvent {
