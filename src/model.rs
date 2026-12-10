@@ -466,14 +466,39 @@ impl Model {
 
 /// Parse an RFC 3339 UTC time such as `2026-11-01T11:05:52.28996Z` into Unix seconds.
 pub fn parse_utc(s: &str) -> Option<u64> {
-    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix("+00:00"))?;
-    let (date, time) = s.split_once('T')?;
-    let mut d = date.splitn(3, '-').map(str::parse::<i64>);
-    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let time = time.split('.').next()?;
-    let mut t = time.splitn(3, ':').map(str::parse::<i64>);
-    let (hh, mm, ss) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+    let s = s
+        .strip_suffix(['Z', 'z'])
+        .or_else(|| s.strip_suffix("+00:00"))
+        .or_else(|| s.strip_suffix("-00:00"))?;
+    let (date, time) = s.split_once(['T', 't'])?;
+    let mut d = date.splitn(3, '-');
+    let (y, m, day) = (
+        digits(d.next()?, 4)?,
+        digits(d.next()?, 2)?,
+        digits(d.next()?, 2)?,
+    );
+    let (time, frac) = time.split_once('.').unwrap_or((time, "0"));
+    if !is_digits(frac) {
+        return None;
+    }
+    let mut t = time.splitn(3, ':');
+    let (hh, mm, ss) = (
+        digits(t.next()?, 2)?,
+        digits(t.next()?, 2)?,
+        digits(t.next()?, 2)?,
+    );
+    let month_days = match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=12).contains(&m)
+        || !(1..=month_days).contains(&day)
+        || hh > 23
+        || mm > 59
+        || ss > 59 && !(ss == 60 && hh == 23 && mm == 59)
+    {
         return None;
     }
     // Howard Hinnant's days_from_civil.
@@ -485,6 +510,16 @@ pub fn parse_utc(s: &str) -> Option<u64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
+/// Whether `s` is one or more ASCII digits.
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `s` as a number, if it is exactly `width` ASCII digits.
+fn digits(s: &str, width: usize) -> Option<i64> {
+    (s.len() == width && is_digits(s)).then(|| s.parse().ok())?
 }
 
 /// A short duration: `45s`, `12m`, `3h`, `2d`.
@@ -607,8 +642,88 @@ mod tests {
         assert_eq!(parse_utc("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_utc("2026-11-01T11:05:52.28996Z"), Some(T0));
         assert_eq!(parse_utc("2024-02-29T00:00:00+00:00"), Some(1_709_164_800));
+        assert_eq!(
+            parse_utc("1970-01-01T00:00:01.1234567890123456789Z"),
+            Some(1)
+        );
         assert_eq!(parse_utc("2026-11-01T11:05:52+01:00"), None);
         assert_eq!(parse_utc("garbage"), None);
+    }
+
+    #[test]
+    fn parse_utc_edges() {
+        // Leap day in a century leap year, the end of a year, a leap second.
+        assert_eq!(parse_utc("1972-06-30T23:59:60Z"), Some(78_796_800));
+        // A leap second only comes at the end of a UTC day.
+        assert_eq!(parse_utc("1970-01-01T00:00:60Z"), None);
+        assert_eq!(parse_utc("1972-06-30T23:58:60Z"), None);
+        // Lowercase `t` and `z`, and `-00:00`, are UTC too.
+        assert_eq!(parse_utc("2026-11-01t11:05:52.28996z"), Some(T0));
+        assert_eq!(parse_utc("2026-11-01T11:05:52.28996-00:00"), Some(T0));
+        assert_eq!(parse_utc("2000-02-29T00:00:00Z"), Some(951_782_400));
+        assert_eq!(parse_utc("1999-12-31T23:59:59Z"), Some(946_684_799));
+        assert_eq!(parse_utc("2000-01-01T00:00:00Z"), Some(946_684_800));
+        // Before the epoch doesn't fit in u64.
+        assert_eq!(parse_utc("1969-12-31T23:59:59Z"), None);
+        for bad in [
+            "2026-11-01 11:05:52Z",
+            "2026-11-01T11:05:52",
+            "2026T11:05:52Z",
+            "2026-11T11:05:52Z",
+            "2026-11-01T11Z",
+            "2026-11-01T11:05Z",
+            "x026-11-01T11:05:52Z",
+            "2026-x1-01T11:05:52Z",
+            "2026-11-x1T11:05:52Z",
+            "2026-11-01Tx1:05:52Z",
+            "2026-11-01T11:x5:52Z",
+            "2026-11-01T11:05:x2Z",
+            "2026-00-01T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-32T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T00:00:61Z",
+        ] {
+            assert_eq!(parse_utc(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_utc_rejects_invalid_fields() {
+        for bad in [
+            // Signed fields.
+            "2026-01-01T-1:00:00Z",
+            "2026-01-01T00:-1:00Z",
+            "2026-01-01T00:00:-1Z",
+            "2026-01-01T+1:00:00Z",
+            "2026-+1-01T00:00:00Z",
+            // Days the month doesn't have.
+            "2026-02-31T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            // Not RFC 3339 widths.
+            "2026-1-01T00:00:00Z",
+            "2026-01-01T0:00:00Z",
+            "02026-01-01T00:00:00Z",
+            // A fraction that isn't digits.
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.5xZ",
+        ] {
+            assert_eq!(parse_utc(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_updated_at_is_dropped() {
+        let r = Record::from_json(&json!({
+            "state": "working",
+            "updated_at": "2026-02-31T00:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(r.updated_at, None);
     }
 
     #[test]
