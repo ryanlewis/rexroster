@@ -2103,7 +2103,12 @@ mod tests {
     fn render_at(app: &mut App, rows: &[Row], width: u16, height: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
         t.draw(|f| app.draw(f, rows)).unwrap();
-        let buf = t.backend().buffer().clone();
+        screen(&t)
+    }
+
+    /// What a test terminal shows, one line per row.
+    fn screen(t: &Terminal<TestBackend>) -> String {
+        let buf = t.backend().buffer();
         (0..buf.area.height)
             .map(|y| {
                 (0..buf.area.width)
@@ -3991,16 +3996,7 @@ mod tests {
     fn run_loop(a: &mut App, rx: &Receiver<Msg>) -> (Result<()>, String) {
         let mut t = Terminal::new(TestBackend::new(40, 4)).unwrap();
         let res = a.run(&mut t, rx);
-        let buf = t.backend().buffer().clone();
-        let screen = (0..buf.area.height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        (res, screen)
+        (res, screen(&t))
     }
 
     /// Send `msg` on `tx` after `after`, from another thread.
