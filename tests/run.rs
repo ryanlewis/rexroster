@@ -275,7 +275,7 @@ fn session_commands_need_rex_session() {
             let mut cmd = rig.cmd(args);
             match session {
                 None => cmd.env_remove("REX_SESSION"),
-                Some(s) => cmd.env("REX_SESSION", s),
+                Some(s) => cmd.env("REX_SESSION", s).env("REX_BLOCK", ""),
             };
             let out = run(&mut cmd);
             assert_eq!(out.code, Some(1), "{args:?}");
@@ -284,6 +284,67 @@ fn session_commands_need_rex_session() {
         }
     }
     assert!(rig.log().is_empty());
+}
+
+#[test]
+fn without_rex_session_the_session_comes_from_rex_block() {
+    let rig = Rig::new("session-from-block");
+    rig.view("old");
+    rig.reply(
+        "target.resolve",
+        &json!({"results": [{"query": LEAD, "status": "resolved",
+            "target": {"kind": "block", "session_id": SESSION, "block_id": LEAD}}]}),
+    );
+    let from_block = |args: &[&str]| {
+        let mut cmd = rig.cmd(args);
+        cmd.env_remove("REX_SESSION").env("REX_BLOCK", LEAD);
+        run(&mut cmd)
+    };
+    let out = from_block(&["pin", LEAD, "new"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "new\n");
+    assert_eq!(
+        rig.calls("target.resolve"),
+        [json!({"kinds": ["block"], "queries": [LEAD]})]
+    );
+    assert_eq!(
+        rig.calls("session.set_label"),
+        [json!({ "session_id": SESSION, "label": "new" })]
+    );
+
+    // tag needs no session id, so it asks rex nothing.
+    let before = rig.log().len();
+    let out = from_block(&["tag", LEAD, "--", "true"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(rig.log().len(), before);
+
+    // REX_SESSION still wins when it is set.
+    let out = run(rig.cmd(&["pin", LEAD]).env("REX_BLOCK", LEAD));
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(rig.calls("target.resolve").len(), 1);
+}
+
+#[test]
+fn a_rex_block_in_no_session_is_an_error() {
+    let rig = Rig::new("session-from-gone-block");
+    rig.reply(
+        "target.resolve",
+        &json!({"results": [{"query": LEAD, "status": "not_found",
+            "reason": "no block matches"}]}),
+    );
+    let out = run(rig
+        .cmd(&["pin", LEAD])
+        .env_remove("REX_SESSION")
+        .env("REX_BLOCK", LEAD));
+    assert_eq!(out.code, Some(1));
+    assert_eq!(
+        out.stderr,
+        format!(
+            "rexroster: REX_SESSION is not set, and the session of REX_BLOCK {LEAD} \
+             can't be found: no block matches\n"
+        )
+    );
+    assert_eq!(out.stdout, "");
 }
 
 // --- The roster ------------------------------------------------------------

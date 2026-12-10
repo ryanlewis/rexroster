@@ -123,6 +123,28 @@ pub struct BlockInfo {
     pub placed: bool,
 }
 
+/// The session holding `block`, as `target.resolve` finds it. The error is
+/// Rex's reason when the block is not found.
+pub fn session_of_block(rex: &dyn Rex, block: &str) -> Result<String> {
+    let v = rex.call(
+        "target.resolve",
+        json!({ "kinds": ["block"], "queries": [block] }),
+    )?;
+    let r = &v["results"][0];
+    if r["status"] == "resolved"
+        && let Some(session) = r["target"]["session_id"].as_str()
+    {
+        return Ok(session.to_owned());
+    }
+    bail!(
+        "{}",
+        r["reason"]
+            .as_str()
+            .or(r["status"].as_str())
+            .unwrap_or("rex gave no answer")
+    )
+}
+
 pub fn list_blocks(rex: &dyn Rex, session: &str) -> Result<Vec<BlockInfo>> {
     let v = rex.call("session.list_blocks", json!({ "session_id": session }))?;
     Ok(parse_blocks(&v))
@@ -374,6 +396,39 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fake::Fake;
+
+    #[test]
+    fn finds_the_session_of_a_block() {
+        let rex = Fake::default();
+        rex.on(
+            "target.resolve",
+            json!({"results": [{"status": "resolved",
+                "target": {"kind": "block", "session_id": "session:s", "block_id": "block:b"}}]}),
+        );
+        assert_eq!(session_of_block(&rex, "block:b").unwrap(), "session:s");
+        assert_eq!(
+            rex.params("target.resolve"),
+            [json!({"kinds": ["block"], "queries": ["block:b"]})]
+        );
+        rex.on(
+            "target.resolve",
+            json!({"results": [{"status": "not_found", "reason": "gone"}]}),
+        );
+        assert_eq!(
+            session_of_block(&rex, "block:b").unwrap_err().to_string(),
+            "gone"
+        );
+        rex.on(
+            "target.resolve",
+            json!({"results": [{"status": "ambiguous"}]}),
+        );
+        let err = session_of_block(&rex, "block:b").unwrap_err();
+        assert_eq!(err.to_string(), "ambiguous");
+        rex.on("target.resolve", Value::Null);
+        let err = session_of_block(&rex, "block:b").unwrap_err();
+        assert_eq!(err.to_string(), "rex gave no answer");
+    }
 
     fn view() -> Value {
         serde_json::from_str(include_str!("../testdata/view.json")).unwrap()

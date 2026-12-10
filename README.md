@@ -38,7 +38,7 @@ This starts the worker as a detached block and opens the roster if it isn't open
 
 ## Commands
 
-Every command except `watch`, `skill` and `lua` reads the session from `$REX_SESSION` and stops with an error if it is not set.
+Every command except `watch`, `skill` and `lua` reads the session from `$REX_SESSION`, or, when that is not set (as in Rex 1.0.2), looks up the session that holds `$REX_BLOCK`. It stops with an error if neither is set.
 
 | Command | What it does |
 | --- | --- |
