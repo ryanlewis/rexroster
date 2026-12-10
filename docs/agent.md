@@ -13,7 +13,8 @@ to arrange panes for them. For a single helper the user wants to watch, a plain
 
 `$REX_BLOCK` is your own block id, and the lead id in every rexroster command;
 `$REX_SESSION` is your session. Some Rex versions don't set `$REX_SESSION`;
-the `rex` commands below need it, so set it once first:
+the `rex` commands below need it, so start each shell command that uses them
+with:
 
 ```sh
 REX_SESSION=${REX_SESSION:-$(rex whoami --json | jq -r .session_id)}
