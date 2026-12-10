@@ -589,6 +589,19 @@ mod tests {
         dir
     }
 
+    /// Write a report stamped `secs`. The kernel stamps files from a coarse
+    /// clock that can lag `now()` by a few ms, so a report written just as
+    /// a second turns over could otherwise look older than its turn.
+    fn write_report(path: &Path, text: &str, secs: u64) {
+        std::fs::write(path, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
     #[test]
     fn reports_must_be_an_existing_directory() {
         let dir = reports_dir("check");
@@ -610,7 +623,7 @@ mod tests {
         let turn = now();
         t.diff(&[row("a", "working", "")], turn, Some(&dir));
         let path = dir.join("w-a#1.md");
-        std::fs::write(&path, "w-a#1 succeeded\nremaining: nothing\n").unwrap();
+        write_report(&path, "w-a#1 succeeded\nremaining: nothing\n", turn);
         t.diff(&[row("a", "done", "")], turn, Some(&dir));
         assert_eq!(
             t.diff(&[row("a", "done", "")], turn + SETTLE, Some(&dir)),
@@ -642,7 +655,7 @@ mod tests {
         t.diff(&[row("a", "idle", "")], 0, Some(&dir));
         let turn = now();
         t.diff(&[row("a", "working", "")], turn, Some(&dir));
-        std::fs::write(dir.join("w-a#1.md"), "w-a#1 failed\n").unwrap();
+        write_report(&dir.join("w-a#1.md"), "w-a#1 failed\n", turn);
         t.diff(&[row("a", "blocked", "")], turn + 100, Some(&dir));
         t.diff(&[row("a", "working", "")], turn + 200, Some(&dir));
         t.diff(&[row("a", "done", "")], turn + 300, Some(&dir));
@@ -674,7 +687,7 @@ mod tests {
         t.diff(&[row("a", "idle", "")], 0, Some(&dir));
         let turn = now();
         t.diff(&[row("a", "working", "")], turn, Some(&dir));
-        std::fs::write(dir.join("w-a#1.md"), "w-a#1 succeeded\n").unwrap();
+        write_report(&dir.join("w-a#1.md"), "w-a#1 succeeded\n", turn);
         t.diff(&[row("a", "idle", "")], turn + 100, Some(&dir));
         t.diff(&[row("a", "working", "")], turn + 105, Some(&dir));
         t.diff(&[row("a", "done", "")], turn + 200, Some(&dir));
@@ -712,7 +725,7 @@ mod tests {
             Some(&dir),
         );
         let path = dir.join("w-b#1.md");
-        std::fs::write(&path, "w-b#1 succeeded\n").unwrap();
+        write_report(&path, "w-b#1 succeeded\n", turn);
         // no watcher runs while a stops and b closes
         let mut t = restart(&t, &dir);
         let later = turn + 1800;
@@ -749,7 +762,7 @@ mod tests {
         let turn = now();
         t.diff(&[row("a", "working", "")], turn, Some(&dir));
         let path = dir.join("w-a#1.md");
-        std::fs::write(&path, "w-a#1 succeeded\n").unwrap();
+        write_report(&path, "w-a#1 succeeded\n", turn);
         let mut t = restart(&t, &dir);
         let later = turn + 60;
         assert!(

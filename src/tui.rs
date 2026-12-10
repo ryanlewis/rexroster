@@ -1934,7 +1934,7 @@ mod tests {
         *server.lock.lock().unwrap() = Some(lock.clone());
         assert!(Lock::try_acquire(&lock).unwrap().is_none());
         a.leave();
-        assert!(Lock::try_acquire(&lock).unwrap().is_some());
+        assert!(crate::lock::freed(&lock));
         assert_eq!(pin::read(&a.pin), None);
         assert_eq!(server.label_of("block:me").as_deref(), Some(LEAVING_LABEL));
         let out = spawn_worker(&server, &dir);
