@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
-    Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
@@ -895,111 +895,142 @@ impl App<'_> {
             .or((!rows.is_empty()).then_some(0))
     }
 
+    /// Handle one terminal event. True when the roster should quit.
     fn on_terminal_event(&mut self, ev: &TermEvent, rows: &[Row]) -> bool {
         match ev {
-            TermEvent::Key(k) if k.kind == KeyEventKind::Press => {
-                self.error = None;
-                self.config_error = None;
-                self.pin_error = None;
-                let ctrl_c =
-                    k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
-                if ctrl_c || (k.code == KeyCode::Char('q') && self.panel.is_none()) {
-                    return true;
-                }
-                if let Some(panel) = &mut self.panel {
-                    let border = self.opts.border;
-                    let action = panel.key(k.code, &mut self.opts);
-                    // The list was forgotten when the panel opened, so only a
-                    // border change, which moves the panel's lines, matters.
-                    if self.opts.border != border {
-                        self.forget_hit_areas();
-                    }
-                    if action == PanelAction::Close {
-                        self.close_panel();
-                    }
-                    return false;
-                }
-                match k.code {
-                    KeyCode::Char('q') => return true,
-                    _ if ctrl_c => return true,
-                    KeyCode::Char('j') | KeyCode::Down => self.step(rows, 1),
-                    KeyCode::Char('k') | KeyCode::Up => self.step(rows, -1),
-                    KeyCode::Enter => {
-                        if let Some(i) = self.selected_index(rows) {
-                            self.toggle(&rows[i].block);
-                        }
-                    }
-                    KeyCode::Char('l') => self.focus_lead(),
-                    KeyCode::Char('r') => self.reset_follow(),
-                    KeyCode::Char('v') => {
-                        self.opts.view = match self.opts.view {
-                            View::Compact => View::Expanded,
-                            View::Expanded => View::Compact,
-                        };
-                        self.forget_hit_areas();
-                    }
-                    KeyCode::Char('o') => {
-                        self.panel = Some(Panel::new(self.opts));
-                        self.forget_hit_areas();
-                    }
-                    _ => {}
-                }
-            }
-            TermEvent::Mouse(m)
-                if m.kind == MouseEventKind::Down(MouseButton::Left)
-                    && self.reset_area.contains((m.column, m.row).into()) =>
-            {
-                self.reset_follow();
-            }
-            TermEvent::Mouse(m)
-                if m.kind == MouseEventKind::Down(MouseButton::Left) && self.panel.is_some() =>
-            {
-                let a = self.panel_area;
-                if a.contains((m.column, m.row).into())
-                    && let Some(panel) = &mut self.panel
-                {
-                    let border = self.opts.border;
-                    panel.click(usize::from(m.row - a.y), &mut self.opts);
-                    if self.opts.border != border {
-                        self.forget_hit_areas();
-                    }
-                }
-            }
+            TermEvent::Key(k) if k.kind == KeyEventKind::Press => return self.on_key(k, rows),
             TermEvent::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(i) = self.row_at(m.column, m.row).filter(|&i| i < rows.len()) {
-                    let block = rows[i].block.clone();
-                    self.selected = Some(block.clone());
-                    // By block, not row: the rows may have moved in between.
-                    let double = self
-                        .last_click
-                        .as_ref()
-                        .is_some_and(|(b, t)| *b == block && t.elapsed() <= DOUBLE_CLICK);
-                    if double {
-                        self.last_click = None;
-                        self.toggle(&block);
-                    } else {
-                        self.last_click = Some((block, Instant::now()));
-                    }
-                }
+                self.on_click(m.column, m.row, rows);
             }
             TermEvent::FocusGained => self.focused = true,
             TermEvent::FocusLost => self.focused = false,
-            TermEvent::Resize(..) => {
-                self.forget_hit_areas();
-                self.fit.dirty = true;
-                let ours = self
-                    .fit
-                    .last_resize
-                    .is_some_and(|t| t.elapsed() < OWN_RESIZE_WINDOW);
-                if !ours {
-                    self.fit.attempts = 0;
-                }
-                // A new client may not have drawn the pane yet.
-                self.fit.retries = 0;
-            }
+            TermEvent::Resize(..) => self.on_resize(),
             _ => {}
         }
         false
+    }
+
+    /// A key press clears the errors, then goes to the panel while it is
+    /// open, else to the list. Ctrl+C always quits; q quits from the list.
+    fn on_key(&mut self, k: &KeyEvent, rows: &[Row]) -> bool {
+        self.error = None;
+        self.config_error = None;
+        self.pin_error = None;
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            return true;
+        }
+        if self.panel.is_some() {
+            self.panel_key(k.code);
+            return false;
+        }
+        if k.code == KeyCode::Char('q') {
+            return true;
+        }
+        self.list_key(k.code, rows);
+        false
+    }
+
+    fn panel_key(&mut self, code: KeyCode) {
+        let Some(panel) = &mut self.panel else {
+            return;
+        };
+        let border = self.opts.border;
+        let action = panel.key(code, &mut self.opts);
+        // The list was forgotten when the panel opened, so only a
+        // border change, which moves the panel's lines, matters.
+        if self.opts.border != border {
+            self.forget_hit_areas();
+        }
+        if action == PanelAction::Close {
+            self.close_panel();
+        }
+    }
+
+    fn list_key(&mut self, code: KeyCode, rows: &[Row]) {
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => self.step(rows, 1),
+            KeyCode::Char('k') | KeyCode::Up => self.step(rows, -1),
+            KeyCode::Enter => {
+                if let Some(i) = self.selected_index(rows) {
+                    self.toggle(&rows[i].block);
+                }
+            }
+            KeyCode::Char('l') => self.focus_lead(),
+            KeyCode::Char('r') => self.reset_follow(),
+            KeyCode::Char('v') => {
+                self.opts.view = match self.opts.view {
+                    View::Compact => View::Expanded,
+                    View::Expanded => View::Compact,
+                };
+                self.forget_hit_areas();
+            }
+            KeyCode::Char('o') => {
+                self.panel = Some(Panel::new(self.opts));
+                self.forget_hit_areas();
+            }
+            _ => {}
+        }
+    }
+
+    /// A left click: on the reset control, else in the panel while it is
+    /// open, else on the list.
+    fn on_click(&mut self, column: u16, row: u16, rows: &[Row]) {
+        if self.reset_area.contains((column, row).into()) {
+            self.reset_follow();
+        } else if self.panel.is_some() {
+            self.panel_click(column, row);
+        } else {
+            self.list_click(column, row, rows);
+        }
+    }
+
+    fn panel_click(&mut self, column: u16, row: u16) {
+        let a = self.panel_area;
+        if a.contains((column, row).into())
+            && let Some(panel) = &mut self.panel
+        {
+            let border = self.opts.border;
+            panel.click(usize::from(row - a.y), &mut self.opts);
+            if self.opts.border != border {
+                self.forget_hit_areas();
+            }
+        }
+    }
+
+    /// Select the worker clicked; a second click on it soon after toggles it.
+    fn list_click(&mut self, column: u16, row: u16, rows: &[Row]) {
+        let Some(i) = self.row_at(column, row).filter(|&i| i < rows.len()) else {
+            return;
+        };
+        let block = rows[i].block.clone();
+        self.selected = Some(block.clone());
+        // By block, not row: the rows may have moved in between.
+        let double = self
+            .last_click
+            .as_ref()
+            .is_some_and(|(b, t)| *b == block && t.elapsed() <= DOUBLE_CLICK);
+        if double {
+            self.last_click = None;
+            self.toggle(&block);
+        } else {
+            self.last_click = Some((block, Instant::now()));
+        }
+    }
+
+    /// The terminal changed size: fit again. A resize the roster didn't
+    /// cause itself gets a fresh set of fit attempts.
+    fn on_resize(&mut self) {
+        self.forget_hit_areas();
+        self.fit.dirty = true;
+        let ours = self
+            .fit
+            .last_resize
+            .is_some_and(|t| t.elapsed() < OWN_RESIZE_WINDOW);
+        if !ours {
+            self.fit.attempts = 0;
+        }
+        // A new client may not have drawn the pane yet.
+        self.fit.retries = 0;
     }
 
     /// The layout is about to change: ignore clicks until the next draw lays
@@ -1598,6 +1629,14 @@ mod tests {
             task: None,
             host: None,
         }
+    }
+
+    fn key(code: KeyCode) -> TermEvent {
+        TermEvent::Key(code.into())
+    }
+
+    fn press(c: char) -> TermEvent {
+        key(KeyCode::Char(c))
     }
 
     fn app(rex: &dyn Rex) -> App<'_> {
@@ -2348,15 +2387,14 @@ mod tests {
             row("block:1", "a", "idle", false),
             row("block:2", "b", "idle", false),
         ];
-        let key = |c| TermEvent::Key(KeyCode::Char(c).into());
-        a.on_terminal_event(&key('j'), &rows);
+        a.on_terminal_event(&press('j'), &rows);
         assert_eq!(a.selected.as_deref(), Some("block:2"));
-        a.on_terminal_event(&key('j'), &rows);
+        a.on_terminal_event(&press('j'), &rows);
         assert_eq!(a.selected.as_deref(), Some("block:2"));
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Up.into()), &rows);
+        a.on_terminal_event(&key(KeyCode::Up), &rows);
         assert_eq!(a.selected.as_deref(), Some("block:1"));
 
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Enter.into()), &rows);
+        a.on_terminal_event(&key(KeyCode::Enter), &rows);
         assert_eq!(
             rex.methods(),
             [
@@ -2370,12 +2408,12 @@ mod tests {
             "block:lead"
         );
 
-        a.on_terminal_event(&key('l'), &rows);
+        a.on_terminal_event(&press('l'), &rows);
         assert_eq!(
             rex.params("session.focus_block")[1]["block_id"],
             "block:lead"
         );
-        assert!(a.on_terminal_event(&key('q'), &rows));
+        assert!(a.on_terminal_event(&press('q'), &rows));
     }
 
     #[test]
@@ -2888,7 +2926,7 @@ mod tests {
         assert_eq!(rex.params("session.resize_layer").len(), 1);
         assert!(!a.follow.dragged && !a.follow.user_width);
         // v: the expanded view widens to 50 columns.
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('v').into()), &rows);
+        a.on_terminal_event(&press('v'), &rows);
         width_pass(&mut a, &rows);
         let b = landed(&rex, &a, 50);
         assert!(
@@ -2896,7 +2934,7 @@ mod tests {
             "{b:?}"
         );
         // And back.
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('v').into()), &rows);
+        a.on_terminal_event(&press('v'), &rows);
         width_pass(&mut a, &rows);
         let b = landed(&rex, &a, 29);
         assert!(close(b, [RIGHT - 0.29, 0.02, 0.29, 0.12]), "{b:?}");
@@ -2922,7 +2960,7 @@ mod tests {
         a.fit_if_due();
         assert_eq!(rex.params("session.resize_layer").len(), 1);
         // r lets the width go.
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('r').into()), &rows);
+        a.on_terminal_event(&press('r'), &rows);
         a.fit_if_due();
         let b = resized(&rex, 1);
         assert!(close(b, [RIGHT - 0.29, 0.02, 0.29, 0.12]), "{b:?}");
@@ -2935,7 +2973,7 @@ mod tests {
         let dropped = [0.3, 0.4, 0.27, 0.12];
         rex.on("session.view", laid_out(FULL, dropped));
         view_pass(&mut a);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('r').into()), &[]);
+        a.on_terminal_event(&press('r'), &[]);
         a.fit_if_due();
         assert!(close(resized(&rex, 0), START), "{:?}", resized(&rex, 0));
         assert!(!a.follow.dragged);
@@ -2964,7 +3002,7 @@ mod tests {
     fn r_does_nothing_while_following() {
         let rex = Fake::default();
         let mut a = following(&rex);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('r').into()), &[]);
+        a.on_terminal_event(&press('r'), &[]);
         a.fit_if_due();
         assert!(rex.params("session.resize_layer").is_empty());
     }
@@ -3184,7 +3222,7 @@ mod tests {
     fn draws_the_expanded_view() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('v').into()), &[]);
+        a.on_terminal_event(&press('v'), &[]);
         assert!(a.expanded());
         let rows = [
             tasked(
@@ -3224,7 +3262,7 @@ mod tests {
         assert_eq!(a.row_at(3, 4), Some(1));
         assert_eq!(a.row_at(3, 5), None);
         // j moves by worker, not by line.
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('j').into()), &rows);
+        a.on_terminal_event(&press('j'), &rows);
         assert_eq!(a.selected.as_deref(), Some("block:beta"));
     }
 
@@ -3330,7 +3368,7 @@ mod tests {
     fn draws_the_options_panel() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         assert!(a.panel.is_some());
         assert_eq!(
             render_at(&mut a, &[], 32, 6),
@@ -3345,8 +3383,8 @@ mod tests {
             .join("\n")
         );
         // q doesn't quit from the panel; Esc closes it.
-        assert!(!a.on_terminal_event(&TermEvent::Key(KeyCode::Char('q').into()), &[]));
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Esc.into()), &[]);
+        assert!(!a.on_terminal_event(&press('q'), &[]));
+        a.on_terminal_event(&key(KeyCode::Esc), &[]);
         assert!(a.panel.is_none());
     }
 
@@ -3405,15 +3443,14 @@ mod tests {
         let mut a = app(&rex);
         a.model.me = Some("block:roster".into());
         a.config_path = Some(dir.join("config.toml"));
-        let key = |c| TermEvent::Key(KeyCode::Char(c).into());
-        a.on_terminal_event(&key('o'), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         a.note_rows(PANEL_LINES);
         a.fit_layer();
         assert!(
             rex.params("session.resize_layer").is_empty(),
             "6 rows fit the panel"
         );
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Enter.into()), &[]);
+        a.on_terminal_event(&key(KeyCode::Enter), &[]);
         assert_eq!(a.opts.border, Border::Rounded);
         a.note_rows(PANEL_LINES);
         a.fit_layer();
@@ -3422,7 +3459,7 @@ mod tests {
         a.note_rows(PANEL_LINES);
         assert!(!a.fit.dirty, "no second resize once it fits");
 
-        a.on_terminal_event(&key('o'), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         assert!(a.panel.is_none());
         assert_eq!(a.shown_error(), None);
         let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
@@ -3434,12 +3471,12 @@ mod tests {
     fn the_view_option_sets_the_current_view_too() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Down.into()), &[]);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Enter.into()), &[]);
+        a.on_terminal_event(&press('o'), &[]);
+        a.on_terminal_event(&key(KeyCode::Down), &[]);
+        a.on_terminal_event(&key(KeyCode::Enter), &[]);
         assert!(a.expanded());
         // With nowhere to save, closing reports it.
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Esc.into()), &[]);
+        a.on_terminal_event(&key(KeyCode::Esc), &[]);
         assert!(a.shown_error().unwrap().contains("no config directory"));
     }
 
@@ -3448,12 +3485,11 @@ mod tests {
         // Compact -> expanded -> compact in the panel.
         let rex = Fake::default();
         let mut a = app(&rex);
-        let key = |c| TermEvent::Key(c);
-        a.on_terminal_event(&key(KeyCode::Char('o').into()), &[]);
-        a.on_terminal_event(&key(KeyCode::Down.into()), &[]);
-        a.on_terminal_event(&key(KeyCode::Enter.into()), &[]);
+        a.on_terminal_event(&press('o'), &[]);
+        a.on_terminal_event(&key(KeyCode::Down), &[]);
+        a.on_terminal_event(&key(KeyCode::Enter), &[]);
         assert!(a.expanded());
-        a.on_terminal_event(&key(KeyCode::Left.into()), &[]);
+        a.on_terminal_event(&key(KeyCode::Left), &[]);
         assert_eq!(a.opts.view, View::Compact);
         assert!(!a.expanded());
     }
@@ -3510,7 +3546,7 @@ mod tests {
         a.config_error = Some("bad config".into());
         a.sync(blocks);
         assert!(render_at(&mut a, &rows, 40, 2).contains("bad config"));
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('j').into()), &rows);
+        a.on_terminal_event(&press('j'), &rows);
         assert_eq!(a.shown_error(), None);
     }
 
@@ -3585,17 +3621,16 @@ mod tests {
     fn v_and_the_panel_share_one_view() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        let key = |c| TermEvent::Key(KeyCode::Char(c).into());
-        a.on_terminal_event(&key('v'), &[]);
+        a.on_terminal_event(&press('v'), &[]);
         assert_eq!(a.opts.view, View::Expanded);
         // The panel shows the view in use, and closing it unchanged saves
         // nothing (with nowhere to save, a save would be an error).
-        a.on_terminal_event(&key('o'), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         assert!(render_at(&mut a, &[], 32, 4).contains("view    expanded"));
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Esc.into()), &[]);
+        a.on_terminal_event(&key(KeyCode::Esc), &[]);
         assert_eq!(a.shown_error(), None);
         assert!(a.expanded());
-        a.on_terminal_event(&key('v'), &[]);
+        a.on_terminal_event(&press('v'), &[]);
         assert!(!a.expanded());
     }
 
@@ -3664,9 +3699,9 @@ mod tests {
         // must not wipe the save error before it is drawn.
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Enter.into()), &[]);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Esc.into()), &[]);
+        a.on_terminal_event(&press('o'), &[]);
+        a.on_terminal_event(&key(KeyCode::Enter), &[]);
+        a.on_terminal_event(&key(KeyCode::Esc), &[]);
         a.sync(Needs {
             blocks: true,
             view: true,
@@ -3714,18 +3749,13 @@ mod tests {
     fn ctrl_c_quits_even_from_the_panel() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        let ctrl = |c| {
-            TermEvent::Key(ratatui::crossterm::event::KeyEvent::new(
-                KeyCode::Char(c),
-                KeyModifiers::CONTROL,
-            ))
-        };
+        let ctrl = |c| TermEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
         assert!(a.on_terminal_event(&ctrl('c'), &[]));
         // Without Ctrl, c is an unbound key.
-        assert!(!a.on_terminal_event(&TermEvent::Key(KeyCode::Char('c').into()), &[]));
+        assert!(!a.on_terminal_event(&press('c'), &[]));
 
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Enter.into()), &[]);
+        a.on_terminal_event(&press('o'), &[]);
+        a.on_terminal_event(&key(KeyCode::Enter), &[]);
         assert!(a.on_terminal_event(&ctrl('c'), &[]));
         // The panel is left open: nothing is saved on the way out.
         assert!(a.panel.is_some());
@@ -3750,7 +3780,7 @@ mod tests {
         a.error = Some("boom".into());
         a.config_error = Some("bad config".into());
         a.pin_error = Some("pin".into());
-        let release = ratatui::crossterm::event::KeyEvent::new_with_kind(
+        let release = KeyEvent::new_with_kind(
             KeyCode::Char('q'),
             KeyModifiers::NONE,
             KeyEventKind::Release,
@@ -3758,7 +3788,7 @@ mod tests {
         assert!(!a.on_terminal_event(&TermEvent::Key(release), &rows));
         assert_eq!(a.error.as_deref(), Some("boom"), "a release isn't a press");
 
-        assert!(!a.on_terminal_event(&TermEvent::Key(KeyCode::Char('x').into()), &rows));
+        assert!(!a.on_terminal_event(&press('x'), &rows));
         assert_eq!((a.error, a.config_error, a.pin_error), (None, None, None));
         assert_eq!(a.selected, None);
         assert_eq!(a.opts, Options::default());
@@ -3770,7 +3800,7 @@ mod tests {
     fn enter_with_no_workers_does_nothing() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        assert!(!a.on_terminal_event(&TermEvent::Key(KeyCode::Enter.into()), &[]));
+        assert!(!a.on_terminal_event(&key(KeyCode::Enter), &[]));
         assert!(rex.methods().is_empty());
     }
 
@@ -3781,7 +3811,7 @@ mod tests {
         let rows = [row("block:1", "a", "idle", false)];
         // Draw the list first, so a click that reached it would pick block:1.
         render_at(&mut a, &rows, 32, 6);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &rows);
+        a.on_terminal_event(&press('o'), &rows);
         render_at(&mut a, &rows, 32, 6);
         // Line 2 is the second option, view.
         a.on_terminal_event(&left_click(3, 2), &rows);
@@ -3807,7 +3837,7 @@ mod tests {
         let rex = Fake::default();
         let mut a = app(&rex);
         a.opts.border = Border::Rounded;
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         render_at(&mut a, &[], 32, 5);
         let before = a.opts;
         // The bottom border sits where the hidden watch option would be.
@@ -3823,13 +3853,13 @@ mod tests {
     fn a_click_before_the_reopened_panel_is_drawn_does_nothing() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         render_at(&mut a, &[], 32, 6);
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Esc.into()), &[]);
+        a.on_terminal_event(&key(KeyCode::Esc), &[]);
         // The layout changes, then 'o' and a click arrive in one batch,
         // with no draw in between.
         a.opts.border = Border::Rounded;
-        a.on_terminal_event(&TermEvent::Key(KeyCode::Char('o').into()), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         let before = a.opts;
         a.on_terminal_event(&left_click(3, 2), &[]);
         assert_eq!(a.opts, before);
@@ -3840,15 +3870,11 @@ mod tests {
         assert_eq!(a.opts.view, View::Expanded);
     }
 
-    fn key_ev(code: KeyCode) -> TermEvent {
-        TermEvent::Key(code.into())
-    }
-
     #[test]
     fn a_click_after_a_panel_click_changes_the_border_waits_for_the_draw() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         render_at(&mut a, &[], 32, 6);
         // One batch: a click on border shifts the option lines down a row,
         // then a click meant for the old view line.
@@ -3866,9 +3892,9 @@ mod tests {
     fn a_click_after_a_panel_key_changes_the_border_waits_for_the_draw() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         render_at(&mut a, &[], 32, 6);
-        a.on_terminal_event(&key_ev(KeyCode::Enter), &[]);
+        a.on_terminal_event(&key(KeyCode::Enter), &[]);
         assert_eq!(a.opts.border, Border::Rounded);
         let before = a.opts;
         a.on_terminal_event(&left_click(3, 2), &[]);
@@ -3879,7 +3905,7 @@ mod tests {
     fn a_double_click_on_an_option_that_keeps_the_layout_cycles_it_twice() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         render_at(&mut a, &[], 32, 6);
         // Both clicks on the view line arrive in one batch.
         a.on_terminal_event(&left_click(3, 2), &[]);
@@ -3896,13 +3922,13 @@ mod tests {
             row("block:2", "b", "idle", false),
         ];
         render(&mut a, &rows);
-        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &rows);
+        a.on_terminal_event(&press('o'), &rows);
         render(&mut a, &rows);
-        a.on_terminal_event(&key_ev(KeyCode::Down), &rows);
-        a.on_terminal_event(&key_ev(KeyCode::Enter), &rows);
+        a.on_terminal_event(&key(KeyCode::Down), &rows);
+        a.on_terminal_event(&key(KeyCode::Enter), &rows);
         assert_eq!(a.opts.view, View::Expanded);
         // One batch: close, then a click on the compact list's second line.
-        a.on_terminal_event(&key_ev(KeyCode::Esc), &rows);
+        a.on_terminal_event(&key(KeyCode::Esc), &rows);
         a.on_terminal_event(&left_click(5, 1), &rows);
         assert_eq!((a.selected.as_ref(), a.last_click.as_ref()), (None, None));
     }
@@ -3916,7 +3942,7 @@ mod tests {
             row("block:2", "b", "idle", false),
         ];
         render(&mut a, &rows);
-        a.on_terminal_event(&key_ev(KeyCode::Char('v')), &rows);
+        a.on_terminal_event(&press('v'), &rows);
         a.on_terminal_event(&left_click(5, 1), &rows);
         assert_eq!((a.selected.as_ref(), a.last_click.as_ref()), (None, None));
         render(&mut a, &rows);
@@ -3928,7 +3954,7 @@ mod tests {
     fn a_click_after_a_resize_waits_for_the_draw() {
         let rex = Fake::default();
         let mut a = app(&rex);
-        a.on_terminal_event(&key_ev(KeyCode::Char('o')), &[]);
+        a.on_terminal_event(&press('o'), &[]);
         render_at(&mut a, &[], 32, 6);
         // Shrunk to 3 rows: the notify line at row 4 is gone.
         a.on_terminal_event(&TermEvent::Resize(32, 3), &[]);
