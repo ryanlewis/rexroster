@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
-    Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
@@ -895,111 +895,142 @@ impl App<'_> {
             .or((!rows.is_empty()).then_some(0))
     }
 
+    /// Handle one terminal event. True when the roster should quit.
     fn on_terminal_event(&mut self, ev: &TermEvent, rows: &[Row]) -> bool {
         match ev {
-            TermEvent::Key(k) if k.kind == KeyEventKind::Press => {
-                self.error = None;
-                self.config_error = None;
-                self.pin_error = None;
-                let ctrl_c =
-                    k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c');
-                if ctrl_c || (k.code == KeyCode::Char('q') && self.panel.is_none()) {
-                    return true;
-                }
-                if let Some(panel) = &mut self.panel {
-                    let border = self.opts.border;
-                    let action = panel.key(k.code, &mut self.opts);
-                    // The list was forgotten when the panel opened, so only a
-                    // border change, which moves the panel's lines, matters.
-                    if self.opts.border != border {
-                        self.forget_hit_areas();
-                    }
-                    if action == PanelAction::Close {
-                        self.close_panel();
-                    }
-                    return false;
-                }
-                match k.code {
-                    KeyCode::Char('q') => return true,
-                    _ if ctrl_c => return true,
-                    KeyCode::Char('j') | KeyCode::Down => self.step(rows, 1),
-                    KeyCode::Char('k') | KeyCode::Up => self.step(rows, -1),
-                    KeyCode::Enter => {
-                        if let Some(i) = self.selected_index(rows) {
-                            self.toggle(&rows[i].block);
-                        }
-                    }
-                    KeyCode::Char('l') => self.focus_lead(),
-                    KeyCode::Char('r') => self.reset_follow(),
-                    KeyCode::Char('v') => {
-                        self.opts.view = match self.opts.view {
-                            View::Compact => View::Expanded,
-                            View::Expanded => View::Compact,
-                        };
-                        self.forget_hit_areas();
-                    }
-                    KeyCode::Char('o') => {
-                        self.panel = Some(Panel::new(self.opts));
-                        self.forget_hit_areas();
-                    }
-                    _ => {}
-                }
-            }
-            TermEvent::Mouse(m)
-                if m.kind == MouseEventKind::Down(MouseButton::Left)
-                    && self.reset_area.contains((m.column, m.row).into()) =>
-            {
-                self.reset_follow();
-            }
-            TermEvent::Mouse(m)
-                if m.kind == MouseEventKind::Down(MouseButton::Left) && self.panel.is_some() =>
-            {
-                let a = self.panel_area;
-                if a.contains((m.column, m.row).into())
-                    && let Some(panel) = &mut self.panel
-                {
-                    let border = self.opts.border;
-                    panel.click(usize::from(m.row - a.y), &mut self.opts);
-                    if self.opts.border != border {
-                        self.forget_hit_areas();
-                    }
-                }
-            }
+            TermEvent::Key(k) if k.kind == KeyEventKind::Press => return self.on_key(k, rows),
             TermEvent::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(i) = self.row_at(m.column, m.row).filter(|&i| i < rows.len()) {
-                    let block = rows[i].block.clone();
-                    self.selected = Some(block.clone());
-                    // By block, not row: the rows may have moved in between.
-                    let double = self
-                        .last_click
-                        .as_ref()
-                        .is_some_and(|(b, t)| *b == block && t.elapsed() <= DOUBLE_CLICK);
-                    if double {
-                        self.last_click = None;
-                        self.toggle(&block);
-                    } else {
-                        self.last_click = Some((block, Instant::now()));
-                    }
-                }
+                self.on_click(m.column, m.row, rows);
             }
             TermEvent::FocusGained => self.focused = true,
             TermEvent::FocusLost => self.focused = false,
-            TermEvent::Resize(..) => {
-                self.forget_hit_areas();
-                self.fit.dirty = true;
-                let ours = self
-                    .fit
-                    .last_resize
-                    .is_some_and(|t| t.elapsed() < OWN_RESIZE_WINDOW);
-                if !ours {
-                    self.fit.attempts = 0;
-                }
-                // A new client may not have drawn the pane yet.
-                self.fit.retries = 0;
-            }
+            TermEvent::Resize(..) => self.on_resize(),
             _ => {}
         }
         false
+    }
+
+    /// A key press clears the errors, then goes to the panel while it is
+    /// open, else to the list. Ctrl+C always quits; q quits from the list.
+    fn on_key(&mut self, k: &KeyEvent, rows: &[Row]) -> bool {
+        self.error = None;
+        self.config_error = None;
+        self.pin_error = None;
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+            return true;
+        }
+        if self.panel.is_some() {
+            self.panel_key(k.code);
+            return false;
+        }
+        if k.code == KeyCode::Char('q') {
+            return true;
+        }
+        self.list_key(k.code, rows);
+        false
+    }
+
+    fn panel_key(&mut self, code: KeyCode) {
+        let Some(panel) = &mut self.panel else {
+            return;
+        };
+        let border = self.opts.border;
+        let action = panel.key(code, &mut self.opts);
+        // The list was forgotten when the panel opened, so only a
+        // border change, which moves the panel's lines, matters.
+        if self.opts.border != border {
+            self.forget_hit_areas();
+        }
+        if action == PanelAction::Close {
+            self.close_panel();
+        }
+    }
+
+    fn list_key(&mut self, code: KeyCode, rows: &[Row]) {
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => self.step(rows, 1),
+            KeyCode::Char('k') | KeyCode::Up => self.step(rows, -1),
+            KeyCode::Enter => {
+                if let Some(i) = self.selected_index(rows) {
+                    self.toggle(&rows[i].block);
+                }
+            }
+            KeyCode::Char('l') => self.focus_lead(),
+            KeyCode::Char('r') => self.reset_follow(),
+            KeyCode::Char('v') => {
+                self.opts.view = match self.opts.view {
+                    View::Compact => View::Expanded,
+                    View::Expanded => View::Compact,
+                };
+                self.forget_hit_areas();
+            }
+            KeyCode::Char('o') => {
+                self.panel = Some(Panel::new(self.opts));
+                self.forget_hit_areas();
+            }
+            _ => {}
+        }
+    }
+
+    /// A left click: on the reset control, else in the panel while it is
+    /// open, else on the list.
+    fn on_click(&mut self, column: u16, row: u16, rows: &[Row]) {
+        if self.reset_area.contains((column, row).into()) {
+            self.reset_follow();
+        } else if self.panel.is_some() {
+            self.panel_click(column, row);
+        } else {
+            self.list_click(column, row, rows);
+        }
+    }
+
+    fn panel_click(&mut self, column: u16, row: u16) {
+        let a = self.panel_area;
+        if a.contains((column, row).into())
+            && let Some(panel) = &mut self.panel
+        {
+            let border = self.opts.border;
+            panel.click(usize::from(row - a.y), &mut self.opts);
+            if self.opts.border != border {
+                self.forget_hit_areas();
+            }
+        }
+    }
+
+    /// Select the worker clicked; a second click on it soon after toggles it.
+    fn list_click(&mut self, column: u16, row: u16, rows: &[Row]) {
+        let Some(i) = self.row_at(column, row).filter(|&i| i < rows.len()) else {
+            return;
+        };
+        let block = rows[i].block.clone();
+        self.selected = Some(block.clone());
+        // By block, not row: the rows may have moved in between.
+        let double = self
+            .last_click
+            .as_ref()
+            .is_some_and(|(b, t)| *b == block && t.elapsed() <= DOUBLE_CLICK);
+        if double {
+            self.last_click = None;
+            self.toggle(&block);
+        } else {
+            self.last_click = Some((block, Instant::now()));
+        }
+    }
+
+    /// The terminal changed size: fit again. A resize the roster didn't
+    /// cause itself gets a fresh set of fit attempts.
+    fn on_resize(&mut self) {
+        self.forget_hit_areas();
+        self.fit.dirty = true;
+        let ours = self
+            .fit
+            .last_resize
+            .is_some_and(|t| t.elapsed() < OWN_RESIZE_WINDOW);
+        if !ours {
+            self.fit.attempts = 0;
+        }
+        // A new client may not have drawn the pane yet.
+        self.fit.retries = 0;
     }
 
     /// The layout is about to change: ignore clicks until the next draw lays
