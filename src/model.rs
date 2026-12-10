@@ -644,8 +644,14 @@ mod tests {
 
     #[test]
     fn parse_utc_edges() {
-        // Leap second, leap day in a century leap year, the end of a year.
-        assert_eq!(parse_utc("1970-01-01T00:00:60Z"), Some(60));
+        // Leap day in a century leap year, the end of a year, a leap second.
+        assert_eq!(parse_utc("1972-06-30T23:59:60Z"), Some(78_796_800));
+        // A leap second only comes at the end of a UTC day.
+        assert_eq!(parse_utc("1970-01-01T00:00:60Z"), None);
+        assert_eq!(parse_utc("1972-06-30T23:58:60Z"), None);
+        // Lowercase `t` and `z`, and `-00:00`, are UTC too.
+        assert_eq!(parse_utc("2026-11-01t11:05:52.28996z"), Some(T0));
+        assert_eq!(parse_utc("2026-11-01T11:05:52.28996-00:00"), Some(T0));
         assert_eq!(parse_utc("2000-02-29T00:00:00Z"), Some(951_782_400));
         assert_eq!(parse_utc("1999-12-31T23:59:59Z"), Some(946_684_799));
         assert_eq!(parse_utc("2000-01-01T00:00:00Z"), Some(946_684_800));
