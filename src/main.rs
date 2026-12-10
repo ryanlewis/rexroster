@@ -84,7 +84,9 @@ fn run(cli: Cli) -> Result<()> {
             run_events(&session, lead, reports, &flagged)
         }
         Some(Command::Tag { lead, task, cmd }) => {
-            in_session(flags)?;
+            // It only records its lead, so it needs no session id.
+            flags?;
+            rex_env()?;
             tag::run(&lead, task.as_deref(), &cmd)
         }
         Some(Command::Pin { lead, label }) => {
@@ -94,14 +96,37 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// A session command's checked flags, and the Rex session it runs in. A bad
-/// flag is reported before a missing session.
+/// Where in Rex this runs, from the environment.
+enum RexEnv {
+    /// `$REX_SESSION`.
+    Session(String),
+    /// `$REX_BLOCK`, for when `$REX_SESSION` is not set, as in Rex 1.0.2.
+    Block(String),
+}
+
+fn rex_env() -> Result<RexEnv> {
+    let var = |k| std::env::var(k).ok().filter(|s: &String| !s.is_empty());
+    var("REX_SESSION")
+        .map(RexEnv::Session)
+        .or_else(|| var("REX_BLOCK").map(RexEnv::Block))
+        .context("neither REX_SESSION nor REX_BLOCK is set; run rexroster inside a Rex terminal")
+}
+
+/// A session command's checked flags, and the Rex session it runs in: from
+/// `$REX_SESSION`, or else the session holding `$REX_BLOCK`. A bad flag is
+/// reported before a missing session.
 fn in_session(flags: Result<(Display, Vec<Source>)>) -> Result<(Display, Vec<Source>, String)> {
     let (display, flagged) = flags?;
-    let session = std::env::var("REX_SESSION")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .context("REX_SESSION is not set; run rexroster inside a Rex terminal")?;
+    let session = match rex_env()? {
+        RexEnv::Session(session) => session,
+        RexEnv::Block(block) => {
+            rex::session_of_block(&rex::Cli::new(), &block).with_context(|| {
+                format!(
+                    "REX_SESSION is not set, and the session of REX_BLOCK {block} can't be found"
+                )
+            })?
+        }
+    };
     Ok((display, flagged, session))
 }
 
