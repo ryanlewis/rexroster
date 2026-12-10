@@ -484,9 +484,8 @@ pub fn parse_utc(s: &str) -> Option<u64> {
         digits(t.next()?, 2)?,
         digits(t.next()?, 2)?,
     );
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
     let month_days = match m {
-        2 if leap => 29,
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
         2 => 28,
         4 | 6 | 9 | 11 => 30,
         _ => 31,
