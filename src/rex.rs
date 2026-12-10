@@ -67,6 +67,12 @@ impl Cli {
         Self { bin, server: None }
     }
 
+    /// A CLI that runs `bin` in place of `rex`, for tests.
+    #[cfg(test)]
+    pub fn with_bin(bin: PathBuf) -> Self {
+        Self { bin, server: None }
+    }
+
     /// The same CLI on `server`, a host's label or a server address; `None`
     /// is the default server.
     pub fn on(self, server: Option<String>) -> Self {

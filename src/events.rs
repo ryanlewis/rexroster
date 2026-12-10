@@ -150,6 +150,98 @@ mod tests {
             .collect()
     }
 
+    const CREATED: &str = r#"{"type":"session_event","payload":{"event":{"type":"block_created","payload":{"block_id":"b1"}}}}"#;
+    const CLOSED: &str = r#"{"type":"session_event","payload":{"event":{"type":"block_closed","payload":{"block_id":"b1"}}}}"#;
+
+    /// A fake `rex` that records its arguments in `args` and prints `out`.
+    fn fake_rex(dir: &std::path::Path, out: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let bin = dir.join("rex");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nprintf '{out}'\n",
+            dir.join("args").display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    /// Everything `spawn` sends, up to and including the end of the stream.
+    fn received(rx: &std::sync::mpsc::Receiver<Option<Event>>) -> Vec<Option<Event>> {
+        let mut got = Vec::new();
+        loop {
+            let msg = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            let end = msg.is_none();
+            got.push(msg);
+            if end {
+                return got;
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_sends_each_event_then_none_at_the_end() {
+        let dir = crate::lock::temp_dir("events-spawn");
+        let out = format!("noise\n{CREATED}\n{CLOSED}\n");
+        let cli = rex::Cli::with_bin(fake_rex(&dir, &out));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut child = spawn(&cli, "session:s", tx, |e| e).unwrap();
+        assert_eq!(
+            received(&rx),
+            [
+                Some(Event::BlockCreated("b1".into())),
+                Some(Event::BlockClosed("b1".into())),
+                None
+            ]
+        );
+        child.wait().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("args")).unwrap(),
+            "events -s session:s --json\n"
+        );
+    }
+
+    #[test]
+    fn spawn_asks_another_server_with_a_timeout() {
+        let dir = crate::lock::temp_dir("events-spawn-server");
+        let cli = rex::Cli::with_bin(fake_rex(&dir, "")).on(Some("bert".into()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut child = spawn(&cli, "session:s", tx, |e| e).unwrap();
+        assert_eq!(received(&rx), [None]);
+        child.wait().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("args")).unwrap(),
+            "-S bert --timeout 5s events -s session:s --json\n"
+        );
+    }
+
+    #[test]
+    fn spawn_stops_reading_at_a_line_that_is_not_utf8() {
+        let dir = crate::lock::temp_dir("events-spawn-utf8");
+        let out = format!("{CREATED}\n\\377\n{CLOSED}\n");
+        let cli = rex::Cli::with_bin(fake_rex(&dir, &out));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut child = spawn(&cli, "session:s", tx, |e| e).unwrap();
+        assert_eq!(
+            received(&rx),
+            [Some(Event::BlockCreated("b1".into())), None]
+        );
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn spawn_fails_when_rex_cannot_start() {
+        let dir = crate::lock::temp_dir("events-spawn-missing");
+        let cli = rex::Cli::with_bin(dir.join("rex"));
+        let (tx, _rx) = std::sync::mpsc::channel::<Option<Event>>();
+        let err = spawn(&cli, "session:s", tx, |e| e).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("starting rex events: "),
+            "{err:#}"
+        );
+    }
+
     #[test]
     fn parses_a_worker_lifecycle() {
         let events = fixture("lifecycle.jsonl");
