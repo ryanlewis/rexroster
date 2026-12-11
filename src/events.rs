@@ -137,7 +137,7 @@ where
         let _ = child.wait();
         anyhow::bail!("rex events has no stdout");
     };
-    std::thread::spawn(move || {
+    let reader = std::thread::Builder::new().spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             if let Some(event) = parse(&line)
@@ -148,6 +148,11 @@ where
         }
         let _ = tx.send(wrap(None));
     });
+    if let Err(err) = reader {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err).context("reading rex events");
+    }
     Ok(child)
 }
 
