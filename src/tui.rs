@@ -3728,6 +3728,26 @@ mod tests {
     }
 
     #[test]
+    fn a_message_line_on_top_stops_short_of_the_reset_control() {
+        let long = "x".repeat(80);
+        let rows = [
+            tasked("alpha", "one", None),
+            tasked("beta", &long, None),
+            tasked("gamma", "three", None),
+        ];
+        let rex = Fake::default();
+        let mut a = following(&rex);
+        a.opts.view = View::Expanded;
+        rex.on("session.view", laid_out(FULL, [0.3, 0.4, 0.27, 0.12]));
+        view_pass(&mut a);
+        a.selected = Some("block:gamma".into());
+        let screen = render_at(&mut a, &rows, 30, 3);
+        let top: Vec<char> = screen.lines().next().unwrap().chars().collect();
+        assert_eq!(top[27], 'x', "{screen}");
+        assert_eq!(top[28..], [' ', '↺'], "{screen}");
+    }
+
+    #[test]
     fn with_a_border_the_reset_control_leaves_the_first_row_whole() {
         let rows = [row("block:1", "a-very-long-worker-label", "idle", false)];
         let rex = Fake::default();
