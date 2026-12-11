@@ -8,7 +8,6 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
@@ -19,6 +18,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::{DefaultTerminal, Terminal};
 use serde_json::{Value, json};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -277,13 +277,53 @@ struct Fit {
 
 pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
     let cli = rex::Cli::new();
+    let events = |session: &str, tx| -> Result<Undo> {
+        let mut child = events::spawn(&cli, session, tx, Msg::Rex)?;
+        Ok(Box::new(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        }))
+    };
+    let terminal = |tx| -> (DefaultTerminal, Undo) {
+        let terminal = ratatui::init();
+        install_panic_hook();
+        let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange);
+        spawn_input(tx);
+        let restore = Box::new(|| {
+            let _ = restore_input(&mut std::io::stdout());
+            ratatui::restore();
+        });
+        (terminal, restore)
+    };
+    run_in(&cli, events, terminal, lead, session, settings)
+}
+
+/// Hands something back when the roster is done with it.
+type Undo = Box<dyn FnOnce()>;
+
+/// [`run`], with what it takes from the world outside the roster passed
+/// in, so tests can supply their own: the Rex client, `events` to start
+/// the session's event stream into a sender (giving back what stops it),
+/// and `terminal` to take over the terminal and send its input on (giving
+/// back the terminal and what hands it back).
+fn run_in<B: Backend>(
+    rex: &dyn Rex,
+    events: impl FnOnce(&str, Sender<Msg>) -> Result<Undo>,
+    terminal: impl FnOnce(Sender<Msg>) -> (Terminal<B>, Undo),
+    lead: String,
+    session: String,
+    settings: Settings,
+) -> Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
     let me = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
     let (tx, rx) = mpsc::channel();
     let input_tx = tx.clone();
     let mut streams = Streams::new(tx.clone(), Msg::Feed);
     let probe_tx = tx.clone();
     // Subscribe before the first refresh so nothing falls between them.
-    let mut child = events::spawn(&cli, &session, tx, Msg::Rex)?;
+    let stop_events = events(&session, tx)?;
     let clis: Vec<rex::Cli> = settings.sources.iter().map(Source::cli).collect();
     let count = settings.sources.len();
     let remotes = settings
@@ -293,7 +333,7 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
         .map(|(source, cli)| Feed::new(source, cli, Model::new(lead.clone(), None, now())))
         .collect();
     let mut app = App {
-        rex: &cli,
+        rex,
         session,
         model: Model::new(lead, me, now()),
         remotes,
@@ -342,10 +382,7 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
         .model
         .refresh(app.rex, &app.session, now())
         .and_then(|()| {
-            let mut terminal = ratatui::init();
-            install_panic_hook();
-            let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange);
-            spawn_input(input_tx);
+            let (mut terminal, restore) = terminal(input_tx);
             app.reconnect(now());
             // A worker minimized before the roster started gets no view event.
             app.sync(Needs {
@@ -356,13 +393,11 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
             // Nothing reverts once the roster is gone, so leave however the
             // roster ends. The pin goes only if the roster's label did.
             app.leave();
-            let _ = restore_input(&mut std::io::stdout());
-            ratatui::restore();
+            restore();
             result
         });
     // Stop the event stream however the roster ends.
-    let _ = child.kill();
-    let _ = child.wait();
+    stop_events();
     result
 }
 
@@ -4127,6 +4162,113 @@ mod tests {
             std::thread::sleep(after);
             let _ = tx.send(msg);
         });
+    }
+
+    fn settings() -> Settings {
+        Settings {
+            opts: Options::default(),
+            path: None,
+            error: None,
+            pin: own_dir().join("pin"),
+            sources: Vec::new(),
+        }
+    }
+
+    /// A flag an `Undo` sets when it runs.
+    fn undo_flag() -> (std::rc::Rc<std::cell::Cell<bool>>, Undo) {
+        let flag = std::rc::Rc::new(std::cell::Cell::new(false));
+        let set = flag.clone();
+        (flag, Box::new(move || set.set(true)))
+    }
+
+    #[test]
+    fn setup_subscribes_lists_takes_the_terminal_then_gives_it_all_back() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", json!({"blocks": []}));
+        let (stopped, stop) = undo_flag();
+        let (restored, restore) = undo_flag();
+        let subscribed = std::cell::Cell::new(None);
+        let events = |session: &str, _tx| {
+            subscribed.set(Some(session.to_owned()));
+            Ok(stop)
+        };
+        let terminal = |tx: Sender<Msg>| {
+            // The first thing typed: quit. The watchdog fails a loop that
+            // no longer quits, as in run_loop.
+            tx.send(Msg::Term(press('q'))).unwrap();
+            send_later(&tx, Duration::from_secs(10), Msg::Rex(None));
+            let t = Terminal::new(TestBackend::new(40, 4)).unwrap();
+            (t, restore)
+        };
+        run_in(
+            &rex,
+            events,
+            terminal,
+            "block:lead".into(),
+            "s".into(),
+            settings(),
+        )
+        .unwrap();
+        assert_eq!(subscribed.take().as_deref(), Some("s"));
+        assert!(stopped.get() && restored.get());
+        // The first listing, then the view for workers minimized before the
+        // roster started.
+        assert_eq!(rex.methods()[..2], ["session.list_blocks", "session.view"]);
+    }
+
+    #[test]
+    fn setup_stops_the_events_and_leaves_the_terminal_when_the_first_listing_fails() {
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let (stopped, stop) = undo_flag();
+        let taken = std::cell::Cell::new(false);
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo) {
+            taken.set(true);
+            (
+                Terminal::new(TestBackend::new(40, 4)).unwrap(),
+                Box::new(|| {}),
+            )
+        };
+        let err = run_in(
+            &rex,
+            |_: &str, _| Ok(stop),
+            terminal,
+            "block:lead".into(),
+            "s".into(),
+            settings(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("session.list_blocks"),
+            "{err:#}"
+        );
+        assert!(stopped.get());
+        assert!(!taken.get());
+    }
+
+    #[test]
+    fn setup_fails_before_listing_when_the_event_stream_cannot_start() {
+        let rex = Fake::default();
+        let taken = std::cell::Cell::new(false);
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo) {
+            taken.set(true);
+            (
+                Terminal::new(TestBackend::new(40, 4)).unwrap(),
+                Box::new(|| {}),
+            )
+        };
+        let err = run_in(
+            &rex,
+            |_: &str, _| Err(anyhow::anyhow!("no rex")),
+            terminal,
+            "block:lead".into(),
+            "s".into(),
+            settings(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "no rex");
+        assert!(rex.methods().is_empty());
+        assert!(!taken.get());
     }
 
     #[test]
