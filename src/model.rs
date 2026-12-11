@@ -3,7 +3,9 @@
 //!
 //! Status changes arrive complete in the event stream, so they need no calls.
 //! Only structural events (a block created, the view changed) cost one
-//! `session.list_blocks`, plus one `program_status` per block not seen before.
+//! `session.list_blocks`, plus one `program_status` per block whose records
+//! haven't been read yet. A block whose `program_status` failed is asked
+//! again on a listing at least [`REFETCH_SECS`] later.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -13,6 +15,9 @@ use serde_json::Value;
 use crate::events::Event;
 use crate::rex::{self, Rex};
 
+/// How long a block whose `program_status` failed waits before it is asked
+/// again, so one that always fails doesn't cost a call on every listing.
+const REFETCH_SECS: u64 = 30;
 /// How long a roster that has never had a worker waits before giving up.
 /// `open` runs right after the first `spawn`, before its meta record lands.
 pub const STARTUP_GRACE_SECS: u64 = 30;
@@ -119,8 +124,10 @@ struct Block {
     since: Option<u64>,
     /// When a `block_created` event announced it, in Unix seconds.
     created: Option<u64>,
-    /// Whether its records have been fetched (or it was seen before the roster started).
+    /// Whether its records have been fetched.
     fetched: bool,
+    /// When a block whose fetch failed may be fetched again, in Unix seconds.
+    refetch_at: u64,
     /// Whether a resync failed to fetch its records, so those it has may be
     /// stale: the next fetch replaces them, as a resync would.
     stale: bool,
@@ -355,6 +362,7 @@ impl Model {
             let Ok(status) = status else {
                 block.fetched = false;
                 block.stale |= all;
+                block.refetch_at = now + REFETCH_SECS;
                 continue;
             };
             let replace = all || block.stale;
@@ -369,8 +377,8 @@ impl Model {
 
     /// Bring `blocks` in line with a listing: drop those it doesn't name,
     /// add new ones, and update labels and placement. Returns the blocks
-    /// whose records to fetch: the new ones, or with `all` every one. Each
-    /// is in `blocks` when this returns.
+    /// whose records to fetch: those not fetched yet whose retry is due, or
+    /// with `all` every one. Each is in `blocks` when this returns.
     fn take_listing(&mut self, list: Vec<rex::BlockInfo>, now: u64, all: bool) -> Vec<String> {
         let mut fresh = Vec::new();
         self.blocks.retain(|id, _| list.iter().any(|b| &b.id == id));
@@ -386,7 +394,7 @@ impl Model {
             if !known && self.listed {
                 block.created.get_or_insert(now);
             }
-            if !block.fetched || all {
+            if all || (!block.fetched && now >= block.refetch_at) {
                 fresh.push(info.id.clone());
             }
             block.label = info.label;
@@ -1016,7 +1024,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_status_call_is_tried_again_on_the_next_refresh() {
+    fn a_failed_status_call_is_tried_again_after_a_while() {
         let rex = Fake::default();
         rex.on("session.list_blocks", listing(&["block:a"]));
         rex.fail("block:a program_status");
@@ -1028,16 +1036,22 @@ mod tests {
             "block:a program_status",
             json!({"records": [{"state": "working", "app": "claude-code"}]}),
         );
-        m.refresh(&rex, "s", 20).unwrap();
+        // Not straight away: a block that always fails mustn't cost a call
+        // on every refresh.
+        let calls = rex.methods().len();
+        m.refresh(&rex, "s", 10 + REFETCH_SECS - 1).unwrap();
+        assert_eq!(rex.methods().len(), calls + 1, "{:?}", rex.methods());
+        assert!(m.blocks["block:a"].records.is_empty());
+        m.refresh(&rex, "s", 10 + REFETCH_SECS).unwrap();
         assert_eq!(m.blocks["block:a"].records[""].state, "working");
         // Once read, it isn't fetched again.
         let calls = rex.methods().len();
-        m.refresh(&rex, "s", 30).unwrap();
+        m.refresh(&rex, "s", 100).unwrap();
         assert_eq!(rex.methods().len(), calls + 1);
     }
 
     #[test]
-    fn a_block_whose_resync_failed_is_resynced_on_the_next_refresh() {
+    fn a_block_whose_resync_failed_is_resynced_when_fetched_again() {
         let rex = Fake::default();
         rex.on("session.list_blocks", listing(&["block:a"]));
         rex.on(
@@ -1057,7 +1071,7 @@ mod tests {
             "block:a program_status",
             json!({"records": [{"state": "idle", "app": "claude-code"}]}),
         );
-        m.refresh(&rex, "s", 30).unwrap();
+        m.refresh(&rex, "s", 20 + REFETCH_SECS).unwrap();
         let ids: Vec<_> = m.blocks["block:a"].records.keys().cloned().collect();
         assert_eq!(ids, [""]);
         assert_eq!(m.blocks["block:a"].records[""].state, "idle");
