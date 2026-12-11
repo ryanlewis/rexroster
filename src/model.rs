@@ -173,6 +173,44 @@ impl Block {
             b.records.insert(id, record);
         });
     }
+
+    /// Take `records` from a `program_status` answer. With `all` they
+    /// replace the block's own: those missing are removed and changed ones
+    /// set. Without, only records the block hasn't got are set, as an event
+    /// may already have brought a newer one.
+    fn load_records(&mut self, records: Vec<(String, Record)>, now: u64, all: bool) {
+        if all {
+            let gone: Vec<String> = self
+                .records
+                .keys()
+                .filter(|k| !records.iter().any(|(rid, _)| rid == *k))
+                .cloned()
+                .collect();
+            for rid in gone {
+                self.remove_record(&rid, now);
+            }
+        }
+        for (rid, record) in records {
+            if (all && self.records.get(&rid) != Some(&record)) || !self.records.contains_key(&rid)
+            {
+                self.set_record(rid, record, now);
+            }
+        }
+    }
+}
+
+/// The records in a `program_status` answer, with their ids. Entries
+/// without a state aren't records.
+fn status_records(status: &Value) -> Vec<(String, Record)> {
+    status["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let rid = r["id"].as_str().unwrap_or_default().to_owned();
+            Some((rid, Record::from_json(r)?))
+        })
+        .collect()
 }
 
 /// One line of the roster.
@@ -303,6 +341,23 @@ impl Model {
 
     fn list(&mut self, rex: &dyn Rex, session: &str, now: u64, all: bool) -> Result<()> {
         let list = rex::list_blocks(rex, session)?;
+        for id in self.take_listing(list, now, all) {
+            // A block that closes between the two calls just has no records.
+            let Ok(status) = rex.block_call(session, &id, "program_status") else {
+                continue;
+            };
+            let block = self.blocks.get_mut(&id).expect("inserted above");
+            block.load_records(status_records(&status), now, all);
+        }
+        self.listed = true;
+        self.note_workers();
+        Ok(())
+    }
+
+    /// Bring `blocks` in line with a listing: drop those it doesn't name,
+    /// add new ones, and update labels and placement. Returns the blocks
+    /// whose records to fetch: the new ones, or with `all` every one.
+    fn take_listing(&mut self, list: Vec<rex::BlockInfo>, now: u64, all: bool) -> Vec<String> {
         let mut fresh = Vec::new();
         self.blocks.retain(|id, _| list.iter().any(|b| &b.id == id));
         for info in list {
@@ -324,45 +379,7 @@ impl Model {
             block.label = info.label;
             block.placed = info.placed;
         }
-        for id in fresh {
-            // A block that closes between the two calls just has no records.
-            let Ok(status) = rex.block_call(session, &id, "program_status") else {
-                continue;
-            };
-            let block = self.blocks.get_mut(&id).expect("inserted above");
-            let records: Vec<(String, Record)> = status["records"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| {
-                    let rid = r["id"].as_str().unwrap_or_default().to_owned();
-                    Some((rid, Record::from_json(r)?))
-                })
-                .collect();
-            if all {
-                let gone: Vec<String> = block
-                    .records
-                    .keys()
-                    .filter(|k| !records.iter().any(|(rid, _)| rid == *k))
-                    .cloned()
-                    .collect();
-                for rid in gone {
-                    block.remove_record(&rid, now);
-                }
-            }
-            for (rid, record) in records {
-                // Unless resyncing, an event may already have brought a
-                // newer record.
-                if (all && block.records.get(&rid) != Some(&record))
-                    || !block.records.contains_key(&rid)
-                {
-                    block.set_record(rid, record, now);
-                }
-            }
-        }
-        self.listed = true;
-        self.note_workers();
-        Ok(())
+        fresh
     }
 
     fn note_workers(&mut self) {
