@@ -455,7 +455,13 @@ impl<'a> App<'a> {
                     Err(panic)
                 }
             },
-            other => other,
+            failed => {
+                // Spawn set the roster's label and pin before it started,
+                // so leave even though it never got going. Leaving can't
+                // hide why: a panic in it is dropped for the first failure.
+                let _ = catch_unwind(AssertUnwindSafe(|| self.leave()));
+                failed
+            }
         }
     }
 
