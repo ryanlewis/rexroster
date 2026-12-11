@@ -985,14 +985,21 @@ mod tests {
         let dir = lock::temp_dir("watch-follower-retry");
         lock::make_dir(&dir).unwrap();
         // The first stream ends at once; the second listing fails; the
-        // third connection stays up. Each command counts its own runs.
+        // third connection stays up. Each command counts its own runs. A
+        // listing waits until its connection's stream has counted itself:
+        // the follower kills the stream once the listing fails, which could
+        // otherwise be before the stream ran at all.
         let cli = rex_script(
             &dir,
             &format!(
                 r#"  events) echo run >> "{dir}/events"
     [ "$(wc -l < "{dir}/events")" -ge 2 ] && exec sleep 30 ;;
   api) echo run >> "{dir}/lists"
-    [ "$(wc -l < "{dir}/lists")" -eq 2 ] && exit 1; echo '{{"blocks":[]}}' ;;"#,
+    n=$(wc -l < "{dir}/lists"); i=0
+    while [ "$(cat "{dir}/events" 2>/dev/null | wc -l)" -lt "$n" ] && [ "$i" -lt 1000 ]; do
+      sleep 0.01; i=$((i + 1))
+    done
+    [ "$n" -eq 2 ] && exit 1; echo '{{"blocks":[]}}' ;;"#,
                 dir = dir.display()
             ),
         );
