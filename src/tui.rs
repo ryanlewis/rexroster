@@ -508,6 +508,34 @@ fn install_panic_hook() {
     }));
 }
 
+/// The roster's drawn rows, from its `size`; `None` until it is drawn. A
+/// layer squeezed below a row still reports one, so only full rows count,
+/// by the lead's cell height when both report one.
+fn full_rows(my_size: &Value, lead_size: &Value) -> Option<u16> {
+    let rows = rex::drawn_rows(my_size)?;
+    Some(
+        match (rex::cell_height_px(my_size), rex::cell_height_px(lead_size)) {
+            (Some(mine), Some(full)) => size::full_rows(rows, mine, full),
+            _ => rows,
+        },
+    )
+}
+
+/// How much of the window one of the lead's columns takes: its area as
+/// `shown`, else its layout cell, over its drawn columns.
+fn column_width(
+    view: &Value,
+    lead: &str,
+    shown: Option<[f64; 4]>,
+    lead_size: &Value,
+) -> Option<f64> {
+    let lead_w = match shown {
+        Some(area) => area[2],
+        None => rex::rect_width_of(view, lead)?,
+    };
+    Some(lead_w / f64::from(rex::drawn_columns(lead_size)?))
+}
+
 impl App<'_> {
     /// The event loop. Generic over the backend so tests can drive it.
     fn run<B: Backend>(&mut self, terminal: &mut Terminal<B>, rx: &Receiver<Msg>) -> Result<()>
@@ -1073,34 +1101,28 @@ impl App<'_> {
         let lead_size = self.rex.block_call(&self.session, lead, "size").ok()?;
         let my_size = self.rex.block_call(&self.session, me, "size").ok()?;
         let lead_rows = rex::drawn_rows(&lead_size)?;
-        let mut rows = rex::drawn_rows(&my_size)?;
-        // A layer squeezed below a row still reports one; count only full rows.
-        if let (Some(mine), Some(full)) = (
-            rex::cell_height_px(&my_size),
-            rex::cell_height_px(&lead_size),
-        ) {
-            rows = size::full_rows(rows, mine, full);
-        }
+        let rows = full_rows(&my_size, &lead_size)?;
         let per_row = self
             .row_scale
             .observe(bounds[3], rows, lead_h / f64::from(lead_rows));
         let new_h = size::new_height(self.fit.want, rows, per_row, bounds[1], bounds[3]);
         // Older Rex servers may not report columns; then only the height fits.
-        let per_col = (|| {
-            let lead_w = match shown {
-                Some(area) => area[2],
-                None => rex::rect_width_of(view, lead)?,
-            };
-            Some(lead_w / f64::from(rex::drawn_columns(&lead_size)?))
-        })();
+        let per_col = column_width(view, lead, shown, &lead_size);
         self.follow.cell = [per_col.unwrap_or(0.0), per_row];
-        let want = self.fit.want_cols;
-        let narrow = !self.follow.user_width;
-        let new_w = per_col.filter(|_| want > 0).and_then(|per_col| {
-            let cols = rex::drawn_columns(&my_size)?;
-            size::new_width(cols, want, per_col, bounds[0], bounds[2], narrow)
-        });
+        let new_w = per_col.and_then(|per_col| self.new_width(&my_size, per_col, bounds));
         Some((new_h, new_w))
+    }
+
+    /// The left edge and width the layer should have for the columns wanted,
+    /// at `per_col` of the window a column; `None` while none are wanted.
+    fn new_width(&self, my_size: &Value, per_col: f64, bounds: [f64; 4]) -> Option<(f64, f64)> {
+        let want = self.fit.want_cols;
+        if want == 0 {
+            return None;
+        }
+        let cols = rex::drawn_columns(my_size)?;
+        let narrow = !self.follow.user_width;
+        size::new_width(cols, want, per_col, bounds[0], bounds[2], narrow)
     }
 
     fn selected_index(&self, rows: &[Row]) -> Option<usize> {
