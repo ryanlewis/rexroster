@@ -88,13 +88,22 @@ enum Msg {
 
 /// Forward terminal input to the loop's channel.
 fn spawn_input(tx: Sender<Msg>) {
+    forward_input(event::read, tx);
+}
+
+/// Forward what `read` gives to `tx`, off this thread, until `read` fails
+/// or the loop is gone.
+fn forward_input(
+    mut read: impl FnMut() -> std::io::Result<TermEvent> + Send + 'static,
+    tx: Sender<Msg>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        while let Ok(ev) = event::read() {
+        while let Ok(ev) = read() {
             if tx.send(Msg::Term(ev)).is_err() {
                 return;
             }
         }
-    });
+    })
 }
 
 fn now() -> u64 {
@@ -1865,6 +1874,52 @@ mod tests {
         let path = dir.to_path_buf();
         OWN_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
         path
+    }
+
+    #[test]
+    fn input_is_forwarded_until_reading_fails() {
+        let mut keys = vec![key(KeyCode::Char('a')), key(KeyCode::Char('b'))].into_iter();
+        let mut failed = false;
+        let (tx, rx) = mpsc::channel();
+        // A read after the failure panics, failing the join, not hanging.
+        forward_input(
+            move || {
+                assert!(!failed, "read again after reading failed");
+                keys.next().ok_or_else(|| {
+                    failed = true;
+                    std::io::Error::other("closed")
+                })
+            },
+            tx,
+        )
+        .join()
+        .unwrap();
+        let got: Vec<_> = rx
+            .try_iter()
+            .map(|m| match m {
+                Msg::Term(ev) => ev,
+                _ => panic!("not input"),
+            })
+            .collect();
+        assert_eq!(got, [key(KeyCode::Char('a')), key(KeyCode::Char('b'))]);
+    }
+
+    #[test]
+    fn input_stops_when_the_loop_is_gone() {
+        let mut reads = 0;
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        // A second read panics, failing the join, not hanging.
+        forward_input(
+            move || {
+                reads += 1;
+                assert_eq!(reads, 1, "read again after the loop was gone");
+                Ok(key(KeyCode::Char('a')))
+            },
+            tx,
+        )
+        .join()
+        .unwrap();
     }
 
     #[test]
