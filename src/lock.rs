@@ -98,13 +98,13 @@ impl Lock {
 
 /// The directory the lock files live in.
 pub fn dir() -> PathBuf {
-    dir_from(std::env::var_os("XDG_RUNTIME_DIR"), std::env::temp_dir(), {
-        // SAFETY: getuid has no preconditions and cannot fail.
-        unsafe { libc::getuid() }
-    })
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    dir_from(runtime, &std::env::temp_dir(), uid)
 }
 
-fn dir_from(runtime: Option<std::ffi::OsString>, tmp: PathBuf, uid: u32) -> PathBuf {
+fn dir_from(runtime: Option<std::ffi::OsString>, tmp: &Path, uid: u32) -> PathBuf {
     match runtime.map(PathBuf::from).filter(|p| p.is_absolute()) {
         Some(dir) => dir.join("rexroster"),
         None => tmp.join(format!("rexroster-{uid}")),
@@ -237,14 +237,14 @@ mod tests {
     fn dir_prefers_xdg_runtime_dir() {
         let tmp = PathBuf::from("/tmp");
         assert_eq!(
-            dir_from(Some("/run/user/7".into()), tmp.clone(), 7),
+            dir_from(Some("/run/user/7".into()), &tmp, 7),
             PathBuf::from("/run/user/7/rexroster")
         );
         assert_eq!(
-            dir_from(Some("rel".into()), tmp.clone(), 7),
+            dir_from(Some("rel".into()), &tmp, 7),
             PathBuf::from("/tmp/rexroster-7")
         );
-        assert_eq!(dir_from(None, tmp, 7), PathBuf::from("/tmp/rexroster-7"));
+        assert_eq!(dir_from(None, &tmp, 7), PathBuf::from("/tmp/rexroster-7"));
     }
 
     #[test]
