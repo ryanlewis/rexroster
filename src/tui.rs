@@ -2786,18 +2786,24 @@ mod tests {
         // The lead shows again, but the fits for this row count are used up.
         let rex = Fake::default();
         sized(&rex, 1);
+        let mut v: Value = serde_json::from_str(include_str!("../testdata/view.json")).unwrap();
+        v["windows"][0]["zoomed_block_id"] = json!("block:other");
+        rex.on("session.view", v);
         let mut a = app(&rex);
         a.model.me = Some("block:roster".into());
         a.note_rows(3);
-        a.fit.attempts = MAX_FITS;
-        a.fit.hidden = true;
-        a.fit.place = true;
         a.fit_layer();
-        assert_eq!(a.fit.attempts, MAX_FITS);
+        assert!(a.fit.hidden);
+        a.fit.attempts = MAX_FITS;
+        a.fit.retry_at = None;
+        rex.on(
+            "session.view",
+            serde_json::from_str(include_str!("../testdata/view.json")).unwrap(),
+        );
+        view_pass(&mut a);
         assert!(!a.fit.hidden);
-        for p in rex.params("session.resize_layer") {
-            assert_eq!(p["bounds"][3], 0.12, "the height stays: {p}");
-        }
+        assert_eq!(a.fit.attempts, MAX_FITS);
+        assert!(rex.params("session.resize_layer").is_empty());
     }
 
     #[test]
