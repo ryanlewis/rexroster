@@ -222,7 +222,8 @@ impl Streams {
     /// End every listed stream, and any being started, waiting up to
     /// [`STOP_WAIT`] for those and for cases being opened; none may start
     /// after this. A case whose open takes longer than [`STOP_WAIT`] can
-    /// still open after the watcher exits, and nothing withdraws it.
+    /// still open after the watcher exits: nothing ends that `cases` call
+    /// once the watcher has, and nothing withdraws the case.
     fn kill_all(&self) {
         let mut list = self.list();
         list.stopping = true;
@@ -251,44 +252,126 @@ pub trait Cases {
     fn withdraw(&self, id: &str);
 }
 
+/// How long `cases open` may take before the watcher ends it. Long, as
+/// one ended late may have opened a case that nothing then withdraws.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `cases withdraw` may take before the watcher ends it.
+const WITHDRAW_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to read a `cases` call's output once it has exited.
+const READ_GRACE: Duration = Duration::from_secs(1);
+
 /// The `cases` CLI at `bin`: by default, `cases` on this machine's `PATH`.
+/// A call that takes longer than its timeout is ended and failed.
 struct CasesCli {
     bin: PathBuf,
+    open_timeout: Duration,
+    withdraw_timeout: Duration,
 }
 
 impl Default for CasesCli {
     fn default() -> Self {
         Self {
             bin: "cases".into(),
+            open_timeout: OPEN_TIMEOUT,
+            withdraw_timeout: WITHDRAW_TIMEOUT,
         }
     }
 }
 
 impl Cases for CasesCli {
     fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
-        let out = Command::new(&self.bin)
-            .args(["open", "--json", "--kind", "stuck", "--urgency", "blocking"])
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["open", "--json", "--kind", "stuck", "--urgency", "blocking"])
             .args(["--title", &format!("{worker} is waiting on a prompt")])
             .args([
                 "--body",
                 msg.filter(|m| !m.is_empty())
                     .unwrap_or("Blocked with no message."),
             ])
-            .args(["--worker", worker, "--label", "rex-watch"])
-            .stdin(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+            .args(["--worker", worker, "--label", "rex-watch"]);
+        let out = match run_for(&mut cmd, self.open_timeout) {
+            Ran::Out(out) => out,
+            Ran::Failed => return None,
+            Ran::TimedOut => {
+                eprintln!("rexroster: cases open timed out for {worker}; a case may be left open");
+                return None;
+            }
+        };
+        let v: Value = serde_json::from_slice(&out).ok()?;
         v["id"].as_str().map(str::to_owned)
     }
 
     fn withdraw(&self, id: &str) {
-        let _ = Command::new(&self.bin)
-            .args(["withdraw", id, "--reason", "No longer blocked"])
-            .stdin(Stdio::null())
-            .output();
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(["withdraw", id, "--reason", "No longer blocked"]);
+        run_for(&mut cmd, self.withdraw_timeout);
     }
+}
+
+/// How a [`run_for`] call ended.
+enum Ran {
+    /// It exited 0, printing this.
+    Out(Vec<u8>),
+    /// It didn't start, exited non-zero, or its output couldn't be read.
+    Failed,
+    /// It was still running at the timeout, so it was ended.
+    TimedOut,
+}
+
+/// Run `cmd` for up to `timeout`, in a process group of its own, with
+/// stdin and stderr null. One still running then is killed with its group,
+/// and reaped.
+fn run_for(cmd: &mut Command, timeout: Duration) -> Ran {
+    let deadline = Instant::now() + timeout;
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    else {
+        return Ran::Failed;
+    };
+    let group = libc::pid_t::try_from(child.id()).ok();
+    let kill_group = || {
+        if let Some(pid) = group {
+            // SAFETY: kill has no memory effects; the group is the child's.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    };
+    // Read on a thread, so a full pipe can't stall the child.
+    let Some(mut stdout) = child.stdout.take() else {
+        return Ran::Failed;
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        let _ = tx.send(buf);
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                kill_group();
+                let _ = child.wait();
+                return Ran::TimedOut;
+            }
+        }
+    };
+    if !status.success() {
+        return Ran::Failed;
+    }
+    // A process it left behind may hold stdout open: end it, as the output
+    // it gave as it exited is all there is.
+    let out = rx.recv_timeout(READ_GRACE).or_else(|_| {
+        kill_group();
+        rx.recv_timeout(READ_GRACE)
+    });
+    out.map_or(Ran::Failed, Ran::Out)
 }
 
 #[derive(Default)]
@@ -1279,7 +1362,19 @@ exit {code}"#,
                 args.display()
             ),
         );
-        CasesCli { bin }
+        CasesCli {
+            bin,
+            ..CasesCli::default()
+        }
+    }
+
+    /// The `cases` CLI at `bin`, with both calls timing out after `timeout`.
+    fn cases_for(bin: PathBuf, timeout: Duration) -> CasesCli {
+        CasesCli {
+            bin,
+            open_timeout: timeout,
+            withdraw_timeout: timeout,
+        }
     }
 
     fn args_of(cases: &CasesCli) -> String {
@@ -1324,6 +1419,7 @@ exit {code}"#,
         }
         let missing = CasesCli {
             bin: dir.join("missing"),
+            ..CasesCli::default()
         };
         assert_eq!(missing.open("w", None), None);
         missing.withdraw("c-1");
@@ -1340,6 +1436,73 @@ exit {code}"#,
             "withdraw\nc-1\n--reason\nNo longer blocked\n"
         );
         assert_eq!(CasesCli::default().bin, Path::new("cases"));
+        assert_eq!(CasesCli::default().open_timeout, OPEN_TIMEOUT);
+        assert_eq!(CasesCli::default().withdraw_timeout, WITHDRAW_TIMEOUT);
+    }
+
+    #[test]
+    fn a_case_opened_by_a_cases_that_leaves_a_child_keeps_its_id() {
+        let dir = lock::temp_dir("watch-cases-child");
+        lock::make_dir(&dir).unwrap();
+        let bin = dir.join("child");
+        // Exits 0 at once, but its child holds stdout open.
+        sh_script(&bin, "echo '{\"id\":\"c-9\"}'\nsleep 30 &");
+        let cases = cases_for(bin, Duration::from_secs(5));
+        let t = Instant::now();
+        assert_eq!(cases.open("w", None).as_deref(), Some("c-9"));
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    }
+
+    /// Wait up to 5 s for the pid in `file`, then for no process to have
+    /// it. Whether none did.
+    fn gone(file: &Path) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(file)
+                .ok()
+                .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "no pid in {}", file.display());
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        while Instant::now() < deadline {
+            // SAFETY: signal 0 only checks that the process exists.
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn a_hung_cases_call_is_ended_and_fails() {
+        let dir = lock::temp_dir("watch-cases-hung");
+        lock::make_dir(&dir).unwrap();
+        // A `cases` that hangs, and a wrapper whose child does, holding
+        // stdout open.
+        for (name, body) in [
+            ("hung", "echo $$ > \"$0.pid\"\nexec sleep 30"),
+            ("wrapper", "sleep 30 &\necho $! > \"$0.pid\"\nwait"),
+        ] {
+            let bin = dir.join(name);
+            sh_script(&bin, body);
+            let cases = cases_for(bin.clone(), Duration::from_secs(1));
+            let t = Instant::now();
+            assert_eq!(cases.open("w", None), None, "{name}");
+            cases.withdraw("c-1");
+            assert!(
+                t.elapsed() < Duration::from_secs(4),
+                "{name}: {:?}",
+                t.elapsed()
+            );
+            // Ended, with its children.
+            assert!(gone(&bin.with_extension("pid")), "{name}");
+        }
     }
 
     fn away() -> Source {
@@ -1780,6 +1943,33 @@ exit {code}"#,
             ["open bert/a: Allow push?", "withdraw case-1"]
         );
         assert_eq!(streams.list().starting, 0);
+    }
+
+    #[test]
+    fn a_hung_case_open_holds_up_the_stop_only_until_it_times_out() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-cases-stop-hung");
+        lock::make_dir(&dir).unwrap();
+        let bin = dir.join("hung");
+        sh_script(&bin, "exec sleep 30");
+        let streams = Streams::default();
+        // Long enough that only the timed-out open ends kill_all's wait.
+        streams.list().stop_wait = Duration::from_secs(600);
+        let follower = streams.clone();
+        let notifier = std::thread::spawn(move || {
+            let rex = Fake::default();
+            two_blocked_workers(&rex);
+            let cases = cases_for(bin, Duration::from_millis(500));
+            let mut n = Notifier::new(away(), &rex, &cases).with_streams(&follower);
+            n.refresh(true).unwrap();
+        });
+        // The first case is opening as the watcher stops.
+        until(&streams, |list| list.starting == 1);
+        let t = Instant::now();
+        streams.kill_all();
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!(streams.list().starting, 0);
+        notifier.join().unwrap();
     }
 
     #[test]
