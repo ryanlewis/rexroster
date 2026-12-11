@@ -17,6 +17,10 @@ use crate::size;
 /// it little.
 pub const ROSTER_BOUNDS: [f64; 4] = [0.84, 0.02, 0.15, 0.12];
 
+/// The roster's block label once it is leaving, so `open` and `spawn` no
+/// longer take it for a live roster while its block closes.
+pub const LEAVING_LABEL: &str = "roster (closing)";
+
 /// The roster's block label: `roster-` and the last 6 characters of the lead's id.
 pub fn roster_label(lead: &str) -> String {
     let tail: String = lead
@@ -147,16 +151,17 @@ pub struct Spawned {
 }
 
 /// Pin the session's label for the lead, unless a pin is already held: a pin
-/// file and a roster to keep it. A pin with no roster is left from an earlier
-/// run, so it is replaced. This runs before the worker starts, so the label
-/// is still the lead's.
+/// file and a roster to keep it, or a roster that gave up its label without
+/// getting going (a roster that left normally dropped its pin). A pin with
+/// no roster is left from an earlier run, so it is replaced. This runs
+/// before the worker starts, so the label is still the lead's.
 pub fn pin_label(rex: &dyn Rex, session: &str, lead: &str, lock_dir: &Path) -> Result<()> {
     let path = pin::path(lock_dir, session, lead);
     let label = roster_label(lead);
-    let roster = rex::list_blocks(rex, session)?
+    let held = rex::list_blocks(rex, session)?
         .iter()
-        .any(|b| b.label == label);
-    if roster && pin::read(&path).is_some() {
+        .any(|b| b.label == label || b.label == LEAVING_LABEL);
+    if held && pin::read(&path).is_some() {
         return Ok(());
     }
     match pin::session_label(rex, session)? {
@@ -169,6 +174,8 @@ pub fn pin_label(rex: &dyn Rex, session: &str, lead: &str, lock_dir: &Path) -> R
 /// held throughout, so a roster deciding to exit either sees the new worker
 /// and stays, or has left before the pin check. A roster that left by
 /// giving up its label also dropped the pin, so this spawn pins afresh and
+/// opens a new roster; one that gave up its label without getting going kept
+/// the pin, so while its block is still listed this spawn keeps the pin and
 /// opens a new roster. One that couldn't relabel kept both, so while its
 /// block is still listed this spawn keeps the pin and opens none. A roster
 /// whose listing kept failing may exit without seeing the new worker if its
@@ -541,6 +548,38 @@ mod tests {
         rex.on("session.list_blocks", json!({"blocks": []}));
         pin_label(&rex, "s", LEAD, &dir).unwrap();
         assert_eq!(pin::read(&pin).as_deref(), Some("worker took it"));
+    }
+
+    #[test]
+    fn spawn_keeps_the_pin_of_a_roster_that_gave_up_its_label() {
+        // The roster a spawn opened gave up its label without getting going,
+        // keeping the pin; then its worker renamed the session.
+        let dir = locks();
+        let pin = pin::path(&dir, "s", LEAD);
+        pin::write(&pin, "lead name").unwrap();
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:r", "label": "roster (closing)"}]}),
+        );
+        rex.on(
+            "session.view",
+            json!({"label": "worker title", "windows": view()["windows"]}),
+        );
+        rex.on("session.new_block", json!({"block_id": "block:w"}));
+        rex.on("session.new_layer", json!({"layer_id": "layer:r"}));
+        let spec = Spawn {
+            lead: LEAD,
+            name: "w",
+            task: None,
+            cwd: None,
+            cmd: &["true".into()],
+        };
+        let out = spawn(&rex, "s", &spec, Path::new("/bin/rr"), None, &dir).unwrap();
+        assert!(out.pin_error.is_none());
+        assert_eq!(pin::read(&pin).as_deref(), Some("lead name"));
+        // No roster is open, so this spawn opens one, which keeps that label.
+        assert_eq!(rex.params("session.new_layer").len(), 1);
     }
 
     #[test]
