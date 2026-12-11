@@ -757,6 +757,7 @@ impl App<'_> {
                 last_resize: self.fit.last_resize,
                 place: self.fit.place,
                 want_cols: self.fit.want_cols,
+                refused: self.fit.refused.take(),
                 ..Fit::default()
             };
         }
@@ -771,6 +772,7 @@ impl App<'_> {
                 last_resize: self.fit.last_resize,
                 place: self.fit.place,
                 want_cols: cols,
+                refused: self.fit.refused.take(),
                 ..Fit::default()
             };
         }
