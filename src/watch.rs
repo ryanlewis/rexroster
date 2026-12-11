@@ -1649,6 +1649,35 @@ exit {code}"#,
                 status("program_status_removed", r#"{"ids":["a",null]}"#),
                 "ignore",
             ),
+            // A null id is the root; ids that aren't strings name nothing.
+            (
+                status(
+                    "program_status_changed",
+                    r#"{"id":null,"record":{"state":"blocked"}}"#,
+                ),
+                "float",
+            ),
+            (status("program_status_removed", r#"{"id":null}"#), "sink"),
+            (
+                status(
+                    "program_status_changed",
+                    r#"{"id":5,"record":{"state":"blocked"}}"#,
+                ),
+                "ignore",
+            ),
+            (
+                status("program_status_changed", r#"{"id":5,"record":null}"#),
+                "ignore",
+            ),
+            (status("program_status_removed", r#"{"id":5}"#), "ignore"),
+            (
+                status("program_status_removed", r#"{"ids":["a",3]}"#),
+                "ignore",
+            ),
+            (
+                status("program_status_removed", r#"{"id":5,"ids":[""]}"#),
+                "sink",
+            ),
         ];
         captured
             .lines()
