@@ -2752,6 +2752,25 @@ mod tests {
     }
 
     #[test]
+    fn a_fit_held_while_zoomed_still_stops_at_max_fits() {
+        // The lead shows again, but the fits for this row count are used up.
+        let rex = Fake::default();
+        sized(&rex, 1);
+        let mut a = app(&rex);
+        a.model.me = Some("block:roster".into());
+        a.note_rows(3);
+        a.fit.attempts = MAX_FITS;
+        a.fit.hidden = true;
+        a.fit.place = true;
+        a.fit_layer();
+        assert_eq!(a.fit.attempts, MAX_FITS);
+        assert!(!a.fit.hidden);
+        for p in rex.params("session.resize_layer") {
+            assert_eq!(p["bounds"][3], 0.12, "the height stays: {p}");
+        }
+    }
+
+    #[test]
     fn widens_a_narrow_layer_and_keeps_its_height() {
         let rex = Fake::default();
         sized(&rex, 3);
