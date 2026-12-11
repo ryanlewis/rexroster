@@ -4590,6 +4590,52 @@ mod tests {
     }
 
     #[test]
+    fn a_roster_whose_first_listing_fails_still_leaves() {
+        // Spawn set the roster's label and pin before it started.
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        assert_eq!(run_logged(&rex, &log, false), None);
+        assert_eq!(*log.borrow(), ["leave", "stop"]);
+
+        // The listing panics.
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        rex.on_call("session.list_blocks", |_| panic!("boom"));
+        assert_eq!(run_logged(&rex, &log, false).as_deref(), Some("boom"));
+        assert_eq!(*log.borrow(), ["leave", "stop"]);
+    }
+
+    #[test]
+    fn a_failed_leave_does_not_hide_why_the_first_listing_failed() {
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        rex.on_call("session.set_block_label", |_| panic!("leaving"));
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo, Undo) {
+            unreachable!("the terminal is not taken")
+        };
+        let err = run_in(
+            &rex,
+            |_: &str, _| Ok(Box::new(|| {})),
+            terminal,
+            "block:lead".into(),
+            "s".into(),
+            Some("block:me".into()),
+            settings(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("session.list_blocks"),
+            "{err:#}"
+        );
+        assert_eq!(rex.params("session.set_block_label").len(), 1);
+    }
+
+    #[test]
     fn setup_fails_before_listing_when_the_event_stream_cannot_start() {
         let rex = Fake::default();
         let taken = std::cell::Cell::new(false);
