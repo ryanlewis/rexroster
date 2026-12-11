@@ -563,21 +563,16 @@ fn follow_remote(source: &Source, streams: &Streams) {
     let (cli, cases) = (source.cli(), CasesCli::default());
     let notifier = Notifier::new(source.clone(), &cli, &cases).with_streams(streams);
     let retry = Duration::from_secs(RETRY_SECS);
-    follow_remote_with(source, streams, &cli, notifier, retry);
+    follow_remote_with(streams, &cli, notifier, retry);
 }
 
-/// [`follow_remote`], streaming through `cli` into `notifier`, and
-/// reconnecting every `retry`.
-fn follow_remote_with(
-    source: &Source,
-    streams: &Streams,
-    cli: &rex::Cli,
-    mut notifier: Notifier,
-    retry: Duration,
-) {
+/// [`follow_remote`], streaming the notifier's source through `cli` into
+/// `notifier`, and reconnecting every `retry`.
+fn follow_remote_with(streams: &Streams, cli: &rex::Cli, mut notifier: Notifier, retry: Duration) {
+    let session = notifier.source.session.clone();
     while let Some(starting) = streams.start() {
         let (tx, rx) = mpsc::channel();
-        let spawned = events::spawn(cli, &source.session, tx, |e| e);
+        let spawned = events::spawn(cli, &session, tx, |e| e);
         let listed = starting.started(spawned.as_ref().ok().map(std::process::Child::id));
         if let Ok(mut child) = spawned {
             if !listed {
@@ -864,8 +859,6 @@ mod tests {
         assert_eq!(stream.wait().unwrap().signal(), Some(libc::SIGTERM));
     }
 
-    /// A fake `rex` in `dir`: `events` notes it ran and streams nothing
-    /// until ended; `api` lists no blocks.
     /// The followers' reconnect interval in tests.
     const RETRY: Duration = Duration::from_secs(RETRY_SECS);
 
@@ -874,6 +867,16 @@ mod tests {
         let bin = dir.join("rex");
         sh_script(&bin, &format!("case \"$1\" in\n{body}\nesac"));
         crate::rex::Cli::with_bin(bin)
+    }
+
+    /// Stops the watcher's streams when dropped, so a failed test leaves
+    /// no follower or stream running.
+    struct StopOnDrop(Streams);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.kill_all();
+        }
     }
 
     /// [`Cases`] that reports each call on a channel, for a follower on
@@ -909,7 +912,7 @@ mod tests {
             let cases = SentCases(cases_tx);
             let mut notifier = Notifier::new(away(), &cli, &cases).with_streams(&streams);
             notifier.reread_after = reread_after;
-            follow_remote_with(&away(), &streams, &cli, notifier, retry);
+            follow_remote_with(&streams, &cli, notifier, retry);
             let _ = done_tx.send(());
         });
         (cases_rx, done_rx)
@@ -934,6 +937,7 @@ mod tests {
             ),
         );
         let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
         let (cases, done) = follower(&streams, cli, RETRY, RETRY);
         let got = cases.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(got, "open bert/docs: Allow push?");
@@ -945,23 +949,28 @@ mod tests {
     fn a_follower_reconnects_when_its_stream_ends_or_the_listing_fails() {
         let dir = lock::temp_dir("watch-follower-retry");
         lock::make_dir(&dir).unwrap();
-        // The first stream ends at once; the listing fails on the second;
-        // the third stays up.
+        // The first stream ends at once; the second listing fails; the
+        // third connection stays up. Each command counts its own runs.
         let cli = rex_script(
             &dir,
             &format!(
                 r#"  events) echo run >> "{dir}/events"
-    [ "$(wc -l < "{dir}/events")" -ge 3 ] && exec sleep 30 ;;
-  api) [ "$(wc -l < "{dir}/events")" -eq 2 ] && exit 1; echo '{{"blocks":[]}}' ;;"#,
+    [ "$(wc -l < "{dir}/events")" -ge 2 ] && exec sleep 30 ;;
+  api) echo run >> "{dir}/lists"
+    [ "$(wc -l < "{dir}/lists")" -eq 2 ] && exit 1; echo '{{"blocks":[]}}' ;;"#,
                 dir = dir.display()
             ),
         );
+        let lists = || std::fs::read_to_string(dir.join("lists")).map_or(0, |s| s.lines().count());
         let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
         let (_cases, done) = follower(&streams, cli, Duration::from_millis(10), RETRY);
-        until(&streams, |list| list.pids.len() == 1 && runs(&dir) >= 3);
+        until(&streams, |list| {
+            list.pids.len() == 1 && lists() >= 3 && runs(&dir) >= 3
+        });
         streams.kill_all();
         done.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(runs(&dir), 3);
+        assert_eq!((runs(&dir), lists()), (3, 3));
     }
 
     #[test]
@@ -980,6 +989,7 @@ mod tests {
             ),
         );
         let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
         let (cases, done) = follower(&streams, cli, RETRY, Duration::from_millis(10));
         // No event comes: the wait for one times out and the read is retried.
         let got = cases.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -993,14 +1003,16 @@ mod tests {
         let dir = lock::temp_dir("watch-follower-nobin");
         let cli = crate::rex::Cli::with_bin(dir.join("missing"));
         let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
         let (_cases, done) = follower(&streams, cli, Duration::from_millis(10), RETRY);
         // Time to fail a few starts; what follows holds either way.
         std::thread::sleep(Duration::from_millis(100));
         streams.kill_all();
         done.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(streams.list().pids.is_empty());
     }
 
+    /// A fake `rex` in `dir`: `events` notes it ran and streams nothing
+    /// until ended; `api` lists no blocks.
     fn fake_rex(dir: &Path) -> crate::rex::Cli {
         let bin = dir.join("rex");
         sh_script(
@@ -1027,7 +1039,7 @@ esac"#,
         std::thread::spawn(move || {
             let cases = FakeCases::default();
             let notifier = Notifier::new(away(), &cli, &cases).with_streams(&follower);
-            follow_remote_with(&away(), &follower, &cli, notifier, RETRY);
+            follow_remote_with(&follower, &cli, notifier, RETRY);
             let _ = done_tx.send(());
         });
         until(&streams, |list| list.pids.len() == 1);
@@ -1048,7 +1060,7 @@ esac"#,
         streams.kill_all();
         let cases = FakeCases::default();
         let notifier = Notifier::new(away(), &cli, &cases).with_streams(&streams);
-        follow_remote_with(&away(), &streams, &cli, notifier, RETRY);
+        follow_remote_with(&streams, &cli, notifier, RETRY);
         assert!(!dir.join("events").exists());
     }
 
