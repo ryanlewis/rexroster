@@ -54,6 +54,24 @@ struct Seen {
 }
 
 impl Seen {
+    /// A worker as the state file holds it: `None` if a field is missing or
+    /// of the wrong type. `host` is optional, and anything but a string is
+    /// no host.
+    fn from_json(w: &Value) -> Option<Seen> {
+        let s = |k: &str| w.get(k)?.as_str().map(str::to_owned);
+        let n = |k: &str| w.get(k)?.as_u64();
+        let b = |k: &str| w.get(k)?.as_bool();
+        Some(Seen {
+            label: s("label")?,
+            host: s("host"),
+            state: s("state")?,
+            turn: n("turn")?,
+            since: n("since")?,
+            printed: b("printed")?,
+            ready: b("ready")?,
+        })
+    }
+
     fn held(&self) -> bool {
         stopped(&self.state) && !self.printed
     }
@@ -88,30 +106,7 @@ impl Tracker {
     /// The tracker the last run left in `path`, so a restart diffs against
     /// what it knew. A missing or unreadable file is a fresh start.
     pub fn load(path: &Path) -> Tracker {
-        let seen = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|v| {
-                v.as_object()?
-                    .iter()
-                    .map(|(block, w)| {
-                        let s = |k: &str| w.get(k)?.as_str().map(str::to_owned);
-                        let n = |k: &str| w.get(k)?.as_u64();
-                        let b = |k: &str| w.get(k)?.as_bool();
-                        let seen = Seen {
-                            label: s("label")?,
-                            host: s("host"),
-                            state: s("state")?,
-                            turn: n("turn")?,
-                            since: n("since")?,
-                            printed: b("printed")?,
-                            ready: b("ready")?,
-                        };
-                        Some((block.clone(), seen))
-                    })
-                    .collect::<Option<HashMap<_, _>>>()
-            });
-        match seen {
+        match Self::read_seen(path) {
             Some(seen) => Tracker {
                 seen,
                 primed: true,
@@ -119,6 +114,17 @@ impl Tracker {
             },
             None => Tracker::default(),
         }
+    }
+
+    /// The workers in the state file at `path`: `None` if it is missing or
+    /// unreadable, isn't an object, or any one worker in it is malformed.
+    fn read_seen(path: &Path) -> Option<HashMap<String, Seen>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let v = serde_json::from_str::<Value>(&text).ok()?;
+        v.as_object()?
+            .iter()
+            .map(|(block, w)| Some((block.clone(), Seen::from_json(w)?)))
+            .collect()
     }
 
     fn to_json(&self) -> String {
@@ -589,6 +595,19 @@ mod tests {
         dir
     }
 
+    /// Write a report stamped `secs`. The kernel stamps files from a coarse
+    /// clock that can lag `now()` by a few ms, so a report written just as
+    /// a second turns over could otherwise look older than its turn.
+    fn write_report(path: &Path, text: &str, secs: u64) {
+        std::fs::write(path, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
     #[test]
     fn reports_must_be_an_existing_directory() {
         let dir = reports_dir("check");
@@ -610,7 +629,7 @@ mod tests {
         let turn = now();
         t.diff(&[row("a", "working", "")], turn, Some(&dir));
         let path = dir.join("w-a#1.md");
-        std::fs::write(&path, "w-a#1 succeeded\nremaining: nothing\n").unwrap();
+        write_report(&path, "w-a#1 succeeded\nremaining: nothing\n", turn);
         t.diff(&[row("a", "done", "")], turn, Some(&dir));
         assert_eq!(
             t.diff(&[row("a", "done", "")], turn + SETTLE, Some(&dir)),
@@ -642,7 +661,7 @@ mod tests {
         t.diff(&[row("a", "idle", "")], 0, Some(&dir));
         let turn = now();
         t.diff(&[row("a", "working", "")], turn, Some(&dir));
-        std::fs::write(dir.join("w-a#1.md"), "w-a#1 failed\n").unwrap();
+        write_report(&dir.join("w-a#1.md"), "w-a#1 failed\n", turn);
         t.diff(&[row("a", "blocked", "")], turn + 100, Some(&dir));
         t.diff(&[row("a", "working", "")], turn + 200, Some(&dir));
         t.diff(&[row("a", "done", "")], turn + 300, Some(&dir));
@@ -674,7 +693,7 @@ mod tests {
         t.diff(&[row("a", "idle", "")], 0, Some(&dir));
         let turn = now();
         t.diff(&[row("a", "working", "")], turn, Some(&dir));
-        std::fs::write(dir.join("w-a#1.md"), "w-a#1 succeeded\n").unwrap();
+        write_report(&dir.join("w-a#1.md"), "w-a#1 succeeded\n", turn);
         t.diff(&[row("a", "idle", "")], turn + 100, Some(&dir));
         t.diff(&[row("a", "working", "")], turn + 105, Some(&dir));
         t.diff(&[row("a", "done", "")], turn + 200, Some(&dir));
@@ -712,7 +731,7 @@ mod tests {
             Some(&dir),
         );
         let path = dir.join("w-b#1.md");
-        std::fs::write(&path, "w-b#1 succeeded\n").unwrap();
+        write_report(&path, "w-b#1 succeeded\n", turn);
         // no watcher runs while a stops and b closes
         let mut t = restart(&t, &dir);
         let later = turn + 1800;
@@ -749,7 +768,7 @@ mod tests {
         let turn = now();
         t.diff(&[row("a", "working", "")], turn, Some(&dir));
         let path = dir.join("w-a#1.md");
-        std::fs::write(&path, "w-a#1 succeeded\n").unwrap();
+        write_report(&path, "w-a#1 succeeded\n", turn);
         let mut t = restart(&t, &dir);
         let later = turn + 60;
         assert!(
@@ -781,6 +800,69 @@ mod tests {
             );
             let rows = [row("a", "done", ""), row("b", "blocked", "Allow?")];
             assert!(t.diff(&rows, 30, Some(&dir)).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_file_restores_every_worker() {
+        let dir = reports_dir("restore");
+        let path = dir.join(STATE_FILE);
+        std::fs::write(
+            &path,
+            r#"{"block:a":{"label":"w-a","state":"done","turn":5,"since":7,"printed":false,"ready":true},
+                "block:b":{"label":"w-b","host":"bert","state":"working","turn":1,"since":2,"printed":true,"ready":false,"extra":1}}"#,
+        )
+        .unwrap();
+        let t = Tracker::load(&path);
+        assert!(t.primed && t.restored);
+        assert_eq!(t.seen.len(), 2);
+        let a = &t.seen["block:a"];
+        assert_eq!(
+            (a.label.as_str(), a.host.as_deref(), a.state.as_str()),
+            ("w-a", None, "done")
+        );
+        assert_eq!((a.turn, a.since, a.printed, a.ready), (5, 7, false, true));
+        let b = &t.seen["block:b"];
+        assert_eq!(b.host.as_deref(), Some("bert"));
+        assert_eq!(b.name(), source::qualify("bert", "w-b"));
+        // An empty object is a restart with no workers, not a fresh start.
+        std::fs::write(&path, "{}").unwrap();
+        let t = Tracker::load(&path);
+        assert!(t.primed && t.restored && t.seen.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_bad_worker_in_the_state_file_makes_a_fresh_start() {
+        let dir = reports_dir("bad-worker");
+        let path = dir.join(STATE_FILE);
+        let good = json!({"label":"w-a","host":"bert","state":"done","turn":5,"since":7,"printed":false,"ready":true});
+        let mut bad = Vec::new();
+        for key in ["label", "state", "turn", "since", "printed", "ready"] {
+            let mut missing = good.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            bad.push(missing);
+            let mut wrong = good.clone();
+            wrong[key] = json!([]);
+            bad.push(wrong);
+        }
+        // A host that isn't a string is no host, not a bad worker.
+        let mut odd_host = good.clone();
+        odd_host["host"] = json!(3);
+        std::fs::write(&path, json!({"block:a": odd_host}).to_string()).unwrap();
+        assert_eq!(Tracker::load(&path).seen["block:a"].host, None);
+        for worker in bad {
+            let state = json!({"block:good": good, "block:bad": worker});
+            std::fs::write(&path, state.to_string()).unwrap();
+            let t = Tracker::load(&path);
+            assert!(!t.primed && !t.restored && t.seen.is_empty(), "{state}");
+        }
+        // So is a file that isn't an object of workers.
+        for text in ["[]", "3", "null", r#"{"block:a":3}"#] {
+            std::fs::write(&path, text).unwrap();
+            let t = Tracker::load(&path);
+            assert!(!t.primed && !t.restored && t.seen.is_empty(), "{text}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

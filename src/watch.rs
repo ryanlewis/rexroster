@@ -17,11 +17,11 @@
 //! finds the lock taken exits at once. The watcher runs until `rex do` ends:
 //! when the Rex server goes away, or when it is killed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -43,7 +43,7 @@ const REREAD_SECS: u64 = 30;
 
 /// The script to run: a line that sets `NOTIFY`, then the built-in script.
 pub fn script(notify: Notify) -> String {
-    format!("NOTIFY = \"{}\"\n{SCRIPT}", notify)
+    format!("NOTIFY = \"{notify}\"\n{SCRIPT}")
 }
 
 /// The watcher's lock file for the current Rex server.
@@ -110,10 +110,11 @@ where
             let (source, streams, follow) = (source.clone(), streams.clone(), follow.clone());
             std::thread::spawn(move || follow(&source, &streams));
         }
-        let status = child.wait().context("running rex do")?;
+        let status = child.wait();
         // Where a stream doesn't end with this process, end it now.
         streams.kill_all();
         drop(held);
+        let status = status.context("running rex do")?;
         anyhow::ensure!(status.success(), "rex do ended: {status}");
         return Ok(());
     }
@@ -123,31 +124,123 @@ where
     Err(err).context("running rex do")
 }
 
+/// How long the watcher waits, as it stops, for streams being started.
+const STOP_WAIT: Duration = Duration::from_secs(2);
+
 /// The pids of the remote sources' `rex events` processes, to end when the
 /// watcher does. A listed pid is not yet reaped, so it is still that process.
 #[derive(Clone, Default)]
-struct Streams(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+struct Streams(Arc<(Mutex<StreamList>, Condvar)>);
+
+struct StreamList {
+    pids: Vec<u32>,
+    /// [`Starting`] guards held: by followers starting a stream, or
+    /// opening a case.
+    starting: usize,
+    /// Set once the watcher is stopping: no stream may start after that.
+    stopping: bool,
+    /// How long [`Streams::kill_all`] waits for streams being started.
+    stop_wait: Duration,
+}
+
+impl Default for StreamList {
+    fn default() -> Self {
+        Self {
+            pids: Vec::new(),
+            starting: 0,
+            stopping: false,
+            stop_wait: STOP_WAIT,
+        }
+    }
+}
+
+/// A follower's leave to start one stream or open one case, from
+/// [`Streams::start`]; [`Streams::kill_all`] waits while it is held. Hand a
+/// stream to [`Starting::started`]; dropped unused, it starts none.
+struct Starting<'a>(&'a Streams);
+
+impl Starting<'_> {
+    /// List the stream's unreaped process `pid`, or end it if the watcher
+    /// is stopping (`None` if it didn't start). Whether it was listed: if
+    /// not, the follower should reap it and stop.
+    fn started(self, pid: Option<u32>) -> bool {
+        let mut list = self.0.list();
+        let Some(pid) = pid else {
+            return false;
+        };
+        if list.stopping {
+            term(pid);
+            return false;
+        }
+        list.pids.push(pid);
+        true
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.0.list().starting -= 1;
+        self.0.0.1.notify_all();
+    }
+}
 
 impl Streams {
-    fn add(&self, pid: u32) {
-        if let Ok(mut pids) = self.0.lock() {
-            pids.push(pid);
+    /// The list, even if a follower panicked holding it: it stays whole.
+    fn list(&self) -> MutexGuard<'_, StreamList> {
+        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leave to start a stream, unless the watcher is stopping.
+    fn start(&self) -> Option<Starting<'_>> {
+        let mut list = self.list();
+        if list.stopping {
+            return None;
         }
+        list.starting += 1;
+        Some(Starting(self))
     }
 
     fn remove(&self, pid: u32) {
-        if let Ok(mut pids) = self.0.lock() {
-            pids.retain(|p| *p != pid);
-        }
+        self.list().pids.retain(|p| *p != pid);
     }
 
+    /// Whether the watcher is stopping, so followers should too.
+    fn stopping(&self) -> bool {
+        self.list().stopping
+    }
+
+    /// Wait up to `timeout` for the watcher to stop. Whether it did.
+    fn wait_stop(&self, timeout: Duration) -> bool {
+        let (list, _) = self
+            .0
+            .1
+            .wait_timeout_while(self.list(), timeout, |list| !list.stopping)
+            .unwrap_or_else(PoisonError::into_inner);
+        list.stopping
+    }
+
+    /// End every listed stream, and any being started, waiting up to
+    /// [`STOP_WAIT`] for those and for cases being opened; none may start
+    /// after this. A case whose open takes longer than [`STOP_WAIT`] can
+    /// still open after the watcher exits, and nothing withdraws it.
     fn kill_all(&self) {
-        if let Ok(pids) = self.0.lock() {
-            for pid in pids.iter().filter_map(|p| libc::pid_t::try_from(*p).ok()) {
-                // SAFETY: kill has no memory effects; the pid is our unreaped child.
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-            }
-        }
+        let mut list = self.list();
+        list.stopping = true;
+        list.pids.iter().copied().for_each(term);
+        self.0.1.notify_all();
+        let wait = list.stop_wait;
+        let _ = self
+            .0
+            .1
+            .wait_timeout_while(list, wait, |list| list.starting > 0);
+    }
+}
+
+/// Send SIGTERM to `pid`, an unreaped child of ours.
+fn term(pid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pid) {
+        // SAFETY: kill has no memory effects; the pid is our unreaped child.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
     }
 }
 
@@ -237,9 +330,17 @@ pub struct Notifier<'a> {
     /// How long a failed read waits before it is tried again, and how long
     /// a block found unlisted is taken to stay so.
     reread_after: Duration,
-    /// Blocks closed or found unlisted, until when their events are ignored
-    /// without listing the blocks again.
+    /// Blocks found unlisted, until when their events are ignored without
+    /// listing the blocks again.
     unlisted: HashMap<String, Instant>,
+    /// Blocks that closed, for as long as the listing still has them: a
+    /// stale listing doesn't bring them back.
+    closed: HashSet<String>,
+    /// After a listing failed, when the blocks may be listed again for a
+    /// block not known yet.
+    relist_at: Option<Instant>,
+    /// The watcher's streams: no case opens once it is stopping.
+    streams: Option<&'a Streams>,
 }
 
 impl<'a> Notifier<'a> {
@@ -251,6 +352,18 @@ impl<'a> Notifier<'a> {
             blocks: HashMap::new(),
             reread_after: Duration::from_secs(REREAD_SECS),
             unlisted: HashMap::new(),
+            closed: HashSet::new(),
+            relist_at: None,
+            streams: None,
+        }
+    }
+
+    /// Open no case once the watcher is stopping: one that opened then
+    /// might outlive the watcher, never to be withdrawn.
+    fn with_streams(self, streams: &'a Streams) -> Self {
+        Self {
+            streams: Some(streams),
+            ..self
         }
     }
 
@@ -258,9 +371,17 @@ impl<'a> Notifier<'a> {
     /// any not yet read, or with `all` (after a reconnect, when events may
     /// have been missed) of every one, settling each that was read.
     pub fn refresh(&mut self, all: bool) -> Result<()> {
-        let list = rex::list_blocks(self.rex, &self.source.session)?;
-        self.unlisted
-            .retain(|id, _| !list.iter().any(|b| &b.id == id));
+        let list = match rex::list_blocks(self.rex, &self.source.session) {
+            Ok(list) => list,
+            Err(err) => {
+                self.relist_at = Some(Instant::now() + self.reread_after);
+                return Err(err);
+            }
+        };
+        self.relist_at = None;
+        let listed = |id: &String| list.iter().any(|b| &b.id == id);
+        self.unlisted.retain(|id, _| !listed(id));
+        self.closed.retain(|id| listed(id));
         self.blocks.retain(|id, w| {
             let keep = list.iter().any(|b| &b.id == id);
             if !keep && let Some(case) = w.case.take() {
@@ -269,6 +390,9 @@ impl<'a> Notifier<'a> {
             keep
         });
         for info in list {
+            if self.closed.contains(&info.id) {
+                continue;
+            }
             let new = !self.blocks.contains_key(&info.id);
             let due = self.due(&info.id);
             self.blocks.entry(info.id.clone()).or_default().label = info.label;
@@ -324,61 +448,77 @@ impl<'a> Notifier<'a> {
             Event::BlockCreated(_) | Event::BlockChanged(_) => {
                 let _ = self.refresh(false);
             }
-            Event::BlockClosed(block) => {
-                if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
-                    self.cases.withdraw(&case);
-                }
-                self.mark_unlisted(block);
-            }
-            Event::Status { block, id, record } => {
-                // A block missed by the listing is listed and read now; one
-                // the listing doesn't have is left alone for a while.
-                if !self.blocks.contains_key(&block) {
-                    if self
-                        .unlisted
-                        .get(&block)
-                        .is_some_and(|until| Instant::now() < *until)
-                    {
-                        return;
-                    }
-                    let _ = self.refresh(false);
-                    if !self.blocks.contains_key(&block) {
-                        self.mark_unlisted(block);
-                        return;
-                    }
-                    if self.was_read(&block) {
-                        return;
-                    }
-                }
-                if self.reread(&block) {
-                    return;
-                }
-                if let Some(w) = self.blocks.get_mut(&block) {
-                    w.record(&id, record);
-                }
-                self.settle(&block);
-            }
-            Event::StatusRemoved { block, ids } => {
-                if self.reread(&block) {
-                    return;
-                }
-                if let Some(w) = self.blocks.get_mut(&block) {
-                    if ids.iter().any(String::is_empty) {
-                        w.root = None;
-                    }
-                    if ids.iter().any(|id| id == "meta") {
-                        w.worker = false;
-                    }
-                }
-                self.settle(&block);
-            }
+            Event::BlockClosed(block) => self.closed(block),
+            Event::Status { block, id, record } => self.status(block, &id, record),
+            Event::StatusRemoved { block, ids } => self.status_removed(&block, &ids),
             Event::ViewChanged | Event::SessionLabel(_) => {}
         }
     }
 
-    /// Read and settle every block whose wait after a failed read is over,
-    /// for when no event about it comes.
+    /// `block` closed: withdraw its case, and ignore its late events.
+    fn closed(&mut self, block: String) {
+        if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
+            self.cases.withdraw(&case);
+        }
+        self.closed.insert(block);
+    }
+
+    /// Record `id` set on `block`. A block missed by the listing is listed
+    /// and read now; one the listing doesn't have is left alone for a while,
+    /// and one that closed for good.
+    fn status(&mut self, block: String, id: &str, record: Record) {
+        if !self.blocks.contains_key(&block) {
+            let unlisted = self
+                .unlisted
+                .get(&block)
+                .is_some_and(|until| Instant::now() < *until);
+            // A failed listing says nothing about the block: it is listed
+            // again once the wait after the failure is over.
+            let waiting = self.relist_at.is_some_and(|at| Instant::now() < at);
+            if self.closed.contains(&block) || unlisted || waiting || self.refresh(false).is_err() {
+                return;
+            }
+            if !self.blocks.contains_key(&block) {
+                self.mark_unlisted(block);
+                return;
+            }
+            if self.was_read(&block) {
+                return;
+            }
+        }
+        if self.reread(&block) {
+            return;
+        }
+        if let Some(w) = self.blocks.get_mut(&block) {
+            w.record(id, record);
+        }
+        self.settle(&block);
+    }
+
+    /// Record `ids` removed from `block`: the root unsets its state, the
+    /// meta record its worker mark.
+    fn status_removed(&mut self, block: &str, ids: &[String]) {
+        if self.reread(block) {
+            return;
+        }
+        if let Some(w) = self.blocks.get_mut(block) {
+            if ids.iter().any(String::is_empty) {
+                w.root = None;
+            }
+            if ids.iter().any(|id| id == "meta") {
+                w.worker = false;
+            }
+        }
+        self.settle(block);
+    }
+
+    /// List the blocks again if the wait after a failed listing is over, and
+    /// read and settle every block whose wait after a failed read is over,
+    /// for when no event about them comes.
     pub fn reread_due(&mut self) {
+        if self.relist_at.is_some_and(|at| Instant::now() >= at) {
+            let _ = self.refresh(false);
+        }
         let due: Vec<String> = self
             .blocks
             .keys()
@@ -418,18 +558,32 @@ impl<'a> Notifier<'a> {
     /// or withdraw its case if it is no longer blocked.
     fn settle(&mut self, block: &str) {
         let name = self.source.name().to_owned();
-        let cases = self.cases;
+        let (cases, streams) = (self.cases, self.streams);
         let Some(w) = self.blocks.get_mut(block) else {
             return;
         };
         let blocked = w.worker && w.root.as_ref().is_some_and(|r| r.state == "blocked");
         match (&w.case, blocked) {
             (None, true) => {
+                // None once the watcher is stopping; it waits for this one,
+                // up to STOP_WAIT: an open slower than that is not withdrawn.
+                let busy = match streams.map(Streams::start) {
+                    Some(None) => return,
+                    busy => busy.flatten(),
+                };
                 let msg = w.root.as_ref().and_then(|r| r.msg.as_deref());
                 // A case that didn't open is tried again on the next change.
                 w.case = cases.open(&crate::source::qualify(&name, &w.label), msg);
+                // Stopped while it opened: take it back before letting go.
+                if streams.is_some_and(Streams::stopping)
+                    && let Some(case) = w.case.take()
+                {
+                    cases.withdraw(&case);
+                }
+                drop(busy);
             }
             (Some(case), false) => {
+                // Holds no guard: kill_all doesn't wait for a withdraw.
                 cases.withdraw(case);
                 w.case = None;
             }
@@ -438,20 +592,39 @@ impl<'a> Notifier<'a> {
     }
 }
 
-/// Follow one remote source for good, reconnecting every [`RETRY_SECS`]
-/// when its stream ends or can't start.
+/// Follow one remote source until the watcher stops, reconnecting every
+/// [`RETRY_SECS`] when its stream ends or can't start.
 fn follow_remote(source: &Source, streams: &Streams) {
-    let cli = source.cli();
-    let cases = CasesCli::default();
-    let mut notifier = Notifier::new(source.clone(), &cli, &cases);
-    loop {
+    let (cli, cases) = (source.cli(), CasesCli::default());
+    let notifier = Notifier::new(source.clone(), &cli, &cases).with_streams(streams);
+    let retry = Duration::from_secs(RETRY_SECS);
+    follow_remote_with(streams, &cli, notifier, retry);
+}
+
+/// [`follow_remote`], streaming the notifier's source through `cli` into
+/// `notifier`, and reconnecting every `retry`.
+fn follow_remote_with(streams: &Streams, cli: &rex::Cli, mut notifier: Notifier, retry: Duration) {
+    let session = notifier.source.session.clone();
+    while let Some(starting) = streams.start() {
         let (tx, rx) = mpsc::channel();
-        if let Ok(mut child) = events::spawn(&cli, &source.session, tx, |e| e) {
-            streams.add(child.id());
-            if notifier.refresh(true).is_ok() {
+        let spawned = events::spawn(cli, &session, tx, |e| e);
+        let listed = starting.started(spawned.as_ref().ok().map(std::process::Child::id));
+        if let Ok(mut child) = spawned {
+            if !listed {
+                // The watcher stopped while this stream started.
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            // No case opens once the watcher is stopping.
+            if !streams.stopping() && notifier.refresh(true).is_ok() {
                 // A quiet stream still retries the blocks whose read failed.
                 loop {
-                    match rx.recv_timeout(notifier.reread_after()) {
+                    let next = rx.recv_timeout(notifier.reread_after());
+                    if streams.stopping() {
+                        break;
+                    }
+                    match next {
                         Ok(Some(event)) => notifier.apply(event),
                         Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -465,7 +638,9 @@ fn follow_remote(source: &Source, streams: &Streams) {
             streams.remove(child.id());
             let _ = child.wait();
         }
-        std::thread::sleep(Duration::from_secs(RETRY_SECS));
+        if streams.wait_stop(retry) {
+            return;
+        }
     }
 }
 
@@ -642,8 +817,8 @@ mod tests {
         let sleep = || Command::new("sleep").arg("30").spawn().unwrap();
         let (mut kept, mut gone) = (sleep(), sleep());
         let streams = Streams::default();
-        streams.add(kept.id());
-        streams.add(gone.id());
+        add(&streams, kept.id());
+        add(&streams, gone.id());
         streams.remove(gone.id());
         streams.kill_all();
         assert_eq!(kept.wait().unwrap().signal(), Some(libc::SIGTERM));
@@ -651,6 +826,290 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         gone.kill().unwrap();
         assert_eq!(gone.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    /// List `pid` as a follower would: start, then started.
+    fn add(streams: &Streams, pid: u32) -> bool {
+        streams.start().unwrap().started(Some(pid))
+    }
+
+    /// Wait up to 10 s for `cond` on the stream list.
+    fn until(streams: &Streams, cond: impl Fn(&StreamList) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !cond(&streams.list()) {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_stream_being_started_as_the_watcher_stops_is_ended() {
+        use std::os::unix::process::ExitStatusExt;
+        let streams = Streams::default();
+        // Long enough that only the follower ends kill_all's wait.
+        streams.list().stop_wait = Duration::from_secs(600);
+        // A follower is starting its stream as `rex do` ends.
+        let starting = streams.start().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let stopper = streams.clone();
+        std::thread::spawn(move || {
+            stopper.kill_all();
+            let _ = done_tx.send(());
+        });
+        until(&streams, |list| list.stopping);
+        // kill_all waits for it.
+        assert!(done_rx.try_recv().is_err());
+        let mut late = Command::new("sleep").arg("5").spawn().unwrap();
+        assert!(!starting.started(Some(late.id())));
+        assert_eq!(late.wait().unwrap().signal(), Some(libc::SIGTERM));
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // And no stream starts after.
+        assert!(streams.start().is_none());
+    }
+
+    #[test]
+    fn a_follower_that_gives_up_starting_does_not_hold_up_the_stop() {
+        let streams = Streams::default();
+        streams.list().stop_wait = Duration::from_secs(600);
+        drop(streams.start().unwrap());
+        // Returns at once: nothing is being started.
+        streams.kill_all();
+        assert_eq!(streams.list().starting, 0);
+    }
+
+    #[test]
+    fn streams_still_end_after_a_follower_panicked_holding_the_list() {
+        use std::os::unix::process::ExitStatusExt;
+        let streams = Streams::default();
+        let holder = streams.clone();
+        let _ = std::thread::spawn(move || {
+            let _list = holder.list();
+            panic!("a follower panics");
+        })
+        .join();
+        assert!(streams.0.0.is_poisoned());
+        let mut stream = Command::new("sleep").arg("5").spawn().unwrap();
+        assert!(add(&streams, stream.id()));
+        streams.kill_all();
+        assert_eq!(stream.wait().unwrap().signal(), Some(libc::SIGTERM));
+    }
+
+    /// The followers' reconnect interval in tests.
+    const RETRY: Duration = Duration::from_secs(RETRY_SECS);
+
+    /// A fake `rex` in `dir` running `body` (a `case "$1"` body).
+    fn rex_script(dir: &Path, body: &str) -> crate::rex::Cli {
+        let bin = dir.join("rex");
+        sh_script(&bin, &format!("case \"$1\" in\n{body}\nesac"));
+        crate::rex::Cli::with_bin(bin)
+    }
+
+    /// Stops the watcher's streams when dropped, so a failed test leaves
+    /// no follower or stream running.
+    struct StopOnDrop(Streams);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.kill_all();
+        }
+    }
+
+    /// [`Cases`] that reports each call on a channel, for a follower on
+    /// another thread.
+    struct SentCases(mpsc::Sender<String>);
+
+    impl Cases for SentCases {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+            let _ = self
+                .0
+                .send(format!("open {worker}: {}", msg.unwrap_or_default()));
+            Some("case-1".into())
+        }
+
+        fn withdraw(&self, id: &str) {
+            let _ = self.0.send(format!("withdraw {id}"));
+        }
+    }
+
+    /// Run a follower of `away()` through `cli` on its own thread, its
+    /// cases on the returned channel, and a message on the other when it
+    /// returns.
+    fn follower(
+        streams: &Streams,
+        cli: crate::rex::Cli,
+        retry: Duration,
+        reread_after: Duration,
+    ) -> (mpsc::Receiver<String>, mpsc::Receiver<()>) {
+        let (cases_tx, cases_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let streams = streams.clone();
+        std::thread::spawn(move || {
+            let cases = SentCases(cases_tx);
+            let mut notifier = Notifier::new(away(), &cli, &cases).with_streams(&streams);
+            notifier.reread_after = reread_after;
+            follow_remote_with(&streams, &cli, notifier, retry);
+            let _ = done_tx.send(());
+        });
+        (cases_rx, done_rx)
+    }
+
+    /// The lines `rex events` was run, as the fake records them in `dir`.
+    fn runs(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("events")).map_or(0, |s| s.lines().count())
+    }
+
+    #[test]
+    fn a_follower_opens_a_case_from_its_stream() {
+        let dir = lock::temp_dir("watch-follower-case");
+        lock::make_dir(&dir).unwrap();
+        let event = r#"{"type":"session_event","payload":{"session_id":"session:away","event":{"type":"block_event","payload":{"block_id":"block:w","name":"program_status_changed","payload":{"id":"","record":{"app":"claude-code","state":"blocked","msg":"Allow push?"}}}}}}"#;
+        let cli = rex_script(
+            &dir,
+            &format!(
+                r#"  events) echo '{event}'; exec sleep 30 ;;
+  api) echo '{{"blocks":[{{"block_id":"block:w","label":"docs","placement":"detached"}}]}}' ;;
+  block) echo '{{"records":[{{"id":"meta","app":"rexlead","state":"idle","msg":"{{}}"}},{{"app":"claude-code","state":"working"}}]}}' ;;"#
+            ),
+        );
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (cases, done) = follower(&streams, cli, RETRY, RETRY);
+        let got = cases.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(got, "open bert/docs: Allow push?");
+        streams.kill_all();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn a_follower_reconnects_when_its_stream_ends_or_the_listing_fails() {
+        let dir = lock::temp_dir("watch-follower-retry");
+        lock::make_dir(&dir).unwrap();
+        // The first stream ends at once; the second listing fails; the
+        // third connection stays up. Each command counts its own runs. A
+        // listing waits until its connection's stream has counted itself:
+        // the follower kills the stream once the listing fails, which could
+        // otherwise be before the stream ran at all.
+        let cli = rex_script(
+            &dir,
+            &format!(
+                r#"  events) echo run >> "{dir}/events"
+    [ "$(wc -l < "{dir}/events")" -ge 2 ] && exec sleep 30 ;;
+  api) echo run >> "{dir}/lists"
+    n=$(wc -l < "{dir}/lists"); i=0
+    while [ "$(cat "{dir}/events" 2>/dev/null | wc -l)" -lt "$n" ] && [ "$i" -lt 1000 ]; do
+      sleep 0.01; i=$((i + 1))
+    done
+    [ "$i" -lt 1000 ] || : > "{dir}/gave-up"
+    [ "$n" -eq 2 ] && exit 1; echo '{{"blocks":[]}}' ;;"#,
+                dir = dir.display()
+            ),
+        );
+        let lists = || std::fs::read_to_string(dir.join("lists")).map_or(0, |s| s.lines().count());
+        let gave_up = || dir.join("gave-up").exists();
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (_cases, done) = follower(&streams, cli, Duration::from_millis(10), RETRY);
+        until(&streams, |list| {
+            assert!(
+                !gave_up(),
+                "a listing gave up waiting for its stream to run"
+            );
+            list.pids.len() == 1 && lists() >= 3 && runs(&dir) >= 3
+        });
+        streams.kill_all();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((runs(&dir), lists()), (3, 3));
+    }
+
+    #[test]
+    fn a_quiet_follower_retries_a_failed_read() {
+        let dir = lock::temp_dir("watch-follower-quiet");
+        lock::make_dir(&dir).unwrap();
+        // The first read of block:w fails; later ones say it is blocked.
+        let cli = rex_script(
+            &dir,
+            &format!(
+                r#"  events) exec sleep 30 ;;
+  api) echo '{{"blocks":[{{"block_id":"block:w","label":"docs","placement":"detached"}}]}}' ;;
+  block) [ -e "{dir}/read" ] || {{ : > "{dir}/read"; exit 1; }}
+    echo '{{"records":[{{"id":"meta","app":"rexlead","state":"idle","msg":"{{}}"}},{{"app":"claude-code","state":"blocked","msg":"Allow push?"}}]}}' ;;"#,
+                dir = dir.display()
+            ),
+        );
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (cases, done) = follower(&streams, cli, RETRY, Duration::from_millis(10));
+        // No event comes: the wait for one times out and the read is retried.
+        let got = cases.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(got, "open bert/docs: Allow push?");
+        streams.kill_all();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn a_follower_whose_stream_cannot_start_returns_when_the_watcher_stops() {
+        let dir = lock::temp_dir("watch-follower-nobin");
+        let cli = crate::rex::Cli::with_bin(dir.join("missing"));
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (_cases, done) = follower(&streams, cli, Duration::from_millis(10), RETRY);
+        // Time to fail a few starts; what follows holds either way.
+        std::thread::sleep(Duration::from_millis(100));
+        streams.kill_all();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    /// A fake `rex` in `dir`: `events` notes it ran and streams nothing
+    /// until ended; `api` lists no blocks.
+    fn fake_rex(dir: &Path) -> crate::rex::Cli {
+        let bin = dir.join("rex");
+        sh_script(
+            &bin,
+            &format!(
+                r#"case "$1" in
+  events) : > "{dir}/events"; exec sleep 30 ;;
+  api) echo '{{"blocks":[]}}' ;;
+esac"#,
+                dir = dir.display()
+            ),
+        );
+        crate::rex::Cli::with_bin(bin)
+    }
+
+    #[test]
+    fn a_follower_ends_its_stream_and_returns_when_the_watcher_stops() {
+        let dir = lock::temp_dir("watch-follower-stops");
+        lock::make_dir(&dir).unwrap();
+        let cli = fake_rex(&dir);
+        let streams = Streams::default();
+        let (done_tx, done_rx) = mpsc::channel();
+        let follower = streams.clone();
+        std::thread::spawn(move || {
+            let cases = FakeCases::default();
+            let notifier = Notifier::new(away(), &cli, &cases).with_streams(&follower);
+            follow_remote_with(&follower, &cli, notifier, RETRY);
+            let _ = done_tx.send(());
+        });
+        until(&streams, |list| list.pids.len() == 1);
+        streams.kill_all();
+        // It ends the stream and returns, without waiting out its retry.
+        done_rx
+            .recv_timeout(Duration::from_secs(RETRY_SECS))
+            .unwrap();
+        assert!(streams.list().pids.is_empty());
+    }
+
+    #[test]
+    fn a_follower_started_after_the_watcher_stops_starts_no_stream() {
+        let dir = lock::temp_dir("watch-follower-late");
+        lock::make_dir(&dir).unwrap();
+        let cli = fake_rex(&dir);
+        let streams = Streams::default();
+        streams.kill_all();
+        let cases = FakeCases::default();
+        let notifier = Notifier::new(away(), &cli, &cases).with_streams(&streams);
+        follow_remote_with(&streams, &cli, notifier, RETRY);
+        assert!(!dir.join("events").exists());
     }
 
     /// An executable `sh` script at `path`. Written by a child process, so no
@@ -668,18 +1127,6 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok, "writing {}", path.display());
-    }
-
-    /// Whether `lock` can be taken within a few seconds. A process spawned
-    /// by another test while the lock fd was inheritable may hold it briefly.
-    fn freed(lock: &Path) -> bool {
-        (0..500).any(|_| {
-            let free = Lock::try_acquire(lock).unwrap().is_some();
-            if !free {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            free
-        })
     }
 
     /// A follower that reports each source it is started for.
@@ -703,7 +1150,7 @@ mod tests {
         );
         // No remote is followed without `rex do`.
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
-        assert!(freed(&path));
+        assert!(lock::freed(&path));
     }
 
     #[test]
@@ -720,7 +1167,7 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(10)).unwrap(),
             "bert:session:away"
         );
-        assert!(freed(&path));
+        assert!(lock::freed(&path));
     }
 
     #[test]
@@ -752,7 +1199,7 @@ mod tests {
         let follow = move |source: &Source, streams: &Streams| {
             let held = Lock::try_acquire(&lock).unwrap().is_none();
             let mut stream = Command::new("sleep").arg("30").spawn().unwrap();
-            streams.add(stream.id());
+            add(streams, stream.id());
             std::fs::write(d.join(source.name()), "").unwrap();
             let signal = stream.wait().unwrap().signal();
             let _ = tx.send((source.name().to_owned(), held, signal));
@@ -770,7 +1217,7 @@ mod tests {
                 ("h2".to_owned(), true, Some(libc::SIGTERM)),
             ]
         );
-        assert!(freed(&path));
+        assert!(lock::freed(&path));
     }
 
     #[test]
@@ -803,7 +1250,7 @@ mod tests {
         let args = ["--source".to_owned(), "bert:session:away".to_owned()];
         assert!(start(&exe, &args, &path).unwrap());
         // The probe is let go: the new watcher takes the lock itself.
-        assert!(freed(&path));
+        assert!(lock::freed(&path));
         let got = (0..1000)
             .find_map(|_| {
                 std::fs::read_to_string(&out).ok().or_else(|| {
@@ -1084,6 +1531,65 @@ exit {code}"#,
     }
 
     #[test]
+    fn a_failed_listing_is_tried_again_with_no_further_event() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
+        n.refresh(true).unwrap();
+        rex.fail("session.list_blocks");
+        n.apply(root("block:w", "blocked"));
+        rex.heal();
+        blocked_worker(&rex, "docs");
+        // The worker sends nothing more; the quiet stream's retry lists it.
+        n.reread_due();
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+        // Once listed, there is nothing left to retry.
+        n.reread_due();
+        assert_eq!(rex.params("session.list_blocks").len(), 3);
+    }
+
+    #[test]
+    fn a_failed_listing_waits_before_listing_again() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        rex.fail("session.list_blocks");
+        for _ in 0..3 {
+            n.apply(root("block:w", "blocked"));
+        }
+        n.reread_due();
+        // One failed attempt; the rest wait out REREAD_SECS.
+        assert_eq!(rex.params("session.list_blocks").len(), 2);
+    }
+
+    #[test]
+    fn a_stale_listing_does_not_revive_a_closed_block() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(Event::BlockClosed("block:w".into()));
+        // The server still lists block:w for a moment after it closed.
+        n.apply(Event::BlockChanged("block:x".into()));
+        n.apply(root("block:w", "blocked"));
+        n.refresh(true).unwrap();
+        assert_eq!(
+            *cases.log.borrow(),
+            ["open bert/docs: Allow push?", "withdraw case-1"]
+        );
+        // Once the listing drops it, it is forgotten.
+        rex.on("session.list_blocks", serde_json::json!({"blocks": []}));
+        n.refresh(true).unwrap();
+        assert!(n.closed.is_empty());
+    }
+
+    #[test]
     fn a_status_on_an_unlisted_block_is_ignored() {
         use crate::rex::fake::Fake;
         use serde_json::json;
@@ -1204,6 +1710,76 @@ exit {code}"#,
         n.apply(root("block:x", "blocked"));
         assert_eq!(lists(), 3);
         assert!(cases.log.borrow().is_empty());
+    }
+
+    /// Two blocked workers, `block:a` and `block:b`, on a fake server.
+    fn two_blocked_workers(rex: &crate::rex::fake::Fake) {
+        use serde_json::json;
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [
+                {"block_id": "block:a", "label": "a", "placement": "detached"},
+                {"block_id": "block:b", "label": "b", "placement": "detached"},
+            ]}),
+        );
+        let blocked = json!({"records": [
+            {"id": "meta", "app": "rexlead", "state": "idle", "msg": "{}"},
+            {"app": "claude-code", "state": "blocked", "msg": "Allow push?"},
+        ]});
+        rex.on("block:a program_status", blocked.clone());
+        rex.on("block:b program_status", blocked);
+    }
+
+    #[test]
+    fn no_case_opens_once_the_watcher_is_stopping() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        two_blocked_workers(&rex);
+        let streams = Streams::default();
+        streams.kill_all();
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases).with_streams(&streams);
+        n.refresh(true).unwrap();
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    /// [`FakeCases`] where the watcher stops while the first case opens.
+    struct StopDuringOpen<'a> {
+        cases: FakeCases,
+        streams: &'a Streams,
+    }
+
+    impl Cases for StopDuringOpen<'_> {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+            // kill_all would wait for this open: it is still held.
+            assert_eq!(self.streams.list().starting, 1);
+            self.streams.list().stopping = true;
+            self.cases.open(worker, msg)
+        }
+
+        fn withdraw(&self, id: &str) {
+            self.cases.withdraw(id);
+        }
+    }
+
+    #[test]
+    fn a_case_that_opens_as_the_watcher_stops_is_withdrawn() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        two_blocked_workers(&rex);
+        let streams = Streams::default();
+        let cases = StopDuringOpen {
+            cases: FakeCases::default(),
+            streams: &streams,
+        };
+        let mut n = Notifier::new(away(), &rex, &cases).with_streams(&streams);
+        n.refresh(true).unwrap();
+        // Withdrawn before kill_all could return, and block:b never opens.
+        assert_eq!(
+            *cases.cases.log.borrow(),
+            ["open bert/a: Allow push?", "withdraw case-1"]
+        );
+        assert_eq!(streams.list().starting, 0);
     }
 
     #[test]
@@ -1338,6 +1914,35 @@ exit {code}"#,
             (
                 status("program_status_removed", r#"{"ids":["a",null]}"#),
                 "ignore",
+            ),
+            // A null id is the root; ids that aren't strings name nothing.
+            (
+                status(
+                    "program_status_changed",
+                    r#"{"id":null,"record":{"state":"blocked"}}"#,
+                ),
+                "float",
+            ),
+            (status("program_status_removed", r#"{"id":null}"#), "sink"),
+            (
+                status(
+                    "program_status_changed",
+                    r#"{"id":5,"record":{"state":"blocked"}}"#,
+                ),
+                "ignore",
+            ),
+            (
+                status("program_status_changed", r#"{"id":5,"record":null}"#),
+                "ignore",
+            ),
+            (status("program_status_removed", r#"{"id":5}"#), "ignore"),
+            (
+                status("program_status_removed", r#"{"ids":["a",3]}"#),
+                "ignore",
+            ),
+            (
+                status("program_status_removed", r#"{"id":5,"ids":[""]}"#),
+                "sink",
             ),
         ];
         captured

@@ -3,7 +3,9 @@
 //!
 //! Status changes arrive complete in the event stream, so they need no calls.
 //! Only structural events (a block created, the view changed) cost one
-//! `session.list_blocks`, plus one `program_status` per block not seen before.
+//! `session.list_blocks`, plus one `program_status` per block whose records
+//! haven't been read yet. A block whose `program_status` failed is asked
+//! again on a listing at least [`REFETCH_SECS`] later.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -13,6 +15,9 @@ use serde_json::Value;
 use crate::events::Event;
 use crate::rex::{self, Rex};
 
+/// How long a block whose `program_status` failed waits before it is asked
+/// again, so one that always fails doesn't cost a call on every listing.
+const REFETCH_SECS: u64 = 30;
 /// How long a roster that has never had a worker waits before giving up.
 /// `open` runs right after the first `spawn`, before its meta record lands.
 pub const STARTUP_GRACE_SECS: u64 = 30;
@@ -83,31 +88,40 @@ pub fn strip_cwd(msg: &str, cwd: &str) -> String {
         Some(r) => ("Running ", r),
         None => ("", msg),
     };
-    let rest = rest
-        .strip_prefix("cd ")
-        .and_then(|r| r.strip_prefix(cwd))
-        .and_then(|r| r.strip_prefix(" && ").or_else(|| r.strip_prefix("; ")))
-        .map_or(rest, str::trim_start);
-    let path_char = |c: char| c.is_alphanumeric() || "_-.~".contains(c);
     let mut out = String::with_capacity(msg.len());
     out.push_str(lead);
+    push_dotted(&mut out, drop_cd(rest, cwd), cwd);
+    out
+}
+
+/// `s` without a leading `cd <cwd> && ` or `cd <cwd>; `.
+fn drop_cd<'a>(s: &'a str, cwd: &str) -> &'a str {
+    s.strip_prefix("cd ")
+        .and_then(|r| r.strip_prefix(cwd))
+        .and_then(|r| r.strip_prefix(" && ").or_else(|| r.strip_prefix("; ")))
+        .map_or(s, str::trim_start)
+}
+
+/// Push `s` onto `out` with `cwd` written `.` where it is a whole path: no
+/// path character or `/` before it and no path character after. Matches are
+/// found left to right without overlapping, so a whole-path `cwd` that
+/// overlaps an earlier rejected match is left as it is.
+fn push_dotted(out: &mut String, s: &str, cwd: &str) {
+    let path_char = |c: char| c.is_alphanumeric() || "_-.~".contains(c);
     let mut last = 0;
-    for (i, _) in rest.match_indices(cwd) {
+    // The matches don't overlap, so each starts at or after `last`.
+    for (i, _) in s.match_indices(cwd) {
         let end = i + cwd.len();
-        let before = rest[..i].chars().next_back();
-        let after = rest[end..].chars().next();
-        if i < last || before.is_some_and(|c| path_char(c) || c == '/') {
+        let before = s[..i].chars().next_back();
+        let after = s[end..].chars().next();
+        if before.is_some_and(|c| path_char(c) || c == '/') || after.is_some_and(path_char) {
             continue;
         }
-        if after.is_some_and(path_char) {
-            continue;
-        }
-        out.push_str(&rest[last..i]);
+        out.push_str(&s[last..i]);
         out.push('.');
         last = end;
     }
-    out.push_str(&rest[last..]);
-    out
+    out.push_str(&s[last..]);
 }
 
 #[derive(Debug, Clone, Default)]
@@ -119,8 +133,13 @@ struct Block {
     since: Option<u64>,
     /// When a `block_created` event announced it, in Unix seconds.
     created: Option<u64>,
-    /// Whether its records have been fetched (or it was seen before the roster started).
+    /// Whether its records have been fetched.
     fetched: bool,
+    /// When a block whose fetch failed may be fetched again, in Unix seconds.
+    refetch_at: u64,
+    /// Whether a resync failed to fetch its records, so those it has may be
+    /// stale: the next fetch replaces them, as a resync would.
+    stale: bool,
 }
 
 impl Block {
@@ -173,6 +192,44 @@ impl Block {
             b.records.insert(id, record);
         });
     }
+
+    /// Take `records` from a `program_status` answer. With `all` they
+    /// replace the block's own: those missing are removed and changed ones
+    /// set. Without, only records the block hasn't got are set, as an event
+    /// may already have brought a newer one.
+    fn load_records(&mut self, records: Vec<(String, Record)>, now: u64, all: bool) {
+        if all {
+            let gone: Vec<String> = self
+                .records
+                .keys()
+                .filter(|k| !records.iter().any(|(rid, _)| rid == *k))
+                .cloned()
+                .collect();
+            for rid in gone {
+                self.remove_record(&rid, now);
+            }
+        }
+        for (rid, record) in records {
+            if (all && self.records.get(&rid) != Some(&record)) || !self.records.contains_key(&rid)
+            {
+                self.set_record(rid, record, now);
+            }
+        }
+    }
+}
+
+/// The records in a `program_status` answer, with their ids. Entries
+/// without a state aren't records.
+fn status_records(status: &Value) -> Vec<(String, Record)> {
+    status["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let rid = r["id"].as_str().unwrap_or_default().to_owned();
+            Some((rid, Record::from_json(r)?))
+        })
+        .collect()
 }
 
 /// One line of the roster.
@@ -303,6 +360,35 @@ impl Model {
 
     fn list(&mut self, rex: &dyn Rex, session: &str, now: u64, all: bool) -> Result<()> {
         let list = rex::list_blocks(rex, session)?;
+        for id in self.take_listing(list, now, all) {
+            let status = rex.block_call(session, &id, "program_status");
+            let block = self
+                .blocks
+                .get_mut(&id)
+                .expect("take_listing keeps what it returns");
+            // A block that closes between the two calls just has no records;
+            // one whose call failed otherwise is tried again next time.
+            let Ok(status) = status else {
+                block.fetched = false;
+                block.stale |= all;
+                block.refetch_at = now + REFETCH_SECS;
+                continue;
+            };
+            let replace = all || block.stale;
+            block.fetched = true;
+            block.stale = false;
+            block.load_records(status_records(&status), now, replace);
+        }
+        self.listed = true;
+        self.note_workers();
+        Ok(())
+    }
+
+    /// Bring `blocks` in line with a listing: drop those it doesn't name,
+    /// add new ones, and update labels and placement. Returns the blocks
+    /// whose records to fetch: those not fetched yet whose retry is due, or
+    /// with `all` every one. Each is in `blocks` when this returns.
+    fn take_listing(&mut self, list: Vec<rex::BlockInfo>, now: u64, all: bool) -> Vec<String> {
         let mut fresh = Vec::new();
         self.blocks.retain(|id, _| list.iter().any(|b| &b.id == id));
         for info in list {
@@ -317,52 +403,13 @@ impl Model {
             if !known && self.listed {
                 block.created.get_or_insert(now);
             }
-            if !block.fetched || all {
-                block.fetched = true;
+            if all || (!block.fetched && now >= block.refetch_at) {
                 fresh.push(info.id.clone());
             }
             block.label = info.label;
             block.placed = info.placed;
         }
-        for id in fresh {
-            // A block that closes between the two calls just has no records.
-            let Ok(status) = rex.block_call(session, &id, "program_status") else {
-                continue;
-            };
-            let block = self.blocks.get_mut(&id).expect("inserted above");
-            let records: Vec<(String, Record)> = status["records"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| {
-                    let rid = r["id"].as_str().unwrap_or_default().to_owned();
-                    Some((rid, Record::from_json(r)?))
-                })
-                .collect();
-            if all {
-                let gone: Vec<String> = block
-                    .records
-                    .keys()
-                    .filter(|k| !records.iter().any(|(rid, _)| rid == *k))
-                    .cloned()
-                    .collect();
-                for rid in gone {
-                    block.remove_record(&rid, now);
-                }
-            }
-            for (rid, record) in records {
-                // Unless resyncing, an event may already have brought a
-                // newer record.
-                if (all && block.records.get(&rid) != Some(&record))
-                    || !block.records.contains_key(&rid)
-                {
-                    block.set_record(rid, record, now);
-                }
-            }
-        }
-        self.listed = true;
-        self.note_workers();
-        Ok(())
+        fresh
     }
 
     fn note_workers(&mut self) {
@@ -466,18 +513,44 @@ impl Model {
 
 /// Parse an RFC 3339 UTC time such as `2026-11-01T11:05:52.28996Z` into Unix seconds.
 pub fn parse_utc(s: &str) -> Option<u64> {
-    let s = s
-        .strip_suffix(['Z', 'z'])
+    let (date, time) = strip_utc(s)?.split_once(['T', 't'])?;
+    let (y, m, d) = parse_date(date)?;
+    let secs = parse_time(time)?;
+    u64::try_from(days_from_civil(y, m, d) * 86_400 + secs).ok()
+}
+
+/// `s` without its UTC designator: `Z`, `+00:00` or `-00:00`.
+fn strip_utc(s: &str) -> Option<&str> {
+    s.strip_suffix(['Z', 'z'])
         .or_else(|| s.strip_suffix("+00:00"))
-        .or_else(|| s.strip_suffix("-00:00"))?;
-    let (date, time) = s.split_once(['T', 't'])?;
-    let mut d = date.splitn(3, '-');
+        .or_else(|| s.strip_suffix("-00:00"))
+}
+
+/// `YYYY-MM-DD` as year, month and day, if it is a real date.
+fn parse_date(s: &str) -> Option<(i64, i64, i64)> {
+    let mut d = s.splitn(3, '-');
     let (y, m, day) = (
         digits(d.next()?, 4)?,
         digits(d.next()?, 2)?,
         digits(d.next()?, 2)?,
     );
-    let (time, frac) = time.split_once('.').unwrap_or((time, "0"));
+    ((1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&day)).then_some((y, m, day))
+}
+
+/// The number of days in month `m` of year `y`.
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// `HH:MM:SS` with an optional fraction, as whole seconds into the day.
+/// `23:59:60` is a leap second; no other second is past 59.
+fn parse_time(s: &str) -> Option<i64> {
+    let (time, frac) = s.split_once('.').unwrap_or((s, "0"));
     if !is_digits(frac) {
         return None;
     }
@@ -487,29 +560,19 @@ pub fn parse_utc(s: &str) -> Option<u64> {
         digits(t.next()?, 2)?,
         digits(t.next()?, 2)?,
     );
-    let month_days = match m {
-        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    if !(1..=12).contains(&m)
-        || !(1..=month_days).contains(&day)
-        || hh > 23
-        || mm > 59
-        || ss > 59 && !(ss == 60 && hh == 23 && mm == 59)
-    {
-        return None;
-    }
-    // Howard Hinnant's days_from_civil.
+    let leap = ss == 60 && hh == 23 && mm == 59;
+    (hh <= 23 && mm <= 59 && (ss <= 59 || leap)).then_some(hh * 3600 + mm * 60 + ss)
+}
+
+/// Days from 1970-01-01 to a date: Howard Hinnant's `days_from_civil`.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+    era * 146_097 + doe - 719_468
 }
 
 /// Whether `s` is one or more ASCII digits.
@@ -661,6 +724,9 @@ mod tests {
         assert_eq!(parse_utc("2026-11-01t11:05:52.28996z"), Some(T0));
         assert_eq!(parse_utc("2026-11-01T11:05:52.28996-00:00"), Some(T0));
         assert_eq!(parse_utc("2000-02-29T00:00:00Z"), Some(951_782_400));
+        // A century year is a leap year only when it divides by 400.
+        assert_eq!(parse_utc("2100-02-29T00:00:00Z"), None);
+        assert_eq!(parse_utc("2100-03-01T00:00:00Z"), Some(4_107_542_400));
         assert_eq!(parse_utc("1999-12-31T23:59:59Z"), Some(946_684_799));
         assert_eq!(parse_utc("2000-01-01T00:00:00Z"), Some(946_684_800));
         // Before the epoch doesn't fit in u64.
@@ -870,6 +936,154 @@ mod tests {
         assert!(!m.should_exit(1));
         m.apply(Event::BlockClosed("block:b".into()), 2);
         assert!(m.should_exit(2));
+    }
+
+    /// A `session.list_blocks` answer listing `ids`, all detached.
+    fn listing(ids: &[&str]) -> serde_json::Value {
+        let blocks: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"block_id": id, "label": id, "placement": "detached"}))
+            .collect();
+        json!({ "blocks": blocks })
+    }
+
+    #[test]
+    fn only_blocks_new_since_an_earlier_listing_get_the_startup_grace() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        // The first listing finds blocks that were already there.
+        assert_eq!(m.blocks["block:a"].created, None);
+        rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
+        m.refresh(&rex, "s", 20).unwrap();
+        assert_eq!(m.blocks["block:a"].created, None);
+        assert_eq!(m.blocks["block:b"].created, Some(20));
+    }
+
+    #[test]
+    fn resync_drops_records_that_are_gone_and_keeps_the_rest() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let root = json!({"state": "working", "app": "claude-code"});
+        let meta = json!({"id": "meta", "state": "idle", "app": "rexlead", "msg": format!("{{\"lead\":\"{LEAD}\"}}")});
+        let sub = json!({"id": "sub", "state": "working", "app": "claude-code"});
+        rex.on(
+            "block:a program_status",
+            json!({"records": [root, meta, sub]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        let ids = |m: &Model| {
+            let mut ids: Vec<_> = m.blocks["block:a"].records.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&m), ["", "meta", "sub"]);
+        let since = m.blocks["block:a"].since;
+        rex.on("block:a program_status", json!({"records": [root, meta]}));
+        m.resync(&rex, "s", 20).unwrap();
+        assert_eq!(ids(&m), ["", "meta"]);
+        // Records that didn't change keep the worker's age.
+        assert_eq!(m.blocks["block:a"].since, since);
+        assert_eq!(since, Some(10));
+    }
+
+    #[test]
+    fn refresh_keeps_a_record_an_event_brought_but_resync_replaces_it() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"state": "idle", "app": "claude-code"}]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        // The event arrives before the listing that first fetches the block.
+        m.apply(
+            Event::Status {
+                block: "block:a".into(),
+                id: String::new(),
+                record: Record::from_json(&json!({"state": "working", "app": "claude-code"}))
+                    .unwrap(),
+            },
+            5,
+        );
+        m.refresh(&rex, "s", 10).unwrap();
+        assert_eq!(m.blocks["block:a"].records[""].state, "working");
+        m.resync(&rex, "s", 20).unwrap();
+        assert_eq!(m.blocks["block:a"].records[""].state, "idle");
+    }
+
+    #[test]
+    fn listing_skips_status_it_cannot_read() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
+        rex.fail("block:a program_status");
+        // A record without a state isn't one.
+        rex.on(
+            "block:b program_status",
+            json!({"records": [{"id": "x", "app": "claude-code"}, {"state": "idle"}]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        assert!(m.blocks["block:a"].records.is_empty());
+        let ids: Vec<_> = m.blocks["block:b"].records.keys().cloned().collect();
+        assert_eq!(ids, [""]);
+        assert!(m.listed());
+    }
+
+    #[test]
+    fn a_failed_status_call_is_tried_again_after_a_while() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.fail("block:a program_status");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        assert!(m.blocks["block:a"].records.is_empty());
+        rex.heal();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"state": "working", "app": "claude-code"}]}),
+        );
+        // Not straight away: a block that always fails mustn't cost a call
+        // on every refresh.
+        let calls = rex.methods().len();
+        m.refresh(&rex, "s", 10 + REFETCH_SECS - 1).unwrap();
+        assert_eq!(rex.methods().len(), calls + 1, "{:?}", rex.methods());
+        assert!(m.blocks["block:a"].records.is_empty());
+        m.refresh(&rex, "s", 10 + REFETCH_SECS).unwrap();
+        assert_eq!(m.blocks["block:a"].records[""].state, "working");
+        // Once read, it isn't fetched again.
+        let calls = rex.methods().len();
+        m.refresh(&rex, "s", 100).unwrap();
+        assert_eq!(rex.methods().len(), calls + 1);
+    }
+
+    #[test]
+    fn a_block_whose_resync_failed_is_resynced_when_fetched_again() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.on(
+            "block:a program_status",
+            json!({"records": [
+                {"state": "working", "app": "claude-code"},
+                {"id": "sub", "state": "working", "app": "claude-code"},
+            ]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        rex.fail("block:a program_status");
+        m.resync(&rex, "s", 20).unwrap();
+        // What it had may be stale now, so the next refresh replaces it.
+        rex.heal();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"state": "idle", "app": "claude-code"}]}),
+        );
+        m.refresh(&rex, "s", 20 + REFETCH_SECS).unwrap();
+        let ids: Vec<_> = m.blocks["block:a"].records.keys().cloned().collect();
+        assert_eq!(ids, [""]);
+        assert_eq!(m.blocks["block:a"].records[""].state, "idle");
     }
 
     #[test]

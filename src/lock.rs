@@ -98,13 +98,13 @@ impl Lock {
 
 /// The directory the lock files live in.
 pub fn dir() -> PathBuf {
-    dir_from(std::env::var_os("XDG_RUNTIME_DIR"), std::env::temp_dir(), {
-        // SAFETY: getuid has no preconditions and cannot fail.
-        unsafe { libc::getuid() }
-    })
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    dir_from(runtime, &std::env::temp_dir(), uid)
 }
 
-fn dir_from(runtime: Option<std::ffi::OsString>, tmp: PathBuf, uid: u32) -> PathBuf {
+fn dir_from(runtime: Option<std::ffi::OsString>, tmp: &Path, uid: u32) -> PathBuf {
     match runtime.map(PathBuf::from).filter(|p| p.is_absolute()) {
         Some(dir) => dir.join("rexroster"),
         None => tmp.join(format!("rexroster-{uid}")),
@@ -163,6 +163,22 @@ pub fn temp_dir(name: &str) -> TempDir {
     TempDir(dir)
 }
 
+/// Whether the lock at `path` can be taken within half a second. A process
+/// another test forks while a lock's fd is open shares the lock until it
+/// execs, so a lock just released may still be held for a moment. Fork to
+/// exec takes microseconds, so the deadline is short: a lock released late
+/// should still fail.
+#[cfg(test)]
+pub fn freed(path: &Path) -> bool {
+    (0..50).any(|_| {
+        let free = Lock::try_acquire(path).unwrap().is_some();
+        if !free {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        free
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,7 +191,7 @@ mod tests {
         // A separate open file description, as another process would have.
         assert!(Lock::try_acquire(&path).unwrap().is_none());
         drop(first);
-        assert!(Lock::try_acquire(&path).unwrap().is_some());
+        assert!(freed(&path));
     }
 
     #[test]
@@ -221,14 +237,14 @@ mod tests {
     fn dir_prefers_xdg_runtime_dir() {
         let tmp = PathBuf::from("/tmp");
         assert_eq!(
-            dir_from(Some("/run/user/7".into()), tmp.clone(), 7),
+            dir_from(Some("/run/user/7".into()), &tmp, 7),
             PathBuf::from("/run/user/7/rexroster")
         );
         assert_eq!(
-            dir_from(Some("rel".into()), tmp.clone(), 7),
+            dir_from(Some("rel".into()), &tmp, 7),
             PathBuf::from("/tmp/rexroster-7")
         );
-        assert_eq!(dir_from(None, tmp, 7), PathBuf::from("/tmp/rexroster-7"));
+        assert_eq!(dir_from(None, &tmp, 7), PathBuf::from("/tmp/rexroster-7"));
     }
 
     #[test]

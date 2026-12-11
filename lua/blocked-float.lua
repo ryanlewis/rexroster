@@ -91,8 +91,9 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
   -- Only the program's own record (no id), not its sub-tasks. src/events.rs
   -- turns every record into a roster row, so it tracks each id; the watcher
   -- floats on the prompt the worker itself is waiting on, so a subagent's
-  -- record, set or removed, never moves the block.
-  if type(ev.id) == "string" and ev.id ~= "" then return end
+  -- record, set or removed, never moves the block. An id that isn't a
+  -- string names no record, as in src/events.rs, so it is ignored too.
+  if ev.id ~= nil and ev.id ~= "" then return end
   -- A null record, or one without a state, is a removal, as in
   -- src/events.rs, so it sinks the block like any state but blocked.
   local state = type(ev.record) == "table" and ev.record.state
@@ -106,11 +107,12 @@ end)
 -- Only the root record's removal sinks the block. A subagent's record goes
 -- when it finishes, named in `ids`; that says nothing about the prompt still
 -- waiting. A missing or null `ids` is the root, else the listed ids, falling
--- back to `id`, as src/events.rs reads it.
+-- back to `id`, as src/events.rs reads it. An id that isn't a string names
+-- nothing.
 local function removes_root(ev)
-  if type(ev.ids) ~= "table" then return type(ev.id) ~= "string" or ev.id == "" end
+  if type(ev.ids) ~= "table" then return ev.id == nil or ev.id == "" end
   for _, i in ipairs(ev.ids) do
-    if type(i) ~= "string" or i == "" then return true end
+    if i == "" then return true end
   end
   return false
 end

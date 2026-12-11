@@ -76,26 +76,36 @@ pub fn parse(line: &str) -> Option<Event> {
 
 fn block_event(block: String, payload: &Value) -> Option<Event> {
     let inner = &payload["payload"];
-    let id = inner["id"].as_str().unwrap_or_default().to_owned();
+    // No id is the root record; one that isn't a string names nothing, so
+    // an event that needs it is ignored.
+    let id = || match &inner["id"] {
+        Value::Null => Some(String::new()),
+        id => id.as_str().map(str::to_owned),
+    };
     match payload["name"].as_str()? {
         "program_status_changed" => match Record::from_json(&inner["record"]) {
-            Some(record) => Some(Event::Status { block, id, record }),
+            Some(record) => Some(Event::Status {
+                block,
+                id: id()?,
+                record,
+            }),
             None => Some(Event::StatusRemoved {
                 block,
-                ids: vec![id],
+                ids: vec![id()?],
             }),
         },
         // A removal names its records in `ids`; a null `ids` is the root.
         // A null inside `ids` names nothing: the watcher's Lua never sees it,
-        // as rex.json drops nulls from arrays.
+        // as rex.json drops nulls from arrays. Any other non-string names
+        // nothing too.
         "program_status_removed" | "program_status_cleared" => {
             let ids = match inner["ids"].as_array() {
                 Some(ids) => ids
                     .iter()
-                    .filter(|i| !i.is_null())
-                    .map(|i| i.as_str().unwrap_or_default().to_owned())
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
                     .collect(),
-                None => vec![id],
+                None => vec![id()?],
             };
             Some(Event::StatusRemoved { block, ids })
         }
@@ -122,8 +132,12 @@ where
     // A stream on a quiet session would otherwise outlive a killed caller.
     rex::die_with_parent(&mut cmd);
     let mut child = cmd.spawn().context("starting rex events")?;
-    let stdout = child.stdout.take().context("rex events has no stdout")?;
-    std::thread::spawn(move || {
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("rex events has no stdout");
+    };
+    let reader = std::thread::Builder::new().spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
             if let Some(event) = parse(&line)
@@ -134,6 +148,11 @@ where
         }
         let _ = tx.send(wrap(None));
     });
+    if let Err(err) = reader {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err).context("reading rex events");
+    }
     Ok(child)
 }
 
@@ -288,6 +307,157 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A session event line of `kind` with `payload`.
+    fn line(kind: &str, payload: &str) -> String {
+        format!(
+            r#"{{"type":"session_event","payload":{{"event":{{"type":"{kind}","payload":{payload}}}}}}}"#
+        )
+    }
+
+    /// A `block_event` line on block `b` named `name`, with inner `payload`.
+    fn block_line(name: &str, payload: &str) -> String {
+        line(
+            "block_event",
+            &format!(r#"{{"block_id":"b","name":"{name}","payload":{payload}}}"#),
+        )
+    }
+
+    #[test]
+    fn any_block_label_event_is_a_block_change() {
+        for kind in ["block_label_changed", "block_label", "block_labels_set"] {
+            assert_eq!(
+                parse(&line(kind, r#"{"block_id":"b"}"#)),
+                Some(Event::BlockChanged("b".into())),
+                "{kind}"
+            );
+            assert_eq!(parse(&line(kind, "{}")), None, "{kind}");
+        }
+        // Other block events change nothing listed: `block_owner_changed` is in
+        // the fixtures; the other two are made up.
+        for kind in ["block_owner_changed", "block_moved", "label_changed"] {
+            assert_eq!(parse(&line(kind, r#"{"block_id":"b"}"#)), None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn simple_events_and_what_they_need() {
+        let with_block = r#"{"block_id":"b"}"#;
+        assert_eq!(
+            parse(&line("block_created", with_block)),
+            Some(Event::BlockCreated("b".into()))
+        );
+        assert_eq!(
+            parse(&line("block_closed", with_block)),
+            Some(Event::BlockClosed("b".into()))
+        );
+        assert_eq!(
+            parse(&line("session_view_changed", "{}")),
+            Some(Event::ViewChanged)
+        );
+        assert_eq!(
+            parse(&line("session_label_changed", r#"{"label":"lead"}"#)),
+            Some(Event::SessionLabel("lead".into()))
+        );
+        // A block event without a block id is noise.
+        for kind in ["block_created", "block_closed", "block_event"] {
+            assert_eq!(parse(&line(kind, "{}")), None, "{kind}");
+            assert_eq!(parse(&line(kind, r#"{"block_id":7}"#)), None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn lines_that_are_not_session_events_are_noise() {
+        for text in [
+            "",
+            "[]",
+            "{}",
+            r#"{"type":7}"#,
+            r#"{"type":"client_event","payload":{"event":{"type":"block_created","payload":{"block_id":"b"}}}}"#,
+            r#"{"type":"session_event"}"#,
+            r#"{"type":"session_event","payload":{"event":{}}}"#,
+            r#"{"type":"session_event","payload":{"event":{"type":3,"payload":{}}}}"#,
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_block_event_needs_a_name() {
+        assert_eq!(
+            parse(&line("block_event", r#"{"block_id":"b","payload":{}}"#)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_status_record_keeps_its_id() {
+        let rec = r#"{"state":"working","app":"claude"}"#;
+        let Some(Event::Status { block, id, record }) = parse(&block_line(
+            "program_status_changed",
+            &format!(r#"{{"id":"sub1","record":{rec}}}"#),
+        )) else {
+            panic!("not a status");
+        };
+        assert_eq!((block.as_str(), id.as_str()), ("b", "sub1"));
+        assert_eq!(record.state, "working");
+        // No id, or a null one, is the root record.
+        for inner in [
+            format!(r#"{{"record":{rec}}}"#),
+            format!(r#"{{"id":null,"record":{rec}}}"#),
+        ] {
+            let Some(Event::Status { id, .. }) =
+                parse(&block_line("program_status_changed", &inner))
+            else {
+                panic!("not a status: {inner}");
+            };
+            assert_eq!(id, "", "{inner}");
+        }
+        // An id that isn't a string names no record we know: the event is
+        // ignored, whether it sets a record or removes one.
+        for inner in [
+            format!(r#"{{"id":5,"record":{rec}}}"#),
+            r#"{"id":5,"record":null}"#.to_owned(),
+        ] {
+            assert_eq!(
+                parse(&block_line("program_status_changed", &inner)),
+                None,
+                "{inner}"
+            );
+        }
+    }
+
+    #[test]
+    fn removals_and_clears_name_their_records() {
+        let removed = |ids: &[&str]| {
+            Some(Event::StatusRemoved {
+                block: "b".into(),
+                ids: ids.iter().map(|&i| i.to_owned()).collect(),
+            })
+        };
+        for name in ["program_status_removed", "program_status_cleared"] {
+            // No `ids`, or a null one: the record named by `id`, else the root.
+            assert_eq!(parse(&block_line(name, r#"{"id":"m"}"#)), removed(&["m"]));
+            assert_eq!(parse(&block_line(name, r#"{"ids":null}"#)), removed(&[""]));
+            assert_eq!(parse(&block_line(name, "{}")), removed(&[""]));
+            // Nulls and other non-strings name nothing.
+            assert_eq!(
+                parse(&block_line(name, r#"{"id":"m","ids":["a",null,3]}"#)),
+                removed(&["a"])
+            );
+            assert_eq!(parse(&block_line(name, r#"{"ids":[3]}"#)), removed(&[]));
+            // With no `ids`, an `id` that isn't a string: ignored. With
+            // `ids`, the `id` doesn't matter.
+            assert_eq!(parse(&block_line(name, r#"{"id":5}"#)), None);
+            assert_eq!(
+                parse(&block_line(name, r#"{"id":5,"ids":["a"]}"#)),
+                removed(&["a"])
+            );
+            assert_eq!(parse(&block_line(name, r#"{"ids":[]}"#)), removed(&[]));
+        }
+        // Any other block event is noise.
+        assert_eq!(parse(&block_line("process_changed", "{}")), None);
     }
 
     #[test]

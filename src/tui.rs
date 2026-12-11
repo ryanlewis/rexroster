@@ -3,12 +3,12 @@
 //! (ratatui only writes the cells that changed).
 
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
@@ -19,6 +19,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::{DefaultTerminal, Terminal};
 use serde_json::{Value, json};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -87,13 +88,22 @@ enum Msg {
 
 /// Forward terminal input to the loop's channel.
 fn spawn_input(tx: Sender<Msg>) {
+    forward_input(event::read, tx);
+}
+
+/// Forward what `read` gives to `tx`, off this thread, until `read` fails
+/// or the loop is gone.
+fn forward_input(
+    mut read: impl FnMut() -> std::io::Result<TermEvent> + Send + 'static,
+    tx: Sender<Msg>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        while let Ok(ev) = event::read() {
+        while let Ok(ev) = read() {
             if tx.send(Msg::Term(ev)).is_err() {
                 return;
             }
         }
-    });
+    })
 }
 
 fn now() -> u64 {
@@ -248,12 +258,19 @@ impl Panel {
     }
 
     /// The options that differ from when the panel opened.
-    pub fn changed(&self, opts: &Options) -> Vec<Key> {
+    pub fn changed(&self, opts: Options) -> Vec<Key> {
         Key::ALL
             .into_iter()
             .filter(|k| opts.value(*k) != self.start.value(*k))
             .collect()
     }
+}
+
+/// How a fit pass ended: landed, measuring the layer if it was to be
+/// sized, or to be retried, sizing it again if `size`.
+enum Pass {
+    Landed { measured: bool },
+    Retry { size: bool },
 }
 
 #[derive(Default)]
@@ -262,10 +279,14 @@ struct Fit {
     want: u16,
     attempts: u8,
     last_resize: Option<Instant>,
-    /// Measuring failed (say no client has drawn the pane yet): retries
-    /// used so far, and when to try again.
+    /// A fit failed (say no client has drawn the pane yet, or Rex refused
+    /// the resize): retries used so far, when to try again, and whether
+    /// the retry sizes the layer as well as placing it.
     retries: u32,
     retry_at: Option<Instant>,
+    retry_size: bool,
+    /// The error of a resize Rex refused, cleared once one is taken.
+    refused: Option<String>,
     /// A fresh view to place the layer by: the layout may have changed.
     place: bool,
     /// The columns the roster's terminal should have; 0 until noted.
@@ -277,93 +298,198 @@ struct Fit {
 
 pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
     let cli = rex::Cli::new();
+    let events = |session: &str, tx| -> Result<Undo> {
+        let mut child = events::spawn(&cli, session, tx, Msg::Rex)?;
+        Ok(Box::new(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        }))
+    };
+    let terminal = |tx| -> (DefaultTerminal, Undo, Undo) {
+        let terminal = ratatui::init();
+        install_panic_hook();
+        let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange);
+        spawn_input(tx);
+        let restore = Box::new(|| {
+            let _ = restore_input(&mut std::io::stdout());
+            ratatui::restore();
+        });
+        // After a panic the hook has already left raw mode and the
+        // alternate screen and printed the panic; restoring the screen again
+        // would move the cursor back over that. Input reporting goes off
+        // again (the hook turns it off too, so this is idempotent).
+        let after_panic = Box::new(|| {
+            let _ = restore_input(&mut std::io::stdout());
+        });
+        (terminal, restore, after_panic)
+    };
     let me = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
+    run_in(&cli, events, terminal, lead, session, me, settings)
+}
+
+/// Hands something back when the roster is done with it.
+type Undo = Box<dyn FnOnce()>;
+
+/// [`run`], with what it takes from the world outside the roster passed
+/// in, so tests can supply their own: the Rex client, `events` to start
+/// the session's event stream into a sender (giving back what stops it),
+/// `terminal` to take over the terminal and send its input on (giving back
+/// the terminal, what hands it back, and what to do instead after a panic,
+/// once the panic hook has handed most of it back), and `me`, the roster's
+/// own block.
+fn run_in<B: Backend>(
+    rex: &dyn Rex,
+    events: impl FnOnce(&str, Sender<Msg>) -> Result<Undo>,
+    terminal: impl FnOnce(Sender<Msg>) -> (Terminal<B>, Undo, Undo),
+    lead: String,
+    session: String,
+    me: Option<String>,
+    settings: Settings,
+) -> Result<()>
+where
+    B::Error: Send + Sync + 'static,
+{
     let (tx, rx) = mpsc::channel();
     let input_tx = tx.clone();
-    let mut streams = Streams::new(tx.clone(), Msg::Feed);
-    let probe_tx = tx.clone();
     // Subscribe before the first refresh so nothing falls between them.
-    let mut child = events::spawn(&cli, &session, tx, Msg::Rex)?;
+    let stop_events = events(&session, tx.clone())?;
     let clis: Vec<rex::Cli> = settings.sources.iter().map(Source::cli).collect();
-    let count = settings.sources.len();
-    let remotes = settings
-        .sources
-        .into_iter()
-        .zip(&clis)
-        .map(|(source, cli)| Feed::new(source, cli, Model::new(lead.clone(), None, now())))
-        .collect();
-    let mut app = App {
-        rex: &cli,
-        session,
-        model: Model::new(lead, me, now()),
-        remotes,
-        connect: Box::new(move |i, source: &Source, generation| {
-            streams.connect(i, source, generation)
-        }),
-        probe: Box::new(move |i, source: &Source| {
-            let (source, tx) = (source.clone(), probe_tx.clone());
-            std::thread::spawn(move || {
-                let res = rex::list_blocks(&source.cli(), &source.session)
-                    .map(drop)
-                    .map_err(|err| format!("{err:#}"));
-                let _ = tx.send(Msg::Reachable(i, res));
-            });
-        }),
-        probing: vec![false; count],
-        remote_errors: vec![None; count],
-        selected: None,
-        list_area: Rect::default(),
-        offset: 0,
-        line_owner: Vec::new(),
-        width: 0,
-        focused: false,
-        last_click: None,
-        error: None,
-        config_error: settings.error,
-        pin_error: None,
-        fit: Fit::default(),
-        row_scale: size::RowScale::default(),
-        view: None,
-        spin_start: Instant::now(),
-        opts: settings.opts,
-        config_path: settings.path,
-        panel: None,
-        panel_area: Rect::default(),
-        pin: settings.pin,
-        guard: pin::Guard::default(),
-        leaving: None,
-        confirm_failing_since: None,
-        held: Vec::new(),
-        held_needs: Needs::default(),
-        follow: Follow::default(),
-        reset_area: Rect::default(),
-    };
-    let result = app
-        .model
-        .refresh(app.rex, &app.session, now())
-        .and_then(|()| {
-            let mut terminal = ratatui::init();
-            install_panic_hook();
-            let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange);
-            spawn_input(input_tx);
-            app.reconnect(now());
+    let mut app = App::new(rex, &clis, tx, lead, session, me, settings);
+    let result = app.run_guarded(terminal, input_tx, &rx);
+    // Stop the event stream however the roster ends.
+    stop_events();
+    result.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+impl<'a> App<'a> {
+    /// A roster for `lead` in `session`, its remote feeds read through
+    /// `clis`; what they stream, and the answers when a remote is checked,
+    /// go to `tx`.
+    fn new(
+        rex: &'a dyn Rex,
+        clis: &'a [rex::Cli],
+        tx: Sender<Msg>,
+        lead: String,
+        session: String,
+        me: Option<String>,
+        settings: Settings,
+    ) -> Self {
+        let mut streams = Streams::new(tx.clone(), Msg::Feed);
+        let count = settings.sources.len();
+        let remotes = settings
+            .sources
+            .into_iter()
+            .zip(clis)
+            .map(|(source, cli)| Feed::new(source, cli, Model::new(lead.clone(), None, now())))
+            .collect();
+        App {
+            rex,
+            session,
+            model: Model::new(lead, me, now()),
+            remotes,
+            connect: Box::new(move |i, source: &Source, generation| {
+                streams.connect(i, source, generation)
+            }),
+            probe: Box::new(move |i, source: &Source| {
+                let (source, tx) = (source.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let res = rex::list_blocks(&source.cli(), &source.session)
+                        .map(drop)
+                        .map_err(|err| format!("{err:#}"));
+                    let _ = tx.send(Msg::Reachable(i, res));
+                });
+            }),
+            probing: vec![false; count],
+            remote_errors: vec![None; count],
+            selected: None,
+            list_area: Rect::default(),
+            offset: 0,
+            line_owner: Vec::new(),
+            width: 0,
+            focused: false,
+            last_click: None,
+            error: None,
+            config_error: settings.error,
+            pin_error: None,
+            fit: Fit::default(),
+            row_scale: size::RowScale::default(),
+            view: None,
+            spin_start: Instant::now(),
+            opts: settings.opts,
+            config_path: settings.path,
+            panel: None,
+            panel_area: Rect::default(),
+            pin: settings.pin,
+            guard: pin::Guard::default(),
+            leaving: None,
+            confirm_failing_since: None,
+            held: Vec::new(),
+            held_needs: Needs::default(),
+            follow: Follow::default(),
+            reset_area: Rect::default(),
+        }
+    }
+
+    /// Refresh, take over the terminal and run, then leave and hand the
+    /// terminal back. A panic is caught only to clean up as any other
+    /// ending would, and is given back to go on. If cleaning up panics too,
+    /// the first panic is the one that goes on.
+    fn run_guarded<B: Backend>(
+        &mut self,
+        terminal: impl FnOnce(Sender<Msg>) -> (Terminal<B>, Undo, Undo),
+        input_tx: Sender<Msg>,
+        rx: &Receiver<Msg>,
+    ) -> std::thread::Result<Result<()>>
+    where
+        B::Error: Send + Sync + 'static,
+    {
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.model.refresh(self.rex, &self.session, now())
+        })) {
+            Ok(Ok(())) => match catch_unwind(AssertUnwindSafe(|| terminal(input_tx))) {
+                Ok((mut terminal, restore, after_panic)) => {
+                    self.run_then_leave(&mut terminal, rx, restore, after_panic)
+                }
+                Err(panic) => {
+                    let _ = catch_unwind(AssertUnwindSafe(|| self.leave()));
+                    Err(panic)
+                }
+            },
+            other => other,
+        }
+    }
+
+    /// Run on `terminal`, then leave, then hand the terminal back with
+    /// `restore`, or with `after_panic` if either panicked.
+    fn run_then_leave<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        rx: &Receiver<Msg>,
+        restore: Undo,
+        after_panic: Undo,
+    ) -> std::thread::Result<Result<()>>
+    where
+        B::Error: Send + Sync + 'static,
+    {
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            self.reconnect(now());
             // A worker minimized before the roster started gets no view event.
-            app.sync(Needs {
+            self.sync(Needs {
                 view: true,
                 blocks: false,
             });
-            let result = app.run(&mut terminal, &rx);
-            // Nothing reverts once the roster is gone, so leave however the
-            // roster ends. The pin goes only if the roster's label did.
-            app.leave();
-            let _ = restore_input(&mut std::io::stdout());
-            ratatui::restore();
-            result
-        });
-    // Stop the event stream however the roster ends.
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+            self.run(terminal, rx)
+        }));
+        // Nothing reverts once the roster is gone, so leave however the
+        // roster ends. The pin goes only if the roster's label did.
+        let left = catch_unwind(AssertUnwindSafe(|| self.leave()));
+        if run.is_ok() && left.is_ok() {
+            restore();
+        } else {
+            after_panic();
+        }
+        run.and_then(|res| left.map(|()| res))
+    }
 }
 
 /// Turn off the mouse capture and focus reports that `run` turns on.
@@ -389,57 +515,79 @@ impl App<'_> {
         B::Error: Send + Sync + 'static,
     {
         loop {
-            let rows = self.rows(now());
+            let mut rows = self.rows(now());
             if !self.done(now()) {
                 self.confirm_failing_since = None;
             } else if self.confirm_exit(Instant::now(), rx) {
                 return Ok(());
+            } else {
+                // The check refreshed the model, or took events off the
+                // channel: the rows may have changed.
+                rows = self.rows(now());
             }
-            let lines = if self.panel.is_some() {
-                PANEL_LINES
-            } else {
-                total_lines(&rows, self.width, self.expanded())
-            };
-            self.note_rows(lines);
-            self.note_columns(self.wanted_columns(&rows));
-            self.fit_if_due();
-            terminal.draw(|f| self.draw(f, &rows))?;
-
-            // Sleep until a message arrives, the tick is due or a fit is to
-            // be retried, then take everything that is waiting.
-            let wait = self.fit.retry_at.map_or(tick(&rows), |t| {
-                tick(&rows).min(t.saturating_duration_since(Instant::now()))
-            });
-            // What `confirm_exit` took off the channel is handled first,
-            // without waiting.
-            let held = std::mem::take(&mut self.held);
-            let mut needs = std::mem::take(&mut self.held_needs);
-            let first = if !held.is_empty() || needs != Needs::default() {
-                None
-            } else {
-                match rx.recv_timeout(wait) {
-                    Ok(msg) => Some(msg),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => bail!("rex events stopped"),
-                }
-            };
+            self.pass(terminal, &rows)?;
+            let (held, first, mut needs) = self.wait(&rows, rx)?;
             for msg in held.into_iter().chain(first).chain(rx.try_iter()) {
-                match msg {
-                    Msg::Rex(Some(Event::SessionLabel(label))) => self.on_label(&label),
-                    Msg::Rex(Some(event)) => needs = needs.or(self.model.apply(event, now())),
-                    Msg::Rex(None) => bail!("rex events stopped"),
-                    Msg::Feed(message) => self.on_feed(message),
-                    Msg::Reachable(i, res) => self.on_reachable(i, res, now()),
-                    Msg::Term(ev) => {
-                        if self.on_terminal_event(&ev, &rows) {
-                            return Ok(());
-                        }
-                    }
+                if self.handle(msg, &rows, &mut needs)? {
+                    return Ok(());
                 }
             }
             self.sync(needs);
             self.reconnect(now());
         }
+    }
+
+    /// Size the layer for `rows`, then draw them.
+    fn pass<B: Backend>(&mut self, terminal: &mut Terminal<B>, rows: &[Row]) -> Result<()>
+    where
+        B::Error: Send + Sync + 'static,
+    {
+        let lines = if self.panel.is_some() {
+            PANEL_LINES
+        } else {
+            total_lines(rows, self.width, self.expanded())
+        };
+        self.note_rows(lines);
+        self.note_columns(self.wanted_columns(rows));
+        self.fit_if_due();
+        terminal.draw(|f| self.draw(f, rows))?;
+        Ok(())
+    }
+
+    /// The messages `confirm_exit` held, else the first to arrive, and what
+    /// they already need fetched. Held ones come without waiting; otherwise
+    /// sleep until a message arrives, the tick is due or a fit is to be
+    /// retried.
+    fn wait(&mut self, rows: &[Row], rx: &Receiver<Msg>) -> Result<(Vec<Msg>, Option<Msg>, Needs)> {
+        let wait = self.fit.retry_at.map_or(tick(rows), |t| {
+            tick(rows).min(t.saturating_duration_since(Instant::now()))
+        });
+        let held = std::mem::take(&mut self.held);
+        let needs = std::mem::take(&mut self.held_needs);
+        let first = if !held.is_empty() || needs != Needs::default() {
+            None
+        } else {
+            match rx.recv_timeout(wait) {
+                Ok(msg) => Some(msg),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => bail!("rex events stopped"),
+            }
+        };
+        Ok((held, first, needs))
+    }
+
+    /// Handle one message, adding what it needs fetched to `needs`. True
+    /// when the roster should quit.
+    fn handle(&mut self, msg: Msg, rows: &[Row], needs: &mut Needs) -> Result<bool> {
+        match msg {
+            Msg::Rex(Some(Event::SessionLabel(label))) => self.on_label(&label),
+            Msg::Rex(Some(event)) => *needs = needs.or(self.model.apply(event, now())),
+            Msg::Rex(None) => bail!("rex events stopped"),
+            Msg::Feed(message) => self.on_feed(message),
+            Msg::Reachable(i, res) => self.on_reachable(i, res, now()),
+            Msg::Term(ev) => return Ok(self.on_terminal_event(&ev, rows)),
+        }
+        Ok(false)
     }
 
     /// Every worker: the lead's own session's, then each other source's.
@@ -661,6 +809,7 @@ impl App<'_> {
                 last_resize: self.fit.last_resize,
                 place: self.fit.place,
                 want_cols: self.fit.want_cols,
+                refused: self.fit.refused.take(),
                 ..Fit::default()
             };
         }
@@ -675,6 +824,7 @@ impl App<'_> {
                 last_resize: self.fit.last_resize,
                 place: self.fit.place,
                 want_cols: cols,
+                refused: self.fit.refused.take(),
                 ..Fit::default()
             };
         }
@@ -714,7 +864,8 @@ impl App<'_> {
     fn fit_if_due(&mut self) {
         if self.fit.retry_at.is_some_and(|t| t <= Instant::now()) {
             self.fit.retry_at = None;
-            self.fit.dirty = true;
+            self.fit.dirty |= std::mem::take(&mut self.fit.retry_size);
+            self.fit.place = true;
         }
         if self.fit.dirty || self.fit.place {
             self.fit_layer();
@@ -727,71 +878,114 @@ impl App<'_> {
     /// tries again later, backing off, for up to `size::RETRY_TOTAL`. In the
     /// same call, move it to the lead's pane while it follows the lead.
     fn fit_layer(&mut self) {
-        let mut sizing = std::mem::take(&mut self.fit.dirty) && self.fit.attempts < MAX_FITS;
+        // Without its own block the request waits until the block is known.
+        let Some(me) = self.model.me.clone() else {
+            return;
+        };
+        let sizing = std::mem::take(&mut self.fit.dirty) && self.fit.attempts < MAX_FITS;
         let placing = std::mem::take(&mut self.fit.place);
         if !sizing && !placing {
             return;
         }
-        let Some(me) = self.model.me.clone() else {
-            return;
+        match self.fit_pass(&me, sizing) {
+            Pass::Retry { size } => self.retry_fit(size),
+            Pass::Landed { measured } => {
+                // What landed needs no retry. A fit that landed gets fresh
+                // retries; one that failed keeps counting, so a resize Rex
+                // keeps refusing stops being retried.
+                self.fit.retry_size &= !measured;
+                if !self.fit.retry_size {
+                    self.fit.retries = 0;
+                    self.fit.retry_at = None;
+                }
+            }
+        }
+    }
+
+    /// Size the layer if `sizing`, and place it.
+    fn fit_pass(&mut self, me: &str, sizing: bool) -> Pass {
+        let view = self.fetch_view();
+        let found = view
+            .as_ref()
+            .and_then(|v| Some((v, rex::floating_layer_of(v, me)?)));
+        let Some((view, (layer, bounds))) = found else {
+            return Pass::Retry { size: sizing };
         };
-        let view = match self.view.take() {
+        let sizing = self.sizing_now(view, sizing);
+        self.note_user_width(bounds);
+        let mut target = bounds;
+        let measured = sizing
+            .then(|| self.size_target(me, view, bounds, &mut target))
+            .flatten();
+        let sized = measured == Some(true);
+        self.place(view, me, bounds, &mut target);
+        let resized = (!sized && target == bounds) || self.resize_layer(&layer, target, sized);
+        let size_left = sizing && measured.is_none() || sized && !resized;
+        if size_left || !resized {
+            return Pass::Retry { size: size_left };
+        }
+        Pass::Landed {
+            measured: measured.is_some(),
+        }
+    }
+
+    /// This pass's view, or a fresh one; `None` if Rex can't give one.
+    fn fetch_view(&mut self) -> Option<Value> {
+        match self.view.take() {
             Some(view) => Some(view),
             None => self
                 .rex
                 .call("session.view", json!({ "session_id": self.session }))
                 .ok(),
-        };
-        let found = view
-            .as_ref()
-            .and_then(|v| Some((v, rex::floating_layer_of(v, &me)?)));
-        let Some((view, (layer, bounds))) = found else {
-            if sizing {
-                self.retry_fit();
-            }
-            return;
-        };
-        // While another pane is zoomed over the lead there is nothing to
-        // measure by; the fit waits for a view that shows the lead again.
+        }
+    }
+
+    /// Whether to size the layer in `view`, given whether this pass asked to.
+    /// While another pane is zoomed over the lead there is nothing to
+    /// measure by; the fit waits for a view that shows the lead again.
+    fn sizing_now(&mut self, view: &Value, sizing: bool) -> bool {
         if rex::zoomed_over(view, &self.model.lead) {
             self.fit.hidden |= sizing;
-            sizing = false;
+            false
         } else if std::mem::take(&mut self.fit.hidden) {
-            sizing = self.fit.attempts < MAX_FITS;
+            self.fit.attempts < MAX_FITS
+        } else {
+            sizing
         }
-        // A width other than the roster last set is the user's.
+    }
+
+    /// A width other than the roster last set is the user's.
+    fn note_user_width(&mut self, bounds: [f64; 4]) {
         if let Some(set) = self.follow.set
             && size::off_by_cells(set[2], bounds[2], self.follow.cell[0])
         {
             self.follow.user_width = true;
         }
-        let mut target = bounds;
-        let mut sized = false;
-        if sizing {
-            match self.measure(&me, view, bounds) {
-                Some((height, width)) => {
-                    self.fit.retries = 0;
-                    self.fit.retry_at = None;
-                    sized = height.is_some() || width.is_some();
-                    if let Some((x, w)) = width {
-                        (target[0], target[2]) = (x, w);
-                    }
-                    if let Some(h) = height {
-                        target[3] = h;
-                    }
-                }
-                None => self.retry_fit(),
-            }
+    }
+
+    /// Measure the layer and put the size it should have in `target`.
+    /// Whether that is a new size; `None` if it can't be measured yet.
+    fn size_target(
+        &mut self,
+        me: &str,
+        view: &Value,
+        bounds: [f64; 4],
+        target: &mut [f64; 4],
+    ) -> Option<bool> {
+        let (height, width) = self.measure(me, view, bounds)?;
+        if let Some((x, w)) = width {
+            (target[0], target[2]) = (x, w);
         }
-        self.place(view, &me, bounds, &mut target);
-        if !sized && target == bounds {
-            return;
+        if let Some(h) = height {
+            target[3] = h;
         }
-        if sized {
-            self.fit.attempts += 1;
-            // Only a new size resizes the terminal; a move alone doesn't.
-            self.fit.last_resize = Some(Instant::now());
-        }
+        Some(height.is_some() || width.is_some())
+    }
+
+    /// Resize `layer` to `target`; `sized` if that is a new size, not a
+    /// move alone. Whether Rex took it; if not, its error shows until it
+    /// does.
+    fn resize_layer(&mut self, layer: &str, target: [f64; 4], sized: bool) -> bool {
         let res = self.rex.call(
             "session.resize_layer",
             json!({
@@ -800,17 +994,33 @@ impl App<'_> {
                 "bounds": target,
             }),
         );
-        match res {
-            Ok(_) => self.follow.set = Some(target),
-            Err(err) => self.error = Some(format!("{err:#}")),
+        if let Err(err) = res {
+            let err = format!("{err:#}");
+            self.error = Some(err.clone());
+            self.fit.refused = Some(err);
+            return false;
         }
+        if let Some(err) = self.fit.refused.take()
+            && self.error.as_ref() == Some(&err)
+        {
+            self.error = None;
+        }
+        self.follow.set = Some(target);
+        if sized {
+            self.fit.attempts += 1;
+            // Only a new size resizes the terminal; a move alone doesn't.
+            self.fit.last_resize = Some(Instant::now());
+        }
+        true
     }
 
-    /// Measuring failed: try again later, while retries are left.
-    fn retry_fit(&mut self) {
+    /// A fit pass failed: try again later, while retries are left. The
+    /// retry places the layer, and sizes it too if `size`.
+    fn retry_fit(&mut self, size: bool) {
         if let Some(delay) = size::retry_delay(self.fit.retries) {
             self.fit.retries += 1;
             self.fit.retry_at = Some(Instant::now() + delay);
+            self.fit.retry_size |= size;
         }
     }
 
@@ -1060,12 +1270,12 @@ impl App<'_> {
         let Some(panel) = self.panel.take() else {
             return;
         };
-        let keys = panel.changed(&self.opts);
+        let keys = panel.changed(self.opts);
         if keys.is_empty() {
             return;
         }
         let res = match &self.config_path {
-            Some(path) => config::save(path, &self.opts, &keys),
+            Some(path) => config::save(path, self.opts, &keys),
             None => Err(anyhow::anyhow!(
                 "no config directory: set HOME or XDG_CONFIG_HOME"
             )),
@@ -1100,6 +1310,11 @@ impl App<'_> {
                 "this worker runs on {}; show it there",
                 feed.source.name()
             ));
+            return;
+        }
+        // Gone since the rows were drawn, as when it closed earlier in the
+        // same batch of events: nothing to show or hide.
+        if !self.model.holds(block) {
             return;
         }
         let s = &self.session;
@@ -1213,17 +1428,15 @@ impl App<'_> {
 
     /// The key hints, or the error when there is one, cut to `width`.
     fn footer_line(&self, width: usize) -> Line<'static> {
-        match self.shown_error() {
-            Some(err) => Line::styled(cut(err, width), Style::new().fg(Color::Red)),
-            None => {
-                let hints = if FOOTER.width() <= width {
-                    FOOTER
-                } else {
-                    FOOTER_SHORT
-                };
-                Line::styled(cut(hints, width), Style::new().add_modifier(Modifier::DIM))
-            }
+        if let Some(err) = self.shown_error() {
+            return Line::styled(cut(err, width), Style::new().fg(Color::Red));
         }
+        let hints = if FOOTER.width() <= width {
+            FOOTER
+        } else {
+            FOOTER_SHORT
+        };
+        Line::styled(cut(hints, width), Style::new().add_modifier(Modifier::DIM))
     }
 
     fn draw_panel(&mut self, f: &mut ratatui::Frame, area: Rect) {
@@ -1653,6 +1866,89 @@ mod tests {
         key(KeyCode::Char(c))
     }
 
+    thread_local! {
+        /// The directories `own_dir` made on this test's thread, removed
+        /// when the thread ends. libtest runs each test on its own thread,
+        /// so that is when the test ends; with --test-threads=1 tests share
+        /// the main thread, and the directories stay until the run ends.
+        static OWN_DIRS: std::cell::RefCell<Vec<crate::lock::TempDir>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A directory no other test shares, kept until this test ends.
+    fn own_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = crate::lock::temp_dir(&format!("tui-app-{n}"));
+        let path = dir.to_path_buf();
+        OWN_DIRS.with(|dirs| dirs.borrow_mut().push(dir));
+        path
+    }
+
+    #[test]
+    fn input_is_forwarded_until_reading_fails() {
+        let mut keys = vec![key(KeyCode::Char('a')), key(KeyCode::Char('b'))].into_iter();
+        let mut failed = false;
+        let (tx, rx) = mpsc::channel();
+        // A read after the failure panics, failing the join, not hanging.
+        forward_input(
+            move || {
+                assert!(!failed, "read again after reading failed");
+                keys.next().ok_or_else(|| {
+                    failed = true;
+                    std::io::Error::other("closed")
+                })
+            },
+            tx,
+        )
+        .join()
+        .unwrap();
+        let got: Vec<_> = rx
+            .try_iter()
+            .map(|m| match m {
+                Msg::Term(ev) => ev,
+                _ => panic!("not input"),
+            })
+            .collect();
+        assert_eq!(got, [key(KeyCode::Char('a')), key(KeyCode::Char('b'))]);
+    }
+
+    #[test]
+    fn input_stops_when_the_loop_is_gone() {
+        let mut reads = 0;
+        let (tx, rx) = mpsc::channel();
+        drop(rx);
+        // A second read panics, failing the join, not hanging.
+        forward_input(
+            move || {
+                reads += 1;
+                assert_eq!(reads, 1, "read again after the loop was gone");
+                Ok(key(KeyCode::Char('a')))
+            },
+            tx,
+        )
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn each_app_has_its_own_pin() {
+        let rex = Fake::default();
+        assert_ne!(app(&rex).pin, app(&rex).pin);
+        // A dir lasts while its thread runs, through later calls, and goes
+        // with the thread.
+        let dir = std::thread::spawn(|| {
+            let dir = own_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            own_dir();
+            assert!(dir.is_dir());
+            dir
+        })
+        .join()
+        .unwrap();
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+
     fn app(rex: &dyn Rex) -> App<'_> {
         App {
             rex,
@@ -1681,7 +1977,7 @@ mod tests {
             config_path: None,
             panel: None,
             panel_area: Rect::default(),
-            pin: crate::lock::temp_dir("tui-pin").join("pin"),
+            pin: own_dir().join("pin"),
             guard: pin::Guard::default(),
             leaving: None,
             confirm_failing_since: None,
@@ -1948,7 +2244,7 @@ mod tests {
         *server.lock.lock().unwrap() = Some(lock.clone());
         assert!(Lock::try_acquire(&lock).unwrap().is_none());
         a.leave();
-        assert!(Lock::try_acquire(&lock).unwrap().is_some());
+        assert!(crate::lock::freed(&lock));
         assert_eq!(pin::read(&a.pin), None);
         assert_eq!(server.label_of("block:me").as_deref(), Some(LEAVING_LABEL));
         let out = spawn_worker(&server, &dir);
@@ -2066,10 +2362,9 @@ mod tests {
         .unwrap();
         assert!(!a.confirm_exit(t0 + EXIT_UNCONFIRMED_AFTER, &rx));
         // Handle what was held as the loop would.
+        let mut needs = Needs::default();
         for msg in std::mem::take(&mut a.held) {
-            if let Msg::Rex(Some(Event::SessionLabel(label))) = msg {
-                a.on_label(&label);
-            }
+            a.handle(msg, &[], &mut needs).unwrap();
         }
         // The rename came before the worker, so it stands.
         assert!(rex.params("session.set_label").is_empty());
@@ -2402,6 +2697,7 @@ mod tests {
     fn keys_move_and_toggle() {
         let rex = Fake::default();
         let mut a = app(&rex);
+        hold(&mut a, &["block:1", "block:2"]);
         let rows = [
             row("block:1", "a", "idle", false),
             row("block:2", "b", "idle", false),
@@ -2435,6 +2731,59 @@ mod tests {
         assert!(a.on_terminal_event(&press('q'), &rows));
     }
 
+    /// Make `blocks` the lead's workers in `a`'s model, as their meta
+    /// records would.
+    fn hold(a: &mut App, blocks: &[&str]) {
+        for block in blocks {
+            let meta = crate::model::Record {
+                app: "rexlead".into(),
+                state: "idle".into(),
+                msg: Some(r#"{"lead":"block:lead"}"#.into()),
+                updated_at: None,
+            };
+            a.model.apply(
+                Event::Status {
+                    block: (*block).into(),
+                    id: "meta".into(),
+                    record: meta,
+                },
+                0,
+            );
+        }
+    }
+
+    #[test]
+    fn a_toggle_on_a_worker_closed_earlier_in_the_batch_does_nothing() {
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:a", "label": "fix", "placement": "detached"}]}),
+        );
+        let meta = json!({"lead": "block:lead", "task": "t"}).to_string();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"id": "meta", "app": "rexlead", "state": "idle", "msg": meta}]}),
+        );
+        let mut a = app(&rex);
+        a.model.refresh(&rex, "s", 0).unwrap();
+        let rows = a.rows(0);
+        render(&mut a, &rows);
+        rex.calls.borrow_mut().clear();
+        // One batch: the worker closes, then Enter and a double-click on the
+        // rows drawn before.
+        let mut needs = Needs::default();
+        let closed = Msg::Rex(Some(Event::BlockClosed("block:a".into())));
+        a.handle(closed, &rows, &mut needs).unwrap();
+        a.handle(Msg::Term(key(KeyCode::Enter)), &rows, &mut needs)
+            .unwrap();
+        a.handle(Msg::Term(left_click(5, 0)), &rows, &mut needs)
+            .unwrap();
+        a.handle(Msg::Term(left_click(5, 0)), &rows, &mut needs)
+            .unwrap();
+        assert!(rex.methods().is_empty(), "{:?}", rex.methods());
+        assert_eq!(a.error, None);
+    }
+
     #[test]
     fn enter_hides_a_shown_worker() {
         let rex = Fake::default();
@@ -2444,6 +2793,7 @@ mod tests {
         );
         let mut a = app(&rex);
         a.model.refresh(&rex, "s", 0).unwrap();
+        hold(&mut a, &["block:1"]);
         rex.calls.borrow_mut().clear();
         a.toggle("block:1");
         assert_eq!(rex.methods(), ["session.detach_block"]);
@@ -2453,6 +2803,7 @@ mod tests {
     fn double_click_toggles_the_row() {
         let rex = Fake::default();
         let mut a = app(&rex);
+        hold(&mut a, &["block:1", "block:2"]);
         let rows = [
             row("block:1", "a", "idle", false),
             row("block:2", "b", "idle", false),
@@ -2578,6 +2929,31 @@ mod tests {
         view_pass(&mut a);
         let h = resized(&rex, 0)[3];
         assert!((h - 0.16).abs() < 1e-9, "{h}");
+    }
+
+    #[test]
+    fn a_fit_held_while_zoomed_still_stops_at_max_fits() {
+        // The lead shows again, but the fits for this row count are used up.
+        let rex = Fake::default();
+        sized(&rex, 1);
+        let mut v: Value = serde_json::from_str(include_str!("../testdata/view.json")).unwrap();
+        v["windows"][0]["zoomed_block_id"] = json!("block:other");
+        rex.on("session.view", v);
+        let mut a = app(&rex);
+        a.model.me = Some("block:roster".into());
+        a.note_rows(3);
+        a.fit_layer();
+        assert!(a.fit.hidden);
+        a.fit.attempts = MAX_FITS;
+        a.fit.retry_at = None;
+        rex.on(
+            "session.view",
+            serde_json::from_str(include_str!("../testdata/view.json")).unwrap(),
+        );
+        view_pass(&mut a);
+        assert!(!a.fit.hidden);
+        assert_eq!(a.fit.attempts, MAX_FITS);
+        assert!(rex.params("session.resize_layer").is_empty());
     }
 
     #[test]
@@ -3367,10 +3743,10 @@ mod tests {
         p.key(KeyCode::Left, &mut opts);
         assert_eq!(opts.view, View::Compact);
         // Back where it started: only the border changed.
-        assert_eq!(p.changed(&opts), [Key::Border]);
+        assert_eq!(p.changed(opts), [Key::Border]);
         p.key(KeyCode::Up, &mut opts);
         p.key(KeyCode::Right, &mut opts);
-        assert!(p.changed(&opts).is_empty());
+        assert!(p.changed(opts).is_empty());
         p.click(1, &mut opts);
         assert_eq!((p.cursor, opts.view), (1, View::Expanded));
         p.click(9, &mut opts);
@@ -3457,8 +3833,7 @@ mod tests {
     fn a_border_change_in_the_panel_resizes_once_and_saves() {
         let rex = Fake::default();
         sized(&rex, 6);
-        let dir = std::env::temp_dir().join(format!("rexroster-tui-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = own_dir();
         let mut a = app(&rex);
         a.model.me = Some("block:roster".into());
         a.config_path = Some(dir.join("config.toml"));
@@ -3483,7 +3858,6 @@ mod tests {
         assert_eq!(a.shown_error(), None);
         let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
         assert_eq!(text, "border = \"rounded\"\n");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3680,6 +4054,7 @@ mod tests {
     fn a_double_click_follows_the_worker_not_the_row() {
         let rex = Fake::default();
         let mut a = app(&rex);
+        hold(&mut a, &["block:1", "block:2"]);
         let one = row("block:1", "a", "idle", false);
         let two = row("block:2", "b", "idle", false);
         let click = TermEvent::Mouse(ratatui::crossterm::event::MouseEvent {
@@ -4056,6 +4431,236 @@ mod tests {
         });
     }
 
+    fn settings() -> Settings {
+        Settings {
+            opts: Options::default(),
+            path: None,
+            error: None,
+            pin: own_dir().join("pin"),
+            sources: Vec::new(),
+        }
+    }
+
+    /// A flag an `Undo` sets when it runs.
+    fn undo_flag() -> (std::rc::Rc<std::cell::Cell<bool>>, Undo) {
+        let flag = std::rc::Rc::new(std::cell::Cell::new(false));
+        let set = flag.clone();
+        (flag, Box::new(move || set.set(true)))
+    }
+
+    #[test]
+    fn setup_subscribes_lists_takes_the_terminal_then_gives_it_all_back() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", json!({"blocks": []}));
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let note = |what: &str| {
+            let log = log.clone();
+            let what = what.to_owned();
+            move || log.borrow_mut().push(what.clone())
+        };
+        let listed = note("list");
+        rex.on_call("session.list_blocks", move |_| listed());
+        let left = note("leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        let (subscribed, stop) = (note("events"), note("stop"));
+        let events = |session: &str, _tx| -> Result<Undo> {
+            assert_eq!(session, "s");
+            subscribed();
+            Ok(Box::new(stop))
+        };
+        let (taken, restore) = (note("terminal"), note("restore"));
+        let terminal = |tx: Sender<Msg>| -> (Terminal<TestBackend>, Undo, Undo) {
+            taken();
+            // The first thing typed: quit. The watchdog fails a loop that
+            // no longer quits, as in run_loop.
+            tx.send(Msg::Term(press('q'))).unwrap();
+            send_later(&tx, Duration::from_secs(10), Msg::Rex(None));
+            let t = Terminal::new(TestBackend::new(40, 4)).unwrap();
+            (t, Box::new(restore), Box::new(|| {}))
+        };
+        let me = Some("block:me".to_owned());
+        run_in(
+            &rex,
+            events,
+            terminal,
+            "block:lead".into(),
+            "s".into(),
+            me,
+            settings(),
+        )
+        .unwrap();
+        assert_eq!(
+            *log.borrow(),
+            ["events", "list", "terminal", "leave", "restore", "stop"]
+        );
+        // After the listing, the view for workers minimized before the roster
+        // started.
+        assert_eq!(rex.methods()[..2], ["session.list_blocks", "session.view"]);
+    }
+
+    type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    /// What logs `what` to `log` when called.
+    fn note(log: &Log, what: &str) -> impl Fn() + 'static {
+        let (log, what) = (log.clone(), what.to_owned());
+        move || log.borrow_mut().push(what.clone())
+    }
+
+    /// Run `run_in` with `rex`, logging the steps that hand things back.
+    /// The terminal starter panics when `terminal_panics`; l then q are
+    /// typed. The panic's message, if it panicked.
+    fn run_logged(rex: &Fake, log: &Log, terminal_panics: bool) -> Option<String> {
+        rex.on("session.list_blocks", json!({"blocks": []}));
+        let stop = note(log, "stop");
+        let events = |_: &str, _tx| -> Result<Undo> { Ok(Box::new(stop)) };
+        let (restore, after_panic) = (note(log, "restore"), note(log, "after panic"));
+        let terminal = |tx: Sender<Msg>| -> (Terminal<TestBackend>, Undo, Undo) {
+            assert!(!terminal_panics, "no tty");
+            tx.send(Msg::Term(press('l'))).unwrap();
+            tx.send(Msg::Term(press('q'))).unwrap();
+            send_later(&tx, Duration::from_secs(10), Msg::Rex(None));
+            let t = Terminal::new(TestBackend::new(40, 4)).unwrap();
+            (t, Box::new(restore), Box::new(after_panic))
+        };
+        let me = Some("block:me".to_owned());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_in(
+                rex,
+                events,
+                terminal,
+                "block:lead".into(),
+                "s".into(),
+                me,
+                settings(),
+            )
+        }));
+        res.err().map(|p| {
+            p.downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn a_panic_after_setup_still_leaves_restores_and_stops_the_events() {
+        // In the first sync, right after the terminal is taken.
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        rex.on_call("session.view", |_| panic!("boom"));
+        assert_eq!(run_logged(&rex, &log, false).as_deref(), Some("boom"));
+        // The panic hook already gave the terminal back; only the rest runs.
+        assert_eq!(*log.borrow(), ["leave", "after panic", "stop"]);
+
+        // Inside the loop: l focuses the lead.
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        rex.on_call("session.focus_block", |_| panic!("in the loop"));
+        assert_eq!(
+            run_logged(&rex, &log, false).as_deref(),
+            Some("in the loop")
+        );
+        assert_eq!(*log.borrow(), ["leave", "after panic", "stop"]);
+    }
+
+    #[test]
+    fn a_panic_in_leaving_still_restores_and_stops_and_the_first_panic_wins() {
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| {
+            left();
+            panic!("leaving");
+        });
+        assert_eq!(run_logged(&rex, &log, false).as_deref(), Some("leaving"));
+        assert_eq!(*log.borrow(), ["leave", "after panic", "stop"]);
+
+        // Leaving panics too after the loop did: the loop's panic goes on.
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| {
+            left();
+            panic!("leaving");
+        });
+        rex.on_call("session.view", |_| panic!("boom"));
+        assert_eq!(run_logged(&rex, &log, false).as_deref(), Some("boom"));
+        assert_eq!(*log.borrow(), ["leave", "after panic", "stop"]);
+    }
+
+    #[test]
+    fn a_panic_taking_the_terminal_still_leaves_and_stops_the_events() {
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        assert_eq!(run_logged(&rex, &log, true).as_deref(), Some("no tty"));
+        assert_eq!(*log.borrow(), ["leave", "stop"]);
+    }
+
+    #[test]
+    fn setup_stops_the_events_and_leaves_the_terminal_when_the_first_listing_fails() {
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let (stopped, stop) = undo_flag();
+        let taken = std::cell::Cell::new(false);
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo, Undo) {
+            taken.set(true);
+            (
+                Terminal::new(TestBackend::new(40, 4)).unwrap(),
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+        };
+        let err = run_in(
+            &rex,
+            |_: &str, _| Ok(stop),
+            terminal,
+            "block:lead".into(),
+            "s".into(),
+            None,
+            settings(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("session.list_blocks"),
+            "{err:#}"
+        );
+        assert!(stopped.get());
+        assert!(!taken.get());
+    }
+
+    #[test]
+    fn setup_fails_before_listing_when_the_event_stream_cannot_start() {
+        let rex = Fake::default();
+        let taken = std::cell::Cell::new(false);
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo, Undo) {
+            taken.set(true);
+            (
+                Terminal::new(TestBackend::new(40, 4)).unwrap(),
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+        };
+        let err = run_in(
+            &rex,
+            |_: &str, _| Err(anyhow::anyhow!("no rex")),
+            terminal,
+            "block:lead".into(),
+            "s".into(),
+            None,
+            settings(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "no rex");
+        assert!(rex.methods().is_empty());
+        assert!(!taken.get());
+    }
+
     #[test]
     fn the_loop_exits_without_drawing_once_the_roster_is_done() {
         let rex = Fake::default();
@@ -4174,6 +4779,73 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_found_by_the_exit_check_is_drawn_at_once() {
+        // The model says done, but the confirming listing finds a worker.
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:a", "label": "fix", "placement": "detached"}]}),
+        );
+        let meta = json!({"lead": "block:lead", "task": "t"}).to_string();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"id": "meta", "app": "rexlead", "state": "idle", "msg": meta}]}),
+        );
+        let dir = crate::lock::temp_dir("tui-run-found");
+        let mut a = app(&rex);
+        a.pin = dir.join("pin");
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Term(press('q'))).unwrap();
+        let (res, screen) = run_loop(&mut a, &tx, &rx);
+        res.unwrap();
+        assert!(screen.contains("fix"), "{screen}");
+        // The pass sized the layer for that worker's line too.
+        assert_eq!(a.fit.want, 1);
+    }
+
+    #[test]
+    fn keys_held_by_the_exit_check_act_on_the_worker_it_found() {
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let dir = crate::lock::temp_dir("tui-run-held-keys");
+        let mut a = app(&rex);
+        a.pin = dir.join("pin");
+        let Some(long_ago) =
+            Instant::now().checked_sub(EXIT_UNCONFIRMED_AFTER + Duration::from_secs(1))
+        else {
+            return; // A monotonic clock this young can't say "long ago".
+        };
+        a.confirm_failing_since = Some(long_ago);
+        let meta = crate::model::Record {
+            app: "rexlead".into(),
+            state: "idle".into(),
+            msg: Some(r#"{"lead":"block:lead"}"#.into()),
+            updated_at: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        // A worker starts while every listing fails; Enter and q wait behind it.
+        for msg in [
+            Msg::Rex(Some(Event::BlockCreated("block:a".into()))),
+            Msg::Rex(Some(Event::Status {
+                block: "block:a".into(),
+                id: "meta".into(),
+                record: meta,
+            })),
+            Msg::Term(key(KeyCode::Enter)),
+            Msg::Term(press('q')),
+        ] {
+            tx.send(msg).unwrap();
+        }
+        let (res, _) = run_loop(&mut a, &tx, &rx);
+        res.unwrap();
+        assert_eq!(
+            a.selected, None,
+            "Enter picks the first row without selecting"
+        );
+        assert_eq!(rex.params("session.move_block")[0]["block_id"], "block:a");
+    }
+
+    #[test]
     fn input_held_by_an_unconfirmed_exit_is_handled_first() {
         let rex = Fake::default();
         rex.fail("session.list_blocks");
@@ -4248,20 +4920,124 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_rex_keeps_refusing_stops_being_retried() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        rex.fail("session.resize_layer");
+        let mut a = app(&rex);
+        a.model.me = Some("block:roster".into());
+        a.note_rows(3);
+        let mut fits = 0;
+        while a.fit.dirty || a.fit.retry_at.is_some() {
+            a.fit.retry_at = a.fit.retry_at.map(|_| Instant::now());
+            a.fit_if_due();
+            fits += 1;
+            assert!(fits < 100, "never stops");
+        }
+        let budget = (0..).map_while(size::retry_delay).count();
+        assert_eq!(rex.params("session.resize_layer").len(), budget + 1);
+        assert_eq!(a.fit.attempts, 0);
+    }
+
+    #[test]
+    fn a_move_that_lands_gets_fresh_retries() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        let mut a = app(&rex);
+        a.model.me = Some("block:gone".into());
+        a.fit.place = true;
+        a.fit_layer();
+        assert_eq!(a.fit.retries, 1);
+        a.model.me = Some("block:roster".into());
+        a.fit.retry_at = Some(Instant::now());
+        a.fit_if_due();
+        assert_eq!((a.fit.retries, a.fit.retry_at), (0, None));
+    }
+
+    #[test]
+    fn a_fit_that_lands_drops_its_pending_retry() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        let undrawn = json!({"rows": 24, "columns": 80, "desired": []});
+        rex.on("block:roster size", undrawn);
+        let mut a = app(&rex);
+        a.model.me = Some("block:roster".into());
+        a.note_rows(3);
+        a.fit_layer();
+        assert!(a.fit.retry_at.is_some(), "the fit is retried");
+        // Drawn, and fitted before the retry is due.
+        rex.on(
+            "block:roster size",
+            json!({"rows": 1, "desired": [{"rows": 1}]}),
+        );
+        a.fit.dirty = true;
+        a.fit_layer();
+        assert_eq!(rex.params("session.resize_layer").len(), 1);
+        // A failed move after that is retried as a move, not as a fit.
+        a.model.me = Some("block:gone".into());
+        a.fit.place = true;
+        a.fit_layer();
+        assert_eq!(a.fit.attempts, 1);
+        a.model.me = Some("block:roster".into());
+        a.fit.retry_at = Some(Instant::now());
+        a.fit_if_due();
+        assert_eq!(a.fit.attempts, 1, "no fit was due, so none ran");
+    }
+
+    #[test]
+    fn one_pass_takes_one_retry() {
+        let rex = Fake::default();
+        let mut a = following(&rex);
+        // Not drawn yet, and the move after the lead is refused.
+        rex.fail("session.resize_layer");
+        rex.on("session.view", laid_out(LEFT_HALF, START));
+        a.fit.dirty = true;
+        view_pass(&mut a);
+        assert_eq!(rex.params("session.resize_layer").len(), 1);
+        assert_eq!(a.fit.retries, 1);
+    }
+
+    #[test]
+    fn a_refused_resize_clears_its_error_after_a_refit() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        rex.fail("session.resize_layer");
+        let mut a = app(&rex);
+        a.model.me = Some("block:roster".into());
+        a.note_rows(3);
+        a.fit_layer();
+        assert!(a.error.is_some());
+        // New rows start a new fit before the retry; that one is taken.
+        rex.heal();
+        a.note_rows(4);
+        a.note_columns(30);
+        a.fit_layer();
+        assert_eq!(rex.params("session.resize_layer").len(), 2);
+        assert_eq!(a.error, None);
+    }
+
+    #[test]
     fn a_fit_needs_its_own_block() {
         let rex = Fake::default();
         sized(&rex, 1);
         let mut a = app(&rex);
         a.model.me = None;
         a.note_rows(3);
+        a.fit.place = true;
         a.fit_layer();
         assert!(rex.methods().is_empty());
-        assert!(!a.fit.dirty, "the request is used up");
+        assert!(
+            a.fit.dirty && a.fit.place,
+            "the request waits for the block"
+        );
         assert_eq!(a.fit.retry_at, None);
+        a.model.me = Some("block:roster".into());
+        a.fit_if_due();
+        assert_eq!(rex.params("session.resize_layer").len(), 1);
     }
 
     #[test]
-    fn a_view_without_the_roster_layer_retries_only_a_resize() {
+    fn a_view_without_the_roster_layer_retries_the_move() {
         let rex = Fake::default();
         sized(&rex, 1);
         let mut a = app(&rex);
@@ -4269,9 +5045,12 @@ mod tests {
         a.fit.place = true;
         a.fit_layer();
         assert_eq!(rex.methods(), ["session.view"]);
-        // Pins current behaviour; suspected bug: fit.place is taken before the
-        // view is fetched, so a failed or layerless view drops the move for good.
-        assert_eq!(a.fit.retry_at, None, "a move alone isn't retried");
+        assert!(a.fit.retry_at.is_some(), "the move is retried");
+        assert_eq!(a.fit.retries, 1);
+        a.fit.retry_at = Some(Instant::now());
+        a.fit_if_due();
+        assert_eq!(rex.methods(), ["session.view", "session.view"]);
+        assert!(!a.fit.dirty, "a move is retried as a move, not a fit");
 
         a.note_rows(3);
         a.fit_layer();
@@ -4292,8 +5071,17 @@ mod tests {
         assert!(a.error.as_deref().unwrap().contains("session.resize_layer"));
         // Where it was, not where the failed resize would have put it.
         assert_eq!(a.follow.set, Some([0.72, 0.02, 0.27, 0.12]));
-        // Pins current behaviour; suspected bug: a failed resize still counts as
-        // an attempt and sets last_resize, and is never retried.
-        assert_eq!(a.fit.attempts, 1, "the attempt still counts");
+        assert_eq!(a.fit.attempts, 0, "a failed resize is no attempt");
+        assert_eq!(a.fit.last_resize, None);
+        assert!(a.fit.retry_at.is_some(), "the resize is retried");
+
+        rex.heal();
+        a.fit.retry_at = Some(Instant::now());
+        a.fit_if_due();
+        assert_eq!(rex.params("session.resize_layer").len(), 2);
+        assert_ne!(a.follow.set, Some([0.72, 0.02, 0.27, 0.12]));
+        assert_eq!(a.error, None, "the resize took on the retry");
+        assert_eq!(a.fit.attempts, 1);
+        assert_eq!((a.fit.retries, a.fit.retry_at), (0, None));
     }
 }
