@@ -4767,16 +4767,81 @@ mod tests {
     }
 
     #[test]
+    fn a_move_that_lands_gets_fresh_retries() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        let mut a = app(&rex);
+        a.model.me = Some("block:gone".into());
+        a.fit.place = true;
+        a.fit_layer();
+        assert_eq!(a.fit.retries, 1);
+        a.model.me = Some("block:roster".into());
+        a.fit.retry_at = Some(Instant::now());
+        a.fit_if_due();
+        assert_eq!((a.fit.retries, a.fit.retry_at), (0, None));
+    }
+
+    #[test]
+    fn a_fit_that_lands_drops_its_pending_retry() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        let undrawn = json!({"rows": 24, "columns": 80, "desired": []});
+        rex.on("block:roster size", undrawn);
+        let mut a = app(&rex);
+        a.model.me = Some("block:roster".into());
+        a.note_rows(3);
+        a.fit_layer();
+        assert!(a.fit.retry_at.is_some(), "the fit is retried");
+        // Drawn, and fitted before the retry is due.
+        rex.on(
+            "block:roster size",
+            json!({"rows": 1, "desired": [{"rows": 1}]}),
+        );
+        a.fit.dirty = true;
+        a.fit_layer();
+        assert_eq!(rex.params("session.resize_layer").len(), 1);
+        // A failed move after that is retried as a move, not as a fit.
+        a.model.me = Some("block:gone".into());
+        a.fit.place = true;
+        a.fit_layer();
+        assert_eq!(a.fit.attempts, 1);
+        a.model.me = Some("block:roster".into());
+        a.fit.retry_at = Some(Instant::now());
+        a.fit_if_due();
+        assert_eq!(a.fit.attempts, 1, "no fit was due, so none ran");
+    }
+
+    #[test]
+    fn one_pass_takes_one_retry() {
+        let rex = Fake::default();
+        let mut a = following(&rex);
+        // Not drawn yet, and the move after the lead is refused.
+        rex.fail("session.resize_layer");
+        rex.on("session.view", laid_out(LEFT_HALF, START));
+        a.fit.dirty = true;
+        view_pass(&mut a);
+        assert_eq!(rex.params("session.resize_layer").len(), 1);
+        assert_eq!(a.fit.retries, 1);
+    }
+
+    #[test]
     fn a_fit_needs_its_own_block() {
         let rex = Fake::default();
         sized(&rex, 1);
         let mut a = app(&rex);
         a.model.me = None;
         a.note_rows(3);
+        a.fit.place = true;
         a.fit_layer();
         assert!(rex.methods().is_empty());
-        assert!(!a.fit.dirty, "the request is used up");
+        assert!(
+            a.fit.dirty && a.fit.place,
+            "the request waits for the block"
+        );
         assert_eq!(a.fit.retry_at, None);
+        a.model.me = Some("block:roster".into());
+        a.fit_if_due();
+        assert_eq!(rex.params("session.resize_layer").len(), 1);
     }
 
     #[test]
@@ -4823,6 +4888,7 @@ mod tests {
         a.fit_if_due();
         assert_eq!(rex.params("session.resize_layer").len(), 2);
         assert_ne!(a.follow.set, Some([0.72, 0.02, 0.27, 0.12]));
+        assert_eq!(a.error, None, "the resize took on the retry");
         assert_eq!(a.fit.attempts, 1);
         assert_eq!((a.fit.retries, a.fit.retry_at), (0, None));
     }
