@@ -167,7 +167,8 @@ pub fn run(
 /// The rename to `label` failed with `err`, so the session keeps its old
 /// name, and it keeps its old pin too: put back `before`, the pin as it
 /// was. Not if the pin was written since by a writer that couldn't take
-/// the lock, such as a roster leaving without it. The error to report.
+/// the lock, such as a roster leaving without it. Returns the error to
+/// report.
 fn restore(pin: &Path, label: &str, before: Option<String>, err: anyhow::Error) -> anyhow::Error {
     if read(pin).as_deref() != Some(label) {
         return err;
@@ -340,13 +341,15 @@ mod tests {
 
     #[test]
     fn pin_fails_when_its_lock_cannot_be_taken() {
-        let dir = lock::temp_dir("pin-no-lock");
+        let tmp = lock::temp_dir("pin-no-lock");
+        lock::make_dir(&tmp).unwrap();
         // A file where the lock directory should be.
-        std::fs::write(&*dir, "").unwrap();
+        let dir = tmp.join("pins");
+        std::fs::write(&dir, "").unwrap();
         let rex = Fake::default();
-        assert!(run(&rex, "s", "L", Some("mine"), &dir).is_err());
+        let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
+        assert!(format!("{err:#}").starts_with("creating "), "{err:#}");
         assert!(rex.methods().is_empty());
-        let _ = std::fs::remove_file(&*dir);
     }
 
     #[test]
