@@ -661,6 +661,9 @@ mod tests {
         assert_eq!(parse_utc("2026-11-01t11:05:52.28996z"), Some(T0));
         assert_eq!(parse_utc("2026-11-01T11:05:52.28996-00:00"), Some(T0));
         assert_eq!(parse_utc("2000-02-29T00:00:00Z"), Some(951_782_400));
+        // A century year is a leap year only when it divides by 400.
+        assert_eq!(parse_utc("2100-02-29T00:00:00Z"), None);
+        assert_eq!(parse_utc("2100-03-01T00:00:00Z"), Some(4_107_542_400));
         assert_eq!(parse_utc("1999-12-31T23:59:59Z"), Some(946_684_799));
         assert_eq!(parse_utc("2000-01-01T00:00:00Z"), Some(946_684_800));
         // Before the epoch doesn't fit in u64.
