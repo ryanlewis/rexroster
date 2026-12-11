@@ -342,102 +342,145 @@ where
 {
     let (tx, rx) = mpsc::channel();
     let input_tx = tx.clone();
-    let mut streams = Streams::new(tx.clone(), Msg::Feed);
-    let probe_tx = tx.clone();
     // Subscribe before the first refresh so nothing falls between them.
-    let stop_events = events(&session, tx)?;
+    let stop_events = events(&session, tx.clone())?;
     let clis: Vec<rex::Cli> = settings.sources.iter().map(Source::cli).collect();
-    let count = settings.sources.len();
-    let remotes = settings
-        .sources
-        .into_iter()
-        .zip(&clis)
-        .map(|(source, cli)| Feed::new(source, cli, Model::new(lead.clone(), None, now())))
-        .collect();
-    let mut app = App {
-        rex,
-        session,
-        model: Model::new(lead, me, now()),
-        remotes,
-        connect: Box::new(move |i, source: &Source, generation| {
-            streams.connect(i, source, generation)
-        }),
-        probe: Box::new(move |i, source: &Source| {
-            let (source, tx) = (source.clone(), probe_tx.clone());
-            std::thread::spawn(move || {
-                let res = rex::list_blocks(&source.cli(), &source.session)
-                    .map(drop)
-                    .map_err(|err| format!("{err:#}"));
-                let _ = tx.send(Msg::Reachable(i, res));
-            });
-        }),
-        probing: vec![false; count],
-        remote_errors: vec![None; count],
-        selected: None,
-        list_area: Rect::default(),
-        offset: 0,
-        line_owner: Vec::new(),
-        width: 0,
-        focused: false,
-        last_click: None,
-        error: None,
-        config_error: settings.error,
-        pin_error: None,
-        fit: Fit::default(),
-        row_scale: size::RowScale::default(),
-        view: None,
-        spin_start: Instant::now(),
-        opts: settings.opts,
-        config_path: settings.path,
-        panel: None,
-        panel_area: Rect::default(),
-        pin: settings.pin,
-        guard: pin::Guard::default(),
-        leaving: None,
-        confirm_failing_since: None,
-        held: Vec::new(),
-        held_needs: Needs::default(),
-        follow: Follow::default(),
-        reset_area: Rect::default(),
-    };
-    // A panic is caught only to clean up as any other ending would, then
-    // goes on. If cleaning up panics too, the first panic is the one that
-    // goes on.
-    let result = match catch_unwind(AssertUnwindSafe(|| {
-        app.model.refresh(app.rex, &app.session, now())
-    })) {
-        Ok(Ok(())) => match catch_unwind(AssertUnwindSafe(|| terminal(input_tx))) {
-            Ok((mut terminal, restore, after_panic)) => {
-                let run = catch_unwind(AssertUnwindSafe(|| {
-                    app.reconnect(now());
-                    // A worker minimized before the roster started gets no
-                    // view event.
-                    app.sync(Needs {
-                        view: true,
-                        blocks: false,
-                    });
-                    app.run(&mut terminal, &rx)
-                }));
-                // Nothing reverts once the roster is gone, so leave however
-                // the roster ends. The pin goes only if the roster's label did.
-                let left = catch_unwind(AssertUnwindSafe(|| app.leave()));
-                if run.is_ok() && left.is_ok() {
-                    restore();
-                } else {
-                    after_panic();
-                }
-                run.and_then(|res| left.map(|()| res))
-            }
-            Err(panic) => {
-                let _ = catch_unwind(AssertUnwindSafe(|| app.leave()));
-                Err(panic)
-            }
-        },
-        other => other,
-    };
+    let mut app = App::new(rex, &clis, tx, lead, session, me, settings);
+    let result = app.run_guarded(terminal, input_tx, &rx);
     // Stop the event stream however the roster ends.
     stop_events();
     result.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+impl<'a> App<'a> {
+    /// A roster for `lead` in `session`, its remote feeds read through
+    /// `clis`; what they stream, and the answers when a remote is checked,
+    /// go to `tx`.
+    fn new(
+        rex: &'a dyn Rex,
+        clis: &'a [rex::Cli],
+        tx: Sender<Msg>,
+        lead: String,
+        session: String,
+        me: Option<String>,
+        settings: Settings,
+    ) -> Self {
+        let mut streams = Streams::new(tx.clone(), Msg::Feed);
+        let count = settings.sources.len();
+        let remotes = settings
+            .sources
+            .into_iter()
+            .zip(clis)
+            .map(|(source, cli)| Feed::new(source, cli, Model::new(lead.clone(), None, now())))
+            .collect();
+        App {
+            rex,
+            session,
+            model: Model::new(lead, me, now()),
+            remotes,
+            connect: Box::new(move |i, source: &Source, generation| {
+                streams.connect(i, source, generation)
+            }),
+            probe: Box::new(move |i, source: &Source| {
+                let (source, tx) = (source.clone(), tx.clone());
+                std::thread::spawn(move || {
+                    let res = rex::list_blocks(&source.cli(), &source.session)
+                        .map(drop)
+                        .map_err(|err| format!("{err:#}"));
+                    let _ = tx.send(Msg::Reachable(i, res));
+                });
+            }),
+            probing: vec![false; count],
+            remote_errors: vec![None; count],
+            selected: None,
+            list_area: Rect::default(),
+            offset: 0,
+            line_owner: Vec::new(),
+            width: 0,
+            focused: false,
+            last_click: None,
+            error: None,
+            config_error: settings.error,
+            pin_error: None,
+            fit: Fit::default(),
+            row_scale: size::RowScale::default(),
+            view: None,
+            spin_start: Instant::now(),
+            opts: settings.opts,
+            config_path: settings.path,
+            panel: None,
+            panel_area: Rect::default(),
+            pin: settings.pin,
+            guard: pin::Guard::default(),
+            leaving: None,
+            confirm_failing_since: None,
+            held: Vec::new(),
+            held_needs: Needs::default(),
+            follow: Follow::default(),
+            reset_area: Rect::default(),
+        }
+    }
+
+    /// Refresh, take over the terminal and run, then leave and hand the
+    /// terminal back. A panic is caught only to clean up as any other
+    /// ending would, and is given back to go on. If cleaning up panics too,
+    /// the first panic is the one that goes on.
+    fn run_guarded<B: Backend>(
+        &mut self,
+        terminal: impl FnOnce(Sender<Msg>) -> (Terminal<B>, Undo, Undo),
+        input_tx: Sender<Msg>,
+        rx: &Receiver<Msg>,
+    ) -> std::thread::Result<Result<()>>
+    where
+        B::Error: Send + Sync + 'static,
+    {
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.model.refresh(self.rex, &self.session, now())
+        })) {
+            Ok(Ok(())) => match catch_unwind(AssertUnwindSafe(|| terminal(input_tx))) {
+                Ok((mut terminal, restore, after_panic)) => {
+                    self.run_then_leave(&mut terminal, rx, restore, after_panic)
+                }
+                Err(panic) => {
+                    let _ = catch_unwind(AssertUnwindSafe(|| self.leave()));
+                    Err(panic)
+                }
+            },
+            other => other,
+        }
+    }
+
+    /// Run on `terminal`, then leave, then hand the terminal back with
+    /// `restore`, or with `after_panic` if either panicked.
+    fn run_then_leave<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        rx: &Receiver<Msg>,
+        restore: Undo,
+        after_panic: Undo,
+    ) -> std::thread::Result<Result<()>>
+    where
+        B::Error: Send + Sync + 'static,
+    {
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            self.reconnect(now());
+            // A worker minimized before the roster started gets no view event.
+            self.sync(Needs {
+                view: true,
+                blocks: false,
+            });
+            self.run(terminal, rx)
+        }));
+        // Nothing reverts once the roster is gone, so leave however the
+        // roster ends. The pin goes only if the roster's label did.
+        let left = catch_unwind(AssertUnwindSafe(|| self.leave()));
+        if run.is_ok() && left.is_ok() {
+            restore();
+        } else {
+            after_panic();
+        }
+        run.and_then(|res| left.map(|()| res))
+    }
 }
 
 /// Turn off the mouse capture and focus reports that `run` turns on.
