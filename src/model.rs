@@ -466,18 +466,44 @@ impl Model {
 
 /// Parse an RFC 3339 UTC time such as `2026-11-01T11:05:52.28996Z` into Unix seconds.
 pub fn parse_utc(s: &str) -> Option<u64> {
-    let s = s
-        .strip_suffix(['Z', 'z'])
+    let (date, time) = strip_utc(s)?.split_once(['T', 't'])?;
+    let (y, m, d) = parse_date(date)?;
+    let secs = parse_time(time)?;
+    u64::try_from(days_from_civil(y, m, d) * 86_400 + secs).ok()
+}
+
+/// `s` without its UTC designator: `Z`, `+00:00` or `-00:00`.
+fn strip_utc(s: &str) -> Option<&str> {
+    s.strip_suffix(['Z', 'z'])
         .or_else(|| s.strip_suffix("+00:00"))
-        .or_else(|| s.strip_suffix("-00:00"))?;
-    let (date, time) = s.split_once(['T', 't'])?;
-    let mut d = date.splitn(3, '-');
+        .or_else(|| s.strip_suffix("-00:00"))
+}
+
+/// `YYYY-MM-DD` as year, month and day, if it is a real date.
+fn parse_date(s: &str) -> Option<(i64, i64, i64)> {
+    let mut d = s.splitn(3, '-');
     let (y, m, day) = (
         digits(d.next()?, 4)?,
         digits(d.next()?, 2)?,
         digits(d.next()?, 2)?,
     );
-    let (time, frac) = time.split_once('.').unwrap_or((time, "0"));
+    ((1..=12).contains(&m) && (1..=days_in_month(y, m)).contains(&day)).then_some((y, m, day))
+}
+
+/// The number of days in month `m` of year `y`.
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// `HH:MM:SS` with an optional fraction, as whole seconds into the day.
+/// `23:59:60` is a leap second; no other second is past 59.
+fn parse_time(s: &str) -> Option<i64> {
+    let (time, frac) = s.split_once('.').unwrap_or((s, "0"));
     if !is_digits(frac) {
         return None;
     }
@@ -487,29 +513,19 @@ pub fn parse_utc(s: &str) -> Option<u64> {
         digits(t.next()?, 2)?,
         digits(t.next()?, 2)?,
     );
-    let month_days = match m {
-        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    if !(1..=12).contains(&m)
-        || !(1..=month_days).contains(&day)
-        || hh > 23
-        || mm > 59
-        || ss > 59 && !(ss == 60 && hh == 23 && mm == 59)
-    {
-        return None;
-    }
-    // Howard Hinnant's days_from_civil.
+    let leap = ss == 60 && hh == 23 && mm == 59;
+    (hh <= 23 && mm <= 59 && (ss <= 59 || leap)).then_some(hh * 3600 + mm * 60 + ss)
+}
+
+/// Days from 1970-01-01 to a date: Howard Hinnant's `days_from_civil`.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    u64::try_from(days * 86_400 + hh * 3600 + mm * 60 + ss).ok()
+    era * 146_097 + doe - 719_468
 }
 
 /// Whether `s` is one or more ASCII digits.
@@ -661,6 +677,9 @@ mod tests {
         assert_eq!(parse_utc("2026-11-01t11:05:52.28996z"), Some(T0));
         assert_eq!(parse_utc("2026-11-01T11:05:52.28996-00:00"), Some(T0));
         assert_eq!(parse_utc("2000-02-29T00:00:00Z"), Some(951_782_400));
+        // A century year is a leap year only when it divides by 400.
+        assert_eq!(parse_utc("2100-02-29T00:00:00Z"), None);
+        assert_eq!(parse_utc("2100-03-01T00:00:00Z"), Some(4_107_542_400));
         assert_eq!(parse_utc("1999-12-31T23:59:59Z"), Some(946_684_799));
         assert_eq!(parse_utc("2000-01-01T00:00:00Z"), Some(946_684_800));
         // Before the epoch doesn't fit in u64.
