@@ -104,7 +104,7 @@ By default the roster has no frame or title, because Rex's pane title already na
 - the worker's source, when any worker is in [another source](#remote-sources)
 - how long it has been in its state, except while it is working, when this is blank. After subagents, this counts from when the last one stopped
 
-Press `v` for the expanded view. Each worker then has a line with its label and time, then the record's message wrapped to the pane width (at most 3 lines), then its task in dim text if that differs from the message. When there is no message, the task takes its place. When the record carries the worker's `cwd`, that path in the message shows as `.`, and a leading `cd <cwd> && ` or `cd <cwd>; ` is dropped.
+Press `v` for the expanded view. Each worker then has a line with its label and time, then the record's message wrapped to the pane width (at most 3 lines), then its task in dim text if that differs from the message. When there is no message, the task takes its place. When the record carries the worker's `cwd`, that path in the message shows as `.`, and a leading `cd <cwd> && ` or `cd <cwd>; ` is dropped, with the path quoted or ending in `/` or not.
 
 | Key | Action |
 | --- | --- |
