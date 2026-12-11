@@ -158,26 +158,33 @@ pub fn run(
     // Pin first, so the roster sees our rename as the pinned label.
     let before = read(&pin);
     write(&pin, &label)?;
-    let err = match apply(rex, session, &label) {
-        Ok(warning) => return Ok(Pinned { label, warning }),
-        Err(err) => err,
-    };
-    // The session keeps its old name, so it keeps its old pin too, unless
-    // the pin was written since by a writer that couldn't take the lock,
-    // such as a roster leaving without it.
-    if read(&pin).as_deref() == Some(&label) {
-        match before {
-            Some(b) => {
-                if let Err(e) = write(&pin, &b) {
-                    return Err(err.context(format!(
-                        "renaming the session failed, and putting the old pin back failed too: {e:#}"
-                    )));
-                }
-            }
-            None => release(&pin),
+    match apply(rex, session, &label) {
+        Ok(warning) => Ok(Pinned { label, warning }),
+        Err(err) => Err(restore(&pin, &label, before, err)),
+    }
+}
+
+/// The rename to `label` failed with `err`, so the session keeps its old
+/// name, and it keeps its old pin too: put back `before`, the pin as it
+/// was. Not if the pin was written since by a writer that couldn't take
+/// the lock, such as a roster leaving without it. Returns the error to
+/// report.
+fn restore(pin: &Path, label: &str, before: Option<String>, err: anyhow::Error) -> anyhow::Error {
+    if read(pin).as_deref() != Some(label) {
+        return err;
+    }
+    match before {
+        Some(b) => match write(pin, &b) {
+            Ok(()) => err,
+            Err(e) => err.context(format!(
+                "renaming the session failed, and putting the old pin back failed too: {e:#}"
+            )),
+        },
+        None => {
+            release(pin);
+            err
         }
     }
-    Err(err)
 }
 
 /// Rename the session to `label` unless it already has it. `Ok(None)` when
@@ -305,16 +312,60 @@ mod tests {
     }
 
     #[test]
+    fn pin_without_a_label_fails_when_the_session_has_none_to_read() {
+        let dir = lock::temp_dir("pin-no-label");
+        let rex = Fake::default();
+        rex.on("session.view", json!({"label": ""}));
+        let err = run(&rex, "s", "L", None, &dir).unwrap_err();
+        assert_eq!(format!("{err:#}"), "the session has no label to pin");
+        rex.fail("session.view");
+        let err = run(&rex, "s", "L", None, &dir).unwrap_err();
+        assert!(format!("{err:#}").contains("session.view: boom"), "{err:#}");
+        // Nothing was pinned or renamed.
+        assert_eq!(read(&path(&dir, "s", "L")), None);
+        assert!(rex.params("session.set_label").is_empty());
+    }
+
+    #[test]
+    fn a_pin_that_cannot_be_written_renames_nothing() {
+        let dir = lock::temp_dir("pin-unwritable");
+        let p = path(&dir, "s", "L");
+        // A non-empty directory where the pin goes: the rename into place fails.
+        lock::make_dir(&dir).unwrap();
+        std::fs::create_dir_all(p.join("x")).unwrap();
+        let rex = Fake::default();
+        let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
+        assert!(format!("{err:#}").starts_with("writing "), "{err:#}");
+        assert!(rex.methods().is_empty());
+    }
+
+    #[test]
+    fn pin_fails_when_its_lock_cannot_be_taken() {
+        let tmp = lock::temp_dir("pin-no-lock");
+        lock::make_dir(&tmp).unwrap();
+        // A file where the lock directory should be.
+        let dir = tmp.join("pins");
+        std::fs::write(&dir, "").unwrap();
+        let rex = Fake::default();
+        let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
+        assert!(format!("{err:#}").starts_with("creating "), "{err:#}");
+        assert!(rex.methods().is_empty());
+    }
+
+    #[test]
     fn a_failed_rename_puts_the_old_pin_back() {
         let dir = lock::temp_dir("pin-run-fail");
         let p = path(&dir, "s", "L");
         let rex = Fake::default();
         rex.on("session.view", json!({"label": "worker-name"}));
         rex.fail("session.set_label");
-        assert!(run(&rex, "s", "L", Some("mine"), &dir).is_err());
+        let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
+        // The exact message `rexroster pin` prints.
+        assert_eq!(format!("{err:#}"), "session.set_label: boom");
         assert_eq!(read(&p), None);
         write(&p, "old").unwrap();
-        assert!(run(&rex, "s", "L", Some("mine"), &dir).is_err());
+        let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
+        assert_eq!(format!("{err:#}"), "session.set_label: boom");
         assert_eq!(read(&p).as_deref(), Some("old"));
     }
 
@@ -409,9 +460,15 @@ mod tests {
         rex.fail("session.set_label");
         let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
         assert_eq!(err.root_cause().to_string(), "session.set_label: boom");
-        assert!(
-            format!("{err:#}").contains("putting the old pin back failed too"),
-            "{err:#}"
+        // The exact message `rexroster pin` prints.
+        let eisdir = std::io::Error::from_raw_os_error(libc::EISDIR);
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "renaming the session failed, and putting the old pin back failed too: \
+                 writing {}: {eisdir}: session.set_label: boom",
+                p.display()
+            )
         );
     }
 
