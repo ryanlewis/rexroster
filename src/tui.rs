@@ -429,25 +429,7 @@ impl<'a> App<'a> {
         })) {
             Ok(Ok(())) => match catch_unwind(AssertUnwindSafe(|| terminal(input_tx))) {
                 Ok((mut terminal, restore, after_panic)) => {
-                    let run = catch_unwind(AssertUnwindSafe(|| {
-                        self.reconnect(now());
-                        // A worker minimized before the roster started gets no
-                        // view event.
-                        self.sync(Needs {
-                            view: true,
-                            blocks: false,
-                        });
-                        self.run(&mut terminal, rx)
-                    }));
-                    // Nothing reverts once the roster is gone, so leave however
-                    // the roster ends. The pin goes only if the roster's label did.
-                    let left = catch_unwind(AssertUnwindSafe(|| self.leave()));
-                    if run.is_ok() && left.is_ok() {
-                        restore();
-                    } else {
-                        after_panic();
-                    }
-                    run.and_then(|res| left.map(|()| res))
+                    self.run_then_leave(&mut terminal, rx, restore, after_panic)
                 }
                 Err(panic) => {
                     let _ = catch_unwind(AssertUnwindSafe(|| self.leave()));
@@ -456,6 +438,38 @@ impl<'a> App<'a> {
             },
             other => other,
         }
+    }
+
+    /// Run on `terminal`, then leave, then hand the terminal back with
+    /// `restore`, or with `after_panic` if either panicked.
+    fn run_then_leave<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        rx: &Receiver<Msg>,
+        restore: Undo,
+        after_panic: Undo,
+    ) -> std::thread::Result<Result<()>>
+    where
+        B::Error: Send + Sync + 'static,
+    {
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            self.reconnect(now());
+            // A worker minimized before the roster started gets no view event.
+            self.sync(Needs {
+                view: true,
+                blocks: false,
+            });
+            self.run(terminal, rx)
+        }));
+        // Nothing reverts once the roster is gone, so leave however the
+        // roster ends. The pin goes only if the roster's label did.
+        let left = catch_unwind(AssertUnwindSafe(|| self.leave()));
+        if run.is_ok() && left.is_ok() {
+            restore();
+        } else {
+            after_panic();
+        }
+        run.and_then(|res| left.map(|()| res))
     }
 }
 
