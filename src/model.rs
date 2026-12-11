@@ -94,32 +94,47 @@ pub fn strip_cwd(msg: &str, cwd: &str) -> String {
     out
 }
 
-/// `s` without a leading `cd <cwd> && ` or `cd <cwd>; `.
+/// `s` without a leading `cd <cwd> && ` or `cd <cwd>; `. The cwd may end
+/// in `/` and be quoted with `'` or `"`.
 fn drop_cd<'a>(s: &'a str, cwd: &str) -> &'a str {
-    s.strip_prefix("cd ")
-        .and_then(|r| r.strip_prefix(cwd))
-        .and_then(|r| r.strip_prefix(" && ").or_else(|| r.strip_prefix("; ")))
+    let Some(r) = s.strip_prefix("cd ") else {
+        return s;
+    };
+    ["", "'", "\""]
+        .into_iter()
+        .find_map(|q| {
+            let r = r.strip_prefix(q)?.strip_prefix(cwd)?;
+            let r = r.strip_prefix('/').unwrap_or(r).strip_prefix(q)?;
+            r.strip_prefix(" && ").or_else(|| r.strip_prefix("; "))
+        })
         .map_or(s, str::trim_start)
 }
 
 /// Push `s` onto `out` with `cwd` written `.` where it is a whole path: no
-/// path character or `/` before it and no path character after. Matches are
-/// found left to right without overlapping, so a whole-path `cwd` that
-/// overlaps an earlier rejected match is left as it is.
+/// path character or `/` before it and no path character after, and not
+/// straight after another that was shortened (that is a path under it).
 fn push_dotted(out: &mut String, s: &str, cwd: &str) {
     let path_char = |c: char| c.is_alphanumeric() || "_-.~".contains(c);
     let mut last = 0;
-    // The matches don't overlap, so each starts at or after `last`.
-    for (i, _) in s.match_indices(cwd) {
+    let mut from = 0;
+    while let Some(found) = s[from..].find(cwd) {
+        let i = from + found;
         let end = i + cwd.len();
         let before = s[..i].chars().next_back();
         let after = s[end..].chars().next();
-        if before.is_some_and(|c| path_char(c) || c == '/') || after.is_some_and(path_char) {
+        let nested = last > 0 && i == last;
+        if nested
+            || before.is_some_and(|c| path_char(c) || c == '/')
+            || after.is_some_and(path_char)
+        {
+            // Look again from the next character: a match may overlap this one.
+            from = i + s[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
         out.push_str(&s[last..i]);
         out.push('.');
         last = end;
+        from = end;
     }
     out.push_str(&s[last..]);
 }
@@ -656,6 +671,34 @@ mod tests {
             strip_cwd(&format!("ls {CWD}/a"), &format!("{CWD}/")),
             "ls ./a"
         );
+    }
+
+    #[test]
+    fn strip_cwd_drops_a_cd_with_a_trailing_slash_or_quotes() {
+        for cd in [
+            format!("cd {CWD}/ && cargo test"),
+            format!("cd '{CWD}' && cargo test"),
+            format!("cd \"{CWD}\"; cargo test"),
+            format!("cd '{CWD}/' && cargo test"),
+        ] {
+            assert_eq!(strip_cwd(&cd, CWD), "cargo test", "{cd}");
+        }
+        // Quotes must match.
+        assert_eq!(
+            strip_cwd(&format!("cd '{CWD}\" && ls"), CWD),
+            "cd '.\" && ls"
+        );
+    }
+
+    #[test]
+    fn strip_cwd_shortens_a_path_inside_one_that_ends_oddly() {
+        // A cwd whose last character isn't a path character: a copy of it
+        // right after a shortened one is a path under the cwd.
+        assert_eq!(strip_cwd("ls /a+/a+/x", "/a+"), "ls ./a+/x");
+        assert_eq!(strip_cwd("ls /a+ /a+", "/a+"), "ls . .");
+        assert_eq!(strip_cwd("/a+/x", "/a+"), "./x");
+        // A whole-path cwd overlapping a rejected match is still found.
+        assert_eq!(strip_cwd("y/x+/x+/x", "/x+/x"), "y/x+.");
     }
 
     #[test]
