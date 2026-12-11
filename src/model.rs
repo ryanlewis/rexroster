@@ -102,8 +102,10 @@ fn drop_cd<'a>(s: &'a str, cwd: &str) -> &'a str {
         .map_or(s, str::trim_start)
 }
 
-/// Push `s` onto `out` with each whole-path `cwd` in it written `.`: one
-/// with no path character or `/` before it and no path character after.
+/// Push `s` onto `out` with `cwd` written `.` where it is a whole path: no
+/// path character or `/` before it and no path character after. Matches are
+/// found left to right without overlapping, so a whole-path `cwd` that
+/// overlaps an earlier rejected match is left as it is.
 fn push_dotted(out: &mut String, s: &str, cwd: &str) {
     let path_char = |c: char| c.is_alphanumeric() || "_-.~".contains(c);
     let mut last = 0;
