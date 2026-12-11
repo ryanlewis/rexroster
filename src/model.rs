@@ -173,6 +173,44 @@ impl Block {
             b.records.insert(id, record);
         });
     }
+
+    /// Take `records` from a `program_status` answer. With `all` they
+    /// replace the block's own: those missing are removed and changed ones
+    /// set. Without, only records the block hasn't got are set, as an event
+    /// may already have brought a newer one.
+    fn load_records(&mut self, records: Vec<(String, Record)>, now: u64, all: bool) {
+        if all {
+            let gone: Vec<String> = self
+                .records
+                .keys()
+                .filter(|k| !records.iter().any(|(rid, _)| rid == *k))
+                .cloned()
+                .collect();
+            for rid in gone {
+                self.remove_record(&rid, now);
+            }
+        }
+        for (rid, record) in records {
+            if (all && self.records.get(&rid) != Some(&record)) || !self.records.contains_key(&rid)
+            {
+                self.set_record(rid, record, now);
+            }
+        }
+    }
+}
+
+/// The records in a `program_status` answer, with their ids. Entries
+/// without a state aren't records.
+fn status_records(status: &Value) -> Vec<(String, Record)> {
+    status["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let rid = r["id"].as_str().unwrap_or_default().to_owned();
+            Some((rid, Record::from_json(r)?))
+        })
+        .collect()
 }
 
 /// One line of the roster.
@@ -303,6 +341,27 @@ impl Model {
 
     fn list(&mut self, rex: &dyn Rex, session: &str, now: u64, all: bool) -> Result<()> {
         let list = rex::list_blocks(rex, session)?;
+        for id in self.take_listing(list, now, all) {
+            // A block that closes between the two calls just has no records.
+            let Ok(status) = rex.block_call(session, &id, "program_status") else {
+                continue;
+            };
+            let block = self
+                .blocks
+                .get_mut(&id)
+                .expect("take_listing keeps what it returns");
+            block.load_records(status_records(&status), now, all);
+        }
+        self.listed = true;
+        self.note_workers();
+        Ok(())
+    }
+
+    /// Bring `blocks` in line with a listing: drop those it doesn't name,
+    /// add new ones, and update labels and placement. Returns the blocks
+    /// whose records to fetch: the new ones, or with `all` every one. Each
+    /// is in `blocks` when this returns.
+    fn take_listing(&mut self, list: Vec<rex::BlockInfo>, now: u64, all: bool) -> Vec<String> {
         let mut fresh = Vec::new();
         self.blocks.retain(|id, _| list.iter().any(|b| &b.id == id));
         for info in list {
@@ -324,45 +383,7 @@ impl Model {
             block.label = info.label;
             block.placed = info.placed;
         }
-        for id in fresh {
-            // A block that closes between the two calls just has no records.
-            let Ok(status) = rex.block_call(session, &id, "program_status") else {
-                continue;
-            };
-            let block = self.blocks.get_mut(&id).expect("inserted above");
-            let records: Vec<(String, Record)> = status["records"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| {
-                    let rid = r["id"].as_str().unwrap_or_default().to_owned();
-                    Some((rid, Record::from_json(r)?))
-                })
-                .collect();
-            if all {
-                let gone: Vec<String> = block
-                    .records
-                    .keys()
-                    .filter(|k| !records.iter().any(|(rid, _)| rid == *k))
-                    .cloned()
-                    .collect();
-                for rid in gone {
-                    block.remove_record(&rid, now);
-                }
-            }
-            for (rid, record) in records {
-                // Unless resyncing, an event may already have brought a
-                // newer record.
-                if (all && block.records.get(&rid) != Some(&record))
-                    || !block.records.contains_key(&rid)
-                {
-                    block.set_record(rid, record, now);
-                }
-            }
-        }
-        self.listed = true;
-        self.note_workers();
-        Ok(())
+        fresh
     }
 
     fn note_workers(&mut self) {
@@ -889,6 +910,100 @@ mod tests {
         assert!(!m.should_exit(1));
         m.apply(Event::BlockClosed("block:b".into()), 2);
         assert!(m.should_exit(2));
+    }
+
+    /// A `session.list_blocks` answer listing `ids`, all detached.
+    fn listing(ids: &[&str]) -> serde_json::Value {
+        let blocks: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"block_id": id, "label": id, "placement": "detached"}))
+            .collect();
+        json!({ "blocks": blocks })
+    }
+
+    #[test]
+    fn only_blocks_new_since_an_earlier_listing_get_the_startup_grace() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        // The first listing finds blocks that were already there.
+        assert_eq!(m.blocks["block:a"].created, None);
+        rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
+        m.refresh(&rex, "s", 20).unwrap();
+        assert_eq!(m.blocks["block:a"].created, None);
+        assert_eq!(m.blocks["block:b"].created, Some(20));
+    }
+
+    #[test]
+    fn resync_drops_records_that_are_gone_and_keeps_the_rest() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let root = json!({"state": "working", "app": "claude-code"});
+        let meta = json!({"id": "meta", "state": "idle", "app": "rexlead", "msg": format!("{{\"lead\":\"{LEAD}\"}}")});
+        let sub = json!({"id": "sub", "state": "working", "app": "claude-code"});
+        rex.on(
+            "block:a program_status",
+            json!({"records": [root, meta, sub]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        let ids = |m: &Model| {
+            let mut ids: Vec<_> = m.blocks["block:a"].records.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&m), ["", "meta", "sub"]);
+        let since = m.blocks["block:a"].since;
+        rex.on("block:a program_status", json!({"records": [root, meta]}));
+        m.resync(&rex, "s", 20).unwrap();
+        assert_eq!(ids(&m), ["", "meta"]);
+        // Records that didn't change keep the worker's age.
+        assert_eq!(m.blocks["block:a"].since, since);
+        assert_eq!(since, Some(10));
+    }
+
+    #[test]
+    fn refresh_keeps_a_record_an_event_brought_but_resync_replaces_it() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"state": "idle", "app": "claude-code"}]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        // The event arrives before the listing that first fetches the block.
+        m.apply(
+            Event::Status {
+                block: "block:a".into(),
+                id: String::new(),
+                record: Record::from_json(&json!({"state": "working", "app": "claude-code"}))
+                    .unwrap(),
+            },
+            5,
+        );
+        m.refresh(&rex, "s", 10).unwrap();
+        assert_eq!(m.blocks["block:a"].records[""].state, "working");
+        m.resync(&rex, "s", 20).unwrap();
+        assert_eq!(m.blocks["block:a"].records[""].state, "idle");
+    }
+
+    #[test]
+    fn listing_skips_status_it_cannot_read() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
+        rex.fail("block:a program_status");
+        // A record without a state isn't one.
+        rex.on(
+            "block:b program_status",
+            json!({"records": [{"id": "x", "app": "claude-code"}, {"state": "idle"}]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        assert!(m.blocks["block:a"].records.is_empty());
+        let ids: Vec<_> = m.blocks["block:b"].records.keys().cloned().collect();
+        assert_eq!(ids, [""]);
+        assert!(m.listed());
     }
 
     #[test]
