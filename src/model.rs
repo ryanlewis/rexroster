@@ -88,31 +88,40 @@ pub fn strip_cwd(msg: &str, cwd: &str) -> String {
         Some(r) => ("Running ", r),
         None => ("", msg),
     };
-    let rest = rest
-        .strip_prefix("cd ")
-        .and_then(|r| r.strip_prefix(cwd))
-        .and_then(|r| r.strip_prefix(" && ").or_else(|| r.strip_prefix("; ")))
-        .map_or(rest, str::trim_start);
-    let path_char = |c: char| c.is_alphanumeric() || "_-.~".contains(c);
     let mut out = String::with_capacity(msg.len());
     out.push_str(lead);
+    push_dotted(&mut out, drop_cd(rest, cwd), cwd);
+    out
+}
+
+/// `s` without a leading `cd <cwd> && ` or `cd <cwd>; `.
+fn drop_cd<'a>(s: &'a str, cwd: &str) -> &'a str {
+    s.strip_prefix("cd ")
+        .and_then(|r| r.strip_prefix(cwd))
+        .and_then(|r| r.strip_prefix(" && ").or_else(|| r.strip_prefix("; ")))
+        .map_or(s, str::trim_start)
+}
+
+/// Push `s` onto `out` with `cwd` written `.` where it is a whole path: no
+/// path character or `/` before it and no path character after. Matches are
+/// found left to right without overlapping, so a whole-path `cwd` that
+/// overlaps an earlier rejected match is left as it is.
+fn push_dotted(out: &mut String, s: &str, cwd: &str) {
+    let path_char = |c: char| c.is_alphanumeric() || "_-.~".contains(c);
     let mut last = 0;
-    for (i, _) in rest.match_indices(cwd) {
+    // The matches don't overlap, so each starts at or after `last`.
+    for (i, _) in s.match_indices(cwd) {
         let end = i + cwd.len();
-        let before = rest[..i].chars().next_back();
-        let after = rest[end..].chars().next();
-        if i < last || before.is_some_and(|c| path_char(c) || c == '/') {
+        let before = s[..i].chars().next_back();
+        let after = s[end..].chars().next();
+        if before.is_some_and(|c| path_char(c) || c == '/') || after.is_some_and(path_char) {
             continue;
         }
-        if after.is_some_and(path_char) {
-            continue;
-        }
-        out.push_str(&rest[last..i]);
+        out.push_str(&s[last..i]);
         out.push('.');
         last = end;
     }
-    out.push_str(&rest[last..]);
-    out
+    out.push_str(&s[last..]);
 }
 
 #[derive(Debug, Clone, Default)]
