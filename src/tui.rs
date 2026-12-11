@@ -1167,13 +1167,22 @@ impl App<'_> {
     }
 
     /// A key press clears the errors, then goes to the panel while it is
-    /// open, else to the list. Ctrl+C always quits; q quits from the list.
+    /// open, else to the list. Ctrl+C always quits; q quits from the list;
+    /// other Ctrl, Super, Hyper and Meta chords do nothing.
     fn on_key(&mut self, k: &KeyEvent, rows: &[Row]) -> bool {
         self.error = None;
         self.config_error = None;
         self.pin_error = None;
-        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+        if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c' | 'C'))
+        {
             return true;
+        }
+        // No other chord is bound: Ctrl+L is not l. Alt is let through, as a
+        // quick Esc then a key arrives as Alt+key.
+        let chord =
+            KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
+        if k.modifiers.intersects(chord) {
+            return false;
         }
         if self.panel.is_some() {
             self.panel_key(k.code);
@@ -4187,15 +4196,51 @@ mod tests {
         assert!(a.panel.is_some());
         assert_eq!(a.config_error, None);
 
-        // Ctrl with another key acts as that key. Pins current behaviour;
-        // suspected bug: Ctrl+<key> was probably not meant to act (Ctrl+L focuses the lead).
+        // Ctrl+Shift+C quits too.
+        let shifted = KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert!(a.on_terminal_event(&TermEvent::Key(shifted), &[]));
+
+        // Any other Ctrl, Super, Hyper or Meta chord does nothing, in the list
+        // or the panel, though like any key press it clears the errors.
         let mut a = app(&rex);
         let rows = [
             row("block:1", "a", "idle", false),
             row("block:2", "b", "idle", false),
         ];
-        assert!(!a.on_terminal_event(&ctrl('j'), &rows));
-        assert_eq!(a.selected.as_deref(), Some("block:2"));
+        let chords = [
+            KeyModifiers::CONTROL,
+            KeyModifiers::SUPER,
+            KeyModifiers::HYPER,
+            KeyModifiers::META,
+        ];
+        let with = |m, c| TermEvent::Key(KeyEvent::new(KeyCode::Char(c), m));
+        a.error = Some("boom".into());
+        for m in chords {
+            for c in ['j', 'l', 'q', 'o', 'v'] {
+                assert!(!a.on_terminal_event(&with(m, c), &rows), "{m:?} {c}");
+            }
+        }
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        assert!(!a.on_terminal_event(&TermEvent::Key(enter), &rows));
+        assert_eq!(a.error, None);
+        assert_eq!(a.selected, None);
+        assert_eq!(a.opts, Options::default());
+        assert!(a.panel.is_none());
+        assert!(rex.methods().is_empty());
+
+        a.on_terminal_event(&press('o'), &rows);
+        a.on_terminal_event(&ctrl('j'), &rows);
+        a.on_terminal_event(&with(KeyModifiers::SUPER, 'j'), &rows);
+        assert_eq!(a.panel.as_ref().map(|p| p.cursor), Some(0));
+
+        // Alt still acts as the bare key: a quick Esc then a key arrives as
+        // Alt+key over a slow link, and must not be lost.
+        let mut a = app(&rex);
+        a.on_terminal_event(&with(KeyModifiers::ALT, 'o'), &rows);
+        assert!(a.panel.is_some());
     }
 
     #[test]
