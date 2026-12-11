@@ -544,6 +544,38 @@ mod tests {
     }
 
     #[test]
+    fn spawn_keeps_the_pin_of_a_roster_that_gave_up_its_label() {
+        // The roster a spawn opened gave up its label without getting going,
+        // keeping the pin; then its worker renamed the session.
+        let dir = locks();
+        let pin = pin::path(&dir, "s", LEAD);
+        pin::write(&pin, "lead name").unwrap();
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:r", "label": "roster (closing)"}]}),
+        );
+        rex.on(
+            "session.view",
+            json!({"label": "worker title", "windows": view()["windows"]}),
+        );
+        rex.on("session.new_block", json!({"block_id": "block:w"}));
+        rex.on("session.new_layer", json!({"layer_id": "layer:r"}));
+        let spec = Spawn {
+            lead: LEAD,
+            name: "w",
+            task: None,
+            cwd: None,
+            cmd: &["true".into()],
+        };
+        let out = spawn(&rex, "s", &spec, Path::new("/bin/rr"), None, &dir).unwrap();
+        assert!(out.pin_error.is_none());
+        assert_eq!(pin::read(&pin).as_deref(), Some("lead name"));
+        // No roster is open, so this spawn opens one, which keeps that label.
+        assert_eq!(rex.params("session.new_layer").len(), 1);
+    }
+
+    #[test]
     fn spawn_still_starts_the_worker_when_pinning_fails() {
         let rex = Fake::default();
         rex.fail("session.list_blocks");

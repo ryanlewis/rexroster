@@ -4762,6 +4762,29 @@ mod tests {
     }
 
     #[test]
+    fn a_roster_whose_events_cannot_start_gives_up_its_label() {
+        let rex = Fake::default();
+        let s = pinned();
+        let pin = s.pin.clone();
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo, Undo) {
+            unreachable!("the terminal is not taken")
+        };
+        let err = run_in(
+            &rex,
+            |_: &str, _| Err(anyhow::anyhow!("no rex")),
+            terminal,
+            "block:lead".into(),
+            "s".into(),
+            Some("block:me".into()),
+            s,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "no rex");
+        assert_eq!(rex.methods(), ["session.set_block_label"]);
+        assert_eq!(pin::read(&pin).as_deref(), Some("lead name"));
+    }
+
+    #[test]
     fn setup_fails_before_listing_when_the_event_stream_cannot_start() {
         let rex = Fake::default();
         let taken = std::cell::Cell::new(false);
