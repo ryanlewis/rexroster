@@ -3,6 +3,7 @@
 //! (ratatui only writes the cells that changed).
 
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -284,7 +285,7 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
             let _ = child.wait();
         }))
     };
-    let terminal = |tx| -> (DefaultTerminal, Undo) {
+    let terminal = |tx| -> (DefaultTerminal, Undo, Undo) {
         let terminal = ratatui::init();
         install_panic_hook();
         let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange);
@@ -293,7 +294,14 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
             let _ = restore_input(&mut std::io::stdout());
             ratatui::restore();
         });
-        (terminal, restore)
+        // After a panic the hook has already left raw mode and the
+        // alternate screen and printed the panic; restoring the screen again
+        // would move the cursor back over that. Input reporting goes off
+        // again (the hook turns it off too, so this is idempotent).
+        let after_panic = Box::new(|| {
+            let _ = restore_input(&mut std::io::stdout());
+        });
+        (terminal, restore, after_panic)
     };
     let me = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
     run_in(&cli, events, terminal, lead, session, me, settings)
@@ -306,11 +314,13 @@ type Undo = Box<dyn FnOnce()>;
 /// in, so tests can supply their own: the Rex client, `events` to start
 /// the session's event stream into a sender (giving back what stops it),
 /// `terminal` to take over the terminal and send its input on (giving back
-/// the terminal and what hands it back), and `me`, the roster's own block.
+/// the terminal, what hands it back, and what to do instead after a panic,
+/// once the panic hook has handed most of it back), and `me`, the roster's
+/// own block.
 fn run_in<B: Backend>(
     rex: &dyn Rex,
     events: impl FnOnce(&str, Sender<Msg>) -> Result<Undo>,
-    terminal: impl FnOnce(Sender<Msg>) -> (Terminal<B>, Undo),
+    terminal: impl FnOnce(Sender<Msg>) -> (Terminal<B>, Undo, Undo),
     lead: String,
     session: String,
     me: Option<String>,
@@ -379,27 +389,44 @@ where
         follow: Follow::default(),
         reset_area: Rect::default(),
     };
-    let result = app
-        .model
-        .refresh(app.rex, &app.session, now())
-        .and_then(|()| {
-            let (mut terminal, restore) = terminal(input_tx);
-            app.reconnect(now());
-            // A worker minimized before the roster started gets no view event.
-            app.sync(Needs {
-                view: true,
-                blocks: false,
-            });
-            let result = app.run(&mut terminal, &rx);
-            // Nothing reverts once the roster is gone, so leave however the
-            // roster ends. The pin goes only if the roster's label did.
-            app.leave();
-            restore();
-            result
-        });
+    // A panic is caught only to clean up as any other ending would, then
+    // goes on. If cleaning up panics too, the first panic is the one that
+    // goes on.
+    let result = match catch_unwind(AssertUnwindSafe(|| {
+        app.model.refresh(app.rex, &app.session, now())
+    })) {
+        Ok(Ok(())) => match catch_unwind(AssertUnwindSafe(|| terminal(input_tx))) {
+            Ok((mut terminal, restore, after_panic)) => {
+                let run = catch_unwind(AssertUnwindSafe(|| {
+                    app.reconnect(now());
+                    // A worker minimized before the roster started gets no
+                    // view event.
+                    app.sync(Needs {
+                        view: true,
+                        blocks: false,
+                    });
+                    app.run(&mut terminal, &rx)
+                }));
+                // Nothing reverts once the roster is gone, so leave however
+                // the roster ends. The pin goes only if the roster's label did.
+                let left = catch_unwind(AssertUnwindSafe(|| app.leave()));
+                if run.is_ok() && left.is_ok() {
+                    restore();
+                } else {
+                    after_panic();
+                }
+                run.and_then(|res| left.map(|()| res))
+            }
+            Err(panic) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| app.leave()));
+                Err(panic)
+            }
+        },
+        other => other,
+    };
     // Stop the event stream however the roster ends.
     stop_events();
-    result
+    result.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 /// Turn off the mouse capture and focus reports that `run` turns on.
@@ -4201,14 +4228,14 @@ mod tests {
             Ok(Box::new(stop))
         };
         let (taken, restore) = (note("terminal"), note("restore"));
-        let terminal = |tx: Sender<Msg>| -> (Terminal<TestBackend>, Undo) {
+        let terminal = |tx: Sender<Msg>| -> (Terminal<TestBackend>, Undo, Undo) {
             taken();
             // The first thing typed: quit. The watchdog fails a loop that
             // no longer quits, as in run_loop.
             tx.send(Msg::Term(press('q'))).unwrap();
             send_later(&tx, Duration::from_secs(10), Msg::Rex(None));
             let t = Terminal::new(TestBackend::new(40, 4)).unwrap();
-            (t, Box::new(restore))
+            (t, Box::new(restore), Box::new(|| {}))
         };
         let me = Some("block:me".to_owned());
         run_in(
@@ -4230,16 +4257,121 @@ mod tests {
         assert_eq!(rex.methods()[..2], ["session.list_blocks", "session.view"]);
     }
 
+    type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    /// What logs `what` to `log` when called.
+    fn note(log: &Log, what: &str) -> impl Fn() + 'static {
+        let (log, what) = (log.clone(), what.to_owned());
+        move || log.borrow_mut().push(what.clone())
+    }
+
+    /// Run `run_in` with `rex`, logging the steps that hand things back.
+    /// The terminal starter panics when `terminal_panics`; l then q are
+    /// typed. The panic's message, if it panicked.
+    fn run_logged(rex: &Fake, log: &Log, terminal_panics: bool) -> Option<String> {
+        rex.on("session.list_blocks", json!({"blocks": []}));
+        let stop = note(log, "stop");
+        let events = |_: &str, _tx| -> Result<Undo> { Ok(Box::new(stop)) };
+        let (restore, after_panic) = (note(log, "restore"), note(log, "after panic"));
+        let terminal = |tx: Sender<Msg>| -> (Terminal<TestBackend>, Undo, Undo) {
+            assert!(!terminal_panics, "no tty");
+            tx.send(Msg::Term(press('l'))).unwrap();
+            tx.send(Msg::Term(press('q'))).unwrap();
+            send_later(&tx, Duration::from_secs(10), Msg::Rex(None));
+            let t = Terminal::new(TestBackend::new(40, 4)).unwrap();
+            (t, Box::new(restore), Box::new(after_panic))
+        };
+        let me = Some("block:me".to_owned());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_in(
+                rex,
+                events,
+                terminal,
+                "block:lead".into(),
+                "s".into(),
+                me,
+                settings(),
+            )
+        }));
+        res.err().map(|p| {
+            p.downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn a_panic_after_setup_still_leaves_restores_and_stops_the_events() {
+        // In the first sync, right after the terminal is taken.
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        rex.on_call("session.view", |_| panic!("boom"));
+        assert_eq!(run_logged(&rex, &log, false).as_deref(), Some("boom"));
+        // The panic hook already gave the terminal back; only the rest runs.
+        assert_eq!(*log.borrow(), ["leave", "after panic", "stop"]);
+
+        // Inside the loop: l focuses the lead.
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        rex.on_call("session.focus_block", |_| panic!("in the loop"));
+        assert_eq!(
+            run_logged(&rex, &log, false).as_deref(),
+            Some("in the loop")
+        );
+        assert_eq!(*log.borrow(), ["leave", "after panic", "stop"]);
+    }
+
+    #[test]
+    fn a_panic_in_leaving_still_restores_and_stops_and_the_first_panic_wins() {
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| {
+            left();
+            panic!("leaving");
+        });
+        assert_eq!(run_logged(&rex, &log, false).as_deref(), Some("leaving"));
+        assert_eq!(*log.borrow(), ["leave", "after panic", "stop"]);
+
+        // Leaving panics too after the loop did: the loop's panic goes on.
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| {
+            left();
+            panic!("leaving");
+        });
+        rex.on_call("session.view", |_| panic!("boom"));
+        assert_eq!(run_logged(&rex, &log, false).as_deref(), Some("boom"));
+        assert_eq!(*log.borrow(), ["leave", "after panic", "stop"]);
+    }
+
+    #[test]
+    fn a_panic_taking_the_terminal_still_leaves_and_stops_the_events() {
+        let rex = Fake::default();
+        let log = Log::default();
+        let left = note(&log, "leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        assert_eq!(run_logged(&rex, &log, true).as_deref(), Some("no tty"));
+        assert_eq!(*log.borrow(), ["leave", "stop"]);
+    }
+
     #[test]
     fn setup_stops_the_events_and_leaves_the_terminal_when_the_first_listing_fails() {
         let rex = Fake::default();
         rex.fail("session.list_blocks");
         let (stopped, stop) = undo_flag();
         let taken = std::cell::Cell::new(false);
-        let terminal = |_tx| -> (Terminal<TestBackend>, Undo) {
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo, Undo) {
             taken.set(true);
             (
                 Terminal::new(TestBackend::new(40, 4)).unwrap(),
+                Box::new(|| {}),
                 Box::new(|| {}),
             )
         };
@@ -4265,10 +4397,11 @@ mod tests {
     fn setup_fails_before_listing_when_the_event_stream_cannot_start() {
         let rex = Fake::default();
         let taken = std::cell::Cell::new(false);
-        let terminal = |_tx| -> (Terminal<TestBackend>, Undo) {
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo, Undo) {
             taken.set(true);
             (
                 Terminal::new(TestBackend::new(40, 4)).unwrap(),
+                Box::new(|| {}),
                 Box::new(|| {}),
             )
         };
