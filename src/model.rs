@@ -517,7 +517,7 @@ fn parse_time(s: &str) -> Option<i64> {
     (hh <= 23 && mm <= 59 && (ss <= 59 || leap)).then_some(hh * 3600 + mm * 60 + ss)
 }
 
-/// Days from 1970-01-01 to a date: Howard Hinnant's days_from_civil.
+/// Days from 1970-01-01 to a date: Howard Hinnant's `days_from_civil`.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
