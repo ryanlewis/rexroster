@@ -257,6 +257,13 @@ impl Panel {
     }
 }
 
+/// How a fit pass ended: landed, measuring the layer if it was to be
+/// sized, or to be retried, sizing it again if `size`.
+enum Pass {
+    Landed { measured: bool },
+    Retry { size: bool },
+}
+
 #[derive(Default)]
 struct Fit {
     dirty: bool,
@@ -265,11 +272,12 @@ struct Fit {
     last_resize: Option<Instant>,
     /// A fit failed (say no client has drawn the pane yet, or Rex refused
     /// the resize): retries used so far, when to try again, and whether
-    /// the retry sizes the layer, places it or both.
+    /// the retry sizes the layer as well as placing it.
     retries: u32,
     retry_at: Option<Instant>,
     retry_size: bool,
-    retry_place: bool,
+    /// The error of a resize Rex refused, cleared once one is taken.
+    refused: Option<String>,
     /// A fresh view to place the layer by: the layout may have changed.
     place: bool,
     /// The columns the roster's terminal should have; 0 until noted.
@@ -803,7 +811,7 @@ impl App<'_> {
         if self.fit.retry_at.is_some_and(|t| t <= Instant::now()) {
             self.fit.retry_at = None;
             self.fit.dirty |= std::mem::take(&mut self.fit.retry_size);
-            self.fit.place |= std::mem::take(&mut self.fit.retry_place);
+            self.fit.place = true;
         }
         if self.fit.dirty || self.fit.place {
             self.fit_layer();
@@ -816,35 +824,54 @@ impl App<'_> {
     /// tries again later, backing off, for up to `size::RETRY_TOTAL`. In the
     /// same call, move it to the lead's pane while it follows the lead.
     fn fit_layer(&mut self) {
+        // Without its own block the request waits until the block is known.
+        let Some(me) = self.model.me.clone() else {
+            return;
+        };
         let sizing = std::mem::take(&mut self.fit.dirty) && self.fit.attempts < MAX_FITS;
         let placing = std::mem::take(&mut self.fit.place);
         if !sizing && !placing {
             return;
         }
-        let Some(me) = self.model.me.clone() else {
-            return;
-        };
+        match self.fit_pass(&me, sizing) {
+            Pass::Retry { size } => self.retry_fit(size),
+            Pass::Landed { measured } => {
+                // What landed needs no retry. A fit that landed gets fresh
+                // retries; one that failed keeps counting, so a resize Rex
+                // keeps refusing stops being retried.
+                self.fit.retry_size &= !measured;
+                if !self.fit.retry_size {
+                    self.fit.retries = 0;
+                    self.fit.retry_at = None;
+                }
+            }
+        }
+    }
+
+    /// Size the layer if `sizing`, and place it.
+    fn fit_pass(&mut self, me: &str, sizing: bool) -> Pass {
         let view = self.fetch_view();
         let found = view
             .as_ref()
-            .and_then(|v| Some((v, rex::floating_layer_of(v, &me)?)));
+            .and_then(|v| Some((v, rex::floating_layer_of(v, me)?)));
         let Some((view, (layer, bounds))) = found else {
-            self.retry_fit(sizing, placing);
-            return;
+            return Pass::Retry { size: sizing };
         };
         let sizing = self.sizing_now(view, sizing);
         self.note_user_width(bounds);
         let mut target = bounds;
         let measured = sizing
-            .then(|| self.size_target(&me, view, bounds, &mut target))
+            .then(|| self.size_target(me, view, bounds, &mut target))
             .flatten();
         let sized = measured == Some(true);
-        self.place(view, &me, bounds, &mut target);
-        let landed = (!sized && target == bounds) || self.resize_layer(&layer, target, sized);
-        // A fit that landed gets fresh retries; one that failed keeps
-        // counting, so a resize Rex keeps refusing stops being retried.
-        if landed && measured.is_some() {
-            self.fit.retries = 0;
+        self.place(view, me, bounds, &mut target);
+        let resized = (!sized && target == bounds) || self.resize_layer(&layer, target, sized);
+        let size_left = sizing && measured.is_none() || sized && !resized;
+        if size_left || !resized {
+            return Pass::Retry { size: size_left };
+        }
+        Pass::Landed {
+            measured: measured.is_some(),
         }
     }
 
@@ -883,8 +910,7 @@ impl App<'_> {
     }
 
     /// Measure the layer and put the size it should have in `target`.
-    /// Whether that is a new size; `None` if it can't be measured yet, and
-    /// then it is retried later.
+    /// Whether that is a new size; `None` if it can't be measured yet.
     fn size_target(
         &mut self,
         me: &str,
@@ -892,11 +918,7 @@ impl App<'_> {
         bounds: [f64; 4],
         target: &mut [f64; 4],
     ) -> Option<bool> {
-        let Some((height, width)) = self.measure(me, view, bounds) else {
-            self.retry_fit(true, false);
-            return None;
-        };
-        self.fit.retry_at = None;
+        let (height, width) = self.measure(me, view, bounds)?;
         if let Some((x, w)) = width {
             (target[0], target[2]) = (x, w);
         }
@@ -907,7 +929,8 @@ impl App<'_> {
     }
 
     /// Resize `layer` to `target`; `sized` if that is a new size, not a
-    /// move alone. Whether Rex took it; if not, it is retried later.
+    /// move alone. Whether Rex took it; if not, its error shows until it
+    /// does.
     fn resize_layer(&mut self, layer: &str, target: [f64; 4], sized: bool) -> bool {
         let res = self.rex.call(
             "session.resize_layer",
@@ -918,9 +941,15 @@ impl App<'_> {
             }),
         );
         if let Err(err) = res {
-            self.error = Some(format!("{err:#}"));
-            self.retry_fit(sized, true);
+            let err = format!("{err:#}");
+            self.error = Some(err.clone());
+            self.fit.refused = Some(err);
             return false;
+        }
+        if let Some(err) = self.fit.refused.take()
+            && self.error.as_ref() == Some(&err)
+        {
+            self.error = None;
         }
         self.follow.set = Some(target);
         if sized {
@@ -931,14 +960,13 @@ impl App<'_> {
         true
     }
 
-    /// A fit failed: try again later, while retries are left. The retry
-    /// sizes the layer if `size`, and places it if `place`.
-    fn retry_fit(&mut self, size: bool, place: bool) {
+    /// A fit pass failed: try again later, while retries are left. The
+    /// retry places the layer, and sizes it too if `size`.
+    fn retry_fit(&mut self, size: bool) {
         if let Some(delay) = size::retry_delay(self.fit.retries) {
             self.fit.retries += 1;
             self.fit.retry_at = Some(Instant::now() + delay);
             self.fit.retry_size |= size;
-            self.fit.retry_place |= place;
         }
     }
 
