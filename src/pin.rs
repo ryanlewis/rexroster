@@ -356,10 +356,13 @@ mod tests {
         let rex = Fake::default();
         rex.on("session.view", json!({"label": "worker-name"}));
         rex.fail("session.set_label");
-        assert!(run(&rex, "s", "L", Some("mine"), &dir).is_err());
+        let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
+        // The exact message `rexroster pin` prints.
+        assert_eq!(format!("{err:#}"), "session.set_label: boom");
         assert_eq!(read(&p), None);
         write(&p, "old").unwrap();
-        assert!(run(&rex, "s", "L", Some("mine"), &dir).is_err());
+        let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
+        assert_eq!(format!("{err:#}"), "session.set_label: boom");
         assert_eq!(read(&p).as_deref(), Some("old"));
     }
 
@@ -454,9 +457,15 @@ mod tests {
         rex.fail("session.set_label");
         let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
         assert_eq!(err.root_cause().to_string(), "session.set_label: boom");
-        assert!(
-            format!("{err:#}").contains("putting the old pin back failed too"),
-            "{err:#}"
+        // The exact message `rexroster pin` prints.
+        let eisdir = std::io::Error::from_raw_os_error(libc::EISDIR);
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "renaming the session failed, and putting the old pin back failed too: \
+                 writing {}: {eisdir}: session.set_label: boom",
+                p.display()
+            )
         );
     }
 
