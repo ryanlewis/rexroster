@@ -295,7 +295,8 @@ pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
         });
         (terminal, restore)
     };
-    run_in(&cli, events, terminal, lead, session, settings)
+    let me = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
+    run_in(&cli, events, terminal, lead, session, me, settings)
 }
 
 /// Hands something back when the roster is done with it.
@@ -304,20 +305,20 @@ type Undo = Box<dyn FnOnce()>;
 /// [`run`], with what it takes from the world outside the roster passed
 /// in, so tests can supply their own: the Rex client, `events` to start
 /// the session's event stream into a sender (giving back what stops it),
-/// and `terminal` to take over the terminal and send its input on (giving
-/// back the terminal and what hands it back).
+/// `terminal` to take over the terminal and send its input on (giving back
+/// the terminal and what hands it back), and `me`, the roster's own block.
 fn run_in<B: Backend>(
     rex: &dyn Rex,
     events: impl FnOnce(&str, Sender<Msg>) -> Result<Undo>,
     terminal: impl FnOnce(Sender<Msg>) -> (Terminal<B>, Undo),
     lead: String,
     session: String,
+    me: Option<String>,
     settings: Settings,
 ) -> Result<()>
 where
     B::Error: Send + Sync + 'static,
 {
-    let me = std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty());
     let (tx, rx) = mpsc::channel();
     let input_tx = tx.clone();
     let mut streams = Streams::new(tx.clone(), Msg::Feed);
@@ -4185,34 +4186,49 @@ mod tests {
     fn setup_subscribes_lists_takes_the_terminal_then_gives_it_all_back() {
         let rex = Fake::default();
         rex.on("session.list_blocks", json!({"blocks": []}));
-        let (stopped, stop) = undo_flag();
-        let (restored, restore) = undo_flag();
-        let subscribed = std::cell::Cell::new(None);
-        let events = |session: &str, _tx| {
-            subscribed.set(Some(session.to_owned()));
-            Ok(stop)
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let note = |what: &str| {
+            let log = log.clone();
+            let what = what.to_owned();
+            move || log.borrow_mut().push(what.clone())
         };
-        let terminal = |tx: Sender<Msg>| {
+        let listed = note("list");
+        rex.on_call("session.list_blocks", move |_| listed());
+        let left = note("leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        let (subscribed, stop) = (note("events"), note("stop"));
+        let events = |session: &str, _tx| -> Result<Undo> {
+            assert_eq!(session, "s");
+            subscribed();
+            Ok(Box::new(stop))
+        };
+        let (taken, restore) = (note("terminal"), note("restore"));
+        let terminal = |tx: Sender<Msg>| -> (Terminal<TestBackend>, Undo) {
+            taken();
             // The first thing typed: quit. The watchdog fails a loop that
             // no longer quits, as in run_loop.
             tx.send(Msg::Term(press('q'))).unwrap();
             send_later(&tx, Duration::from_secs(10), Msg::Rex(None));
             let t = Terminal::new(TestBackend::new(40, 4)).unwrap();
-            (t, restore)
+            (t, Box::new(restore))
         };
+        let me = Some("block:me".to_owned());
         run_in(
             &rex,
             events,
             terminal,
             "block:lead".into(),
             "s".into(),
+            me,
             settings(),
         )
         .unwrap();
-        assert_eq!(subscribed.take().as_deref(), Some("s"));
-        assert!(stopped.get() && restored.get());
-        // The first listing, then the view for workers minimized before the
-        // roster started.
+        assert_eq!(
+            *log.borrow(),
+            ["events", "list", "terminal", "leave", "restore", "stop"]
+        );
+        // After the listing, the view for workers minimized before the roster
+        // started.
         assert_eq!(rex.methods()[..2], ["session.list_blocks", "session.view"]);
     }
 
@@ -4235,6 +4251,7 @@ mod tests {
             terminal,
             "block:lead".into(),
             "s".into(),
+            None,
             settings(),
         )
         .unwrap_err();
@@ -4263,6 +4280,7 @@ mod tests {
             terminal,
             "block:lead".into(),
             "s".into(),
+            None,
             settings(),
         )
         .unwrap_err();
