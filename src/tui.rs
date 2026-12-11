@@ -248,7 +248,7 @@ impl Panel {
     }
 
     /// The options that differ from when the panel opened.
-    pub fn changed(&self, opts: &Options) -> Vec<Key> {
+    pub fn changed(&self, opts: Options) -> Vec<Key> {
         Key::ALL
             .into_iter()
             .filter(|k| opts.value(*k) != self.start.value(*k))
@@ -1073,12 +1073,12 @@ impl App<'_> {
         let Some(panel) = self.panel.take() else {
             return;
         };
-        let keys = panel.changed(&self.opts);
+        let keys = panel.changed(self.opts);
         if keys.is_empty() {
             return;
         }
         let res = match &self.config_path {
-            Some(path) => config::save(path, &self.opts, &keys),
+            Some(path) => config::save(path, self.opts, &keys),
             None => Err(anyhow::anyhow!(
                 "no config directory: set HOME or XDG_CONFIG_HOME"
             )),
@@ -1231,17 +1231,15 @@ impl App<'_> {
 
     /// The key hints, or the error when there is one, cut to `width`.
     fn footer_line(&self, width: usize) -> Line<'static> {
-        match self.shown_error() {
-            Some(err) => Line::styled(cut(err, width), Style::new().fg(Color::Red)),
-            None => {
-                let hints = if FOOTER.width() <= width {
-                    FOOTER
-                } else {
-                    FOOTER_SHORT
-                };
-                Line::styled(cut(hints, width), Style::new().add_modifier(Modifier::DIM))
-            }
+        if let Some(err) = self.shown_error() {
+            return Line::styled(cut(err, width), Style::new().fg(Color::Red));
         }
+        let hints = if FOOTER.width() <= width {
+            FOOTER
+        } else {
+            FOOTER_SHORT
+        };
+        Line::styled(cut(hints, width), Style::new().add_modifier(Modifier::DIM))
     }
 
     fn draw_panel(&mut self, f: &mut ratatui::Frame, area: Rect) {
@@ -3477,10 +3475,10 @@ mod tests {
         p.key(KeyCode::Left, &mut opts);
         assert_eq!(opts.view, View::Compact);
         // Back where it started: only the border changed.
-        assert_eq!(p.changed(&opts), [Key::Border]);
+        assert_eq!(p.changed(opts), [Key::Border]);
         p.key(KeyCode::Up, &mut opts);
         p.key(KeyCode::Right, &mut opts);
-        assert!(p.changed(&opts).is_empty());
+        assert!(p.changed(opts).is_empty());
         p.click(1, &mut opts);
         assert_eq!((p.cursor, opts.view), (1, View::Expanded));
         p.click(9, &mut opts);

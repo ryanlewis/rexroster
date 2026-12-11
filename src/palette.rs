@@ -3,6 +3,7 @@
 //! fetches it from the installed binary when Rex loads its config.
 
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const SCRIPT: &str = include_str!("../lua/palette.lua");
@@ -80,7 +81,9 @@ fn lua_string(s: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if c.is_ascii_control() => out.push_str(&format!("\\{:03}", c as u8)),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "\\{:03}", c as u8);
+            }
             c => out.push(c),
         }
     }

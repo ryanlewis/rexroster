@@ -93,20 +93,16 @@ impl<'a> Feed<'a> {
         if !self.current(generation) {
             return false;
         }
-        match event {
-            Some(event) => {
-                // A failed listing leaves the rows as they were; the next
-                // structural event tries again.
-                if self.model.apply(event, now).blocks {
-                    let _ = self.model.refresh(self.rex, &self.source.session, now);
-                }
-                false
-            }
-            None => {
-                self.lost(now);
-                true
-            }
+        let Some(event) = event else {
+            self.lost(now);
+            return true;
+        };
+        // A failed listing leaves the rows as they were; the next
+        // structural event tries again.
+        if self.model.apply(event, now).blocks {
+            let _ = self.model.refresh(self.rex, &self.source.session, now);
         }
+        false
     }
 
     /// Whether a reconnect is due.
