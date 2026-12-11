@@ -429,56 +429,65 @@ impl<'a> Notifier<'a> {
             Event::BlockCreated(_) | Event::BlockChanged(_) => {
                 let _ = self.refresh(false);
             }
-            Event::BlockClosed(block) => {
-                if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
-                    self.cases.withdraw(&case);
-                }
-                self.mark_unlisted(block);
-            }
-            Event::Status { block, id, record } => {
-                // A block missed by the listing is listed and read now; one
-                // the listing doesn't have is left alone for a while.
-                if !self.blocks.contains_key(&block) {
-                    if self
-                        .unlisted
-                        .get(&block)
-                        .is_some_and(|until| Instant::now() < *until)
-                    {
-                        return;
-                    }
-                    let _ = self.refresh(false);
-                    if !self.blocks.contains_key(&block) {
-                        self.mark_unlisted(block);
-                        return;
-                    }
-                    if self.was_read(&block) {
-                        return;
-                    }
-                }
-                if self.reread(&block) {
-                    return;
-                }
-                if let Some(w) = self.blocks.get_mut(&block) {
-                    w.record(&id, record);
-                }
-                self.settle(&block);
-            }
-            Event::StatusRemoved { block, ids } => {
-                if self.reread(&block) {
-                    return;
-                }
-                if let Some(w) = self.blocks.get_mut(&block) {
-                    if ids.iter().any(String::is_empty) {
-                        w.root = None;
-                    }
-                    if ids.iter().any(|id| id == "meta") {
-                        w.worker = false;
-                    }
-                }
-                self.settle(&block);
-            }
+            Event::BlockClosed(block) => self.closed(block),
+            Event::Status { block, id, record } => self.status(block, &id, record),
+            Event::StatusRemoved { block, ids } => self.status_removed(&block, &ids),
             Event::ViewChanged | Event::SessionLabel(_) => {}
         }
+    }
+
+    /// `block` closed: withdraw its case, and ignore its late events.
+    fn closed(&mut self, block: String) {
+        if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
+            self.cases.withdraw(&case);
+        }
+        self.mark_unlisted(block);
+    }
+
+    /// Record `id` set on `block`. A block missed by the listing is listed
+    /// and read now; one the listing doesn't have is left alone for a while.
+    fn status(&mut self, block: String, id: &str, record: Record) {
+        if !self.blocks.contains_key(&block) {
+            if self
+                .unlisted
+                .get(&block)
+                .is_some_and(|until| Instant::now() < *until)
+            {
+                return;
+            }
+            let _ = self.refresh(false);
+            if !self.blocks.contains_key(&block) {
+                self.mark_unlisted(block);
+                return;
+            }
+            if self.was_read(&block) {
+                return;
+            }
+        }
+        if self.reread(&block) {
+            return;
+        }
+        if let Some(w) = self.blocks.get_mut(&block) {
+            w.record(id, record);
+        }
+        self.settle(&block);
+    }
+
+    /// Record `ids` removed from `block`: the root unsets its state, the
+    /// meta record its worker mark.
+    fn status_removed(&mut self, block: &str, ids: &[String]) {
+        if self.reread(block) {
+            return;
+        }
+        if let Some(w) = self.blocks.get_mut(block) {
+            if ids.iter().any(String::is_empty) {
+                w.root = None;
+            }
+            if ids.iter().any(|id| id == "meta") {
+                w.worker = false;
+            }
+        }
+        self.settle(block);
     }
 
     /// Read and settle every block whose wait after a failed read is over,
