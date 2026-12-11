@@ -331,11 +331,10 @@ where
 {
     let (tx, rx) = mpsc::channel();
     let input_tx = tx.clone();
-    let app_tx = tx.clone();
     // Subscribe before the first refresh so nothing falls between them.
-    let stop_events = events(&session, tx)?;
+    let stop_events = events(&session, tx.clone())?;
     let clis: Vec<rex::Cli> = settings.sources.iter().map(Source::cli).collect();
-    let mut app = App::new(rex, &clis, app_tx, lead, session, me, settings);
+    let mut app = App::new(rex, &clis, tx, lead, session, me, settings);
     let result = app.run_guarded(terminal, input_tx, &rx);
     // Stop the event stream however the roster ends.
     stop_events();
