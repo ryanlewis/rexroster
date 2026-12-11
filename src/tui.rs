@@ -2982,12 +2982,16 @@ mod tests {
     /// wanted, a lead of 25 rows and 100 columns, and a roster drawn as
     /// `mine`.
     fn measured(rex: &Fake, view: &Value, mine: Value) -> Option<Measured> {
+        measured_by(rex, &mut app(rex), view, mine)
+    }
+
+    /// [`measured`], by `a`.
+    fn measured_by(rex: &Fake, a: &mut App, view: &Value, mine: Value) -> Option<Measured> {
         rex.on(
             "block:lead size",
             json!({"rows": 25, "columns": 100, "desired": [{"rows": 25}]}),
         );
         rex.on("block:roster size", mine);
-        let mut a = app(rex);
         a.note_rows(3);
         a.note_columns(30);
         a.measure("block:roster", view, [0.72, 0.02, 0.27, 0.12])
@@ -3006,23 +3010,31 @@ mod tests {
         let rex = Fake::default();
         rex.fail("block:lead size");
         assert_eq!(measured(&rex, &view_fixture(), roster_drawn()), None);
+        assert_eq!(rex.methods(), ["block:lead size"]);
         let rex = Fake::default();
         rex.fail("block:roster size");
         assert_eq!(measured(&rex, &view_fixture(), roster_drawn()), None);
+        assert_eq!(rex.methods(), ["block:lead size", "block:roster size"]);
     }
 
     #[test]
     fn a_lead_outside_a_tiled_layer_is_measured_by_its_layout_cell() {
-        let rex = Fake::default();
-        let tiled = measured(&rex, &view_fixture(), roster_drawn());
-        let (Some(_), Some(_)) = tiled.unwrap() else {
-            panic!("both fit: {tiled:?}");
-        };
+        // Zoomed, a tiled lead fills the window, more than its layout cell.
         let mut v = view_fixture();
+        v["windows"][0]["zoomed_block_id"] = json!("block:lead");
+        let rex = Fake::default();
+        let zoomed = measured(&rex, &v, roster_drawn());
+        // Outside a tiled layer the zoom isn't the lead's to fill: its layout
+        // cell, [0, 0, 1, 0.5] over 25 rows and 100 columns, measures it.
         v["windows"][0]["layers"][0]["kind"] = json!("other");
         assert!(rex::tiled_area_of(&v, "block:lead").is_none());
         let rex = Fake::default();
-        assert_eq!(measured(&rex, &v, roster_drawn()), tiled);
+        let mut a = app(&rex);
+        let cell = measured_by(&rex, &mut a, &v, roster_drawn());
+        assert_eq!(a.follow.cell, [0.01, 0.02]);
+        assert_ne!(cell, zoomed);
+        let rex = Fake::default();
+        assert_eq!(cell, measured(&rex, &view_fixture(), roster_drawn()));
     }
 
     #[test]
