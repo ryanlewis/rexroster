@@ -110,31 +110,24 @@ fn drop_cd<'a>(s: &'a str, cwd: &str) -> &'a str {
         .map_or(s, str::trim_start)
 }
 
-/// Push `s` onto `out` with `cwd` written `.` where it is a whole path: no
-/// path character or `/` before it and no path character after, and not
-/// straight after another that was shortened (that is a path under it).
+/// Push `s` onto `out` with `cwd` written `.` where it is a whole path:
+/// at the start or after whitespace, a quote, `=` or shell syntax, and at the
+/// end or before `/`, whitespace, a quote or shell syntax.
 fn push_dotted(out: &mut String, s: &str, cwd: &str) {
-    let path_char = |c: char| c.is_alphanumeric() || "_-.~".contains(c);
+    let opens = |c: char| c.is_whitespace() || "'\"=(;&|<>`".contains(c);
+    let closes = |c: char| c.is_whitespace() || "/'\");&|<>`".contains(c);
     let mut last = 0;
-    let mut from = 0;
-    while let Some(found) = s[from..].find(cwd) {
-        let i = from + found;
+    // The matches don't overlap, so each starts at or after `last`.
+    for (i, _) in s.match_indices(cwd) {
         let end = i + cwd.len();
-        let before = s[..i].chars().next_back();
-        let after = s[end..].chars().next();
-        let nested = last > 0 && i == last;
-        if nested
-            || before.is_some_and(|c| path_char(c) || c == '/')
-            || after.is_some_and(path_char)
+        if !s[..i].chars().next_back().is_none_or(opens)
+            || !s[end..].chars().next().is_none_or(closes)
         {
-            // Look again from the next character: a match may overlap this one.
-            from = i + s[i..].chars().next().map_or(1, char::len_utf8);
             continue;
         }
         out.push_str(&s[last..i]);
         out.push('.');
         last = end;
-        from = end;
     }
     out.push_str(&s[last..]);
 }
@@ -697,8 +690,28 @@ mod tests {
         assert_eq!(strip_cwd("ls /a+/a+/x", "/a+"), "ls ./a+/x");
         assert_eq!(strip_cwd("ls /a+ /a+", "/a+"), "ls . .");
         assert_eq!(strip_cwd("/a+/x", "/a+"), "./x");
-        // A whole-path cwd overlapping a rejected match is still found.
-        assert_eq!(strip_cwd("y/x+/x+/x", "/x+/x"), "y/x+.");
+        // The tail of a longer path is not the cwd, even where it overlaps.
+        assert_eq!(strip_cwd("y/x+/x+/x", "/x+/x"), "y/x+/x+/x");
+        assert_eq!(strip_cwd("ls /home/a+/a+", "/a+"), "ls /home/a+/a+");
+    }
+
+    #[test]
+    fn strip_cwd_needs_a_boundary_on_each_side() {
+        // A sibling directory named after the cwd is left alone.
+        assert_eq!(
+            strip_cwd("cat /srv/app+old/x", "/srv/app"),
+            "cat /srv/app+old/x"
+        );
+        assert_eq!(strip_cwd("cat /srv/app,x", "/srv/app"), "cat /srv/app,x");
+        assert_eq!(strip_cwd("cat x:/srv/app", "/srv/app"), "cat x:/srv/app");
+        // Shell syntax around it is a boundary.
+        assert_eq!(
+            strip_cwd(
+                "(cd /srv/app) && X=/srv/app;ls '/srv/app'|cat </srv/app/x>`/srv/app`",
+                "/srv/app"
+            ),
+            "(cd .) && X=.;ls '.'|cat <./x>`.`"
+        );
     }
 
     #[test]
