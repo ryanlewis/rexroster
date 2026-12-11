@@ -560,15 +560,19 @@ impl<'a> Notifier<'a> {
 /// Follow one remote source until the watcher stops, reconnecting every
 /// [`RETRY_SECS`] when its stream ends or can't start.
 fn follow_remote(source: &Source, streams: &Streams) {
-    follow_remote_with(source, streams, &source.cli(), &CasesCli::default());
+    let (cli, cases) = (source.cli(), CasesCli::default());
+    let notifier = Notifier::new(source.clone(), &cli, &cases).with_streams(streams);
+    let retry = Duration::from_secs(RETRY_SECS);
+    follow_remote_with(streams, &cli, notifier, retry);
 }
 
-/// [`follow_remote`], through `cli` and `cases`.
-fn follow_remote_with(source: &Source, streams: &Streams, cli: &rex::Cli, cases: &dyn Cases) {
-    let mut notifier = Notifier::new(source.clone(), cli, cases).with_streams(streams);
+/// [`follow_remote`], streaming the notifier's source through `cli` into
+/// `notifier`, and reconnecting every `retry`.
+fn follow_remote_with(streams: &Streams, cli: &rex::Cli, mut notifier: Notifier, retry: Duration) {
+    let session = notifier.source.session.clone();
     while let Some(starting) = streams.start() {
         let (tx, rx) = mpsc::channel();
-        let spawned = events::spawn(cli, &source.session, tx, |e| e);
+        let spawned = events::spawn(cli, &session, tx, |e| e);
         let listed = starting.started(spawned.as_ref().ok().map(std::process::Child::id));
         if let Ok(mut child) = spawned {
             if !listed {
@@ -599,7 +603,7 @@ fn follow_remote_with(source: &Source, streams: &Streams, cli: &rex::Cli, cases:
             streams.remove(child.id());
             let _ = child.wait();
         }
-        if streams.wait_stop(Duration::from_secs(RETRY_SECS)) {
+        if streams.wait_stop(retry) {
             return;
         }
     }
@@ -855,6 +859,158 @@ mod tests {
         assert_eq!(stream.wait().unwrap().signal(), Some(libc::SIGTERM));
     }
 
+    /// The followers' reconnect interval in tests.
+    const RETRY: Duration = Duration::from_secs(RETRY_SECS);
+
+    /// A fake `rex` in `dir` running `body` (a `case "$1"` body).
+    fn rex_script(dir: &Path, body: &str) -> crate::rex::Cli {
+        let bin = dir.join("rex");
+        sh_script(&bin, &format!("case \"$1\" in\n{body}\nesac"));
+        crate::rex::Cli::with_bin(bin)
+    }
+
+    /// Stops the watcher's streams when dropped, so a failed test leaves
+    /// no follower or stream running.
+    struct StopOnDrop(Streams);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.0.kill_all();
+        }
+    }
+
+    /// [`Cases`] that reports each call on a channel, for a follower on
+    /// another thread.
+    struct SentCases(mpsc::Sender<String>);
+
+    impl Cases for SentCases {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+            let _ = self
+                .0
+                .send(format!("open {worker}: {}", msg.unwrap_or_default()));
+            Some("case-1".into())
+        }
+
+        fn withdraw(&self, id: &str) {
+            let _ = self.0.send(format!("withdraw {id}"));
+        }
+    }
+
+    /// Run a follower of `away()` through `cli` on its own thread, its
+    /// cases on the returned channel, and a message on the other when it
+    /// returns.
+    fn follower(
+        streams: &Streams,
+        cli: crate::rex::Cli,
+        retry: Duration,
+        reread_after: Duration,
+    ) -> (mpsc::Receiver<String>, mpsc::Receiver<()>) {
+        let (cases_tx, cases_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let streams = streams.clone();
+        std::thread::spawn(move || {
+            let cases = SentCases(cases_tx);
+            let mut notifier = Notifier::new(away(), &cli, &cases).with_streams(&streams);
+            notifier.reread_after = reread_after;
+            follow_remote_with(&streams, &cli, notifier, retry);
+            let _ = done_tx.send(());
+        });
+        (cases_rx, done_rx)
+    }
+
+    /// The lines `rex events` was run, as the fake records them in `dir`.
+    fn runs(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("events")).map_or(0, |s| s.lines().count())
+    }
+
+    #[test]
+    fn a_follower_opens_a_case_from_its_stream() {
+        let dir = lock::temp_dir("watch-follower-case");
+        lock::make_dir(&dir).unwrap();
+        let event = r#"{"type":"session_event","payload":{"session_id":"session:away","event":{"type":"block_event","payload":{"block_id":"block:w","name":"program_status_changed","payload":{"id":"","record":{"app":"claude-code","state":"blocked","msg":"Allow push?"}}}}}}"#;
+        let cli = rex_script(
+            &dir,
+            &format!(
+                r#"  events) echo '{event}'; exec sleep 30 ;;
+  api) echo '{{"blocks":[{{"block_id":"block:w","label":"docs","placement":"detached"}}]}}' ;;
+  block) echo '{{"records":[{{"id":"meta","app":"rexlead","state":"idle","msg":"{{}}"}},{{"app":"claude-code","state":"working"}}]}}' ;;"#
+            ),
+        );
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (cases, done) = follower(&streams, cli, RETRY, RETRY);
+        let got = cases.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(got, "open bert/docs: Allow push?");
+        streams.kill_all();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn a_follower_reconnects_when_its_stream_ends_or_the_listing_fails() {
+        let dir = lock::temp_dir("watch-follower-retry");
+        lock::make_dir(&dir).unwrap();
+        // The first stream ends at once; the second listing fails; the
+        // third connection stays up. Each command counts its own runs.
+        let cli = rex_script(
+            &dir,
+            &format!(
+                r#"  events) echo run >> "{dir}/events"
+    [ "$(wc -l < "{dir}/events")" -ge 2 ] && exec sleep 30 ;;
+  api) echo run >> "{dir}/lists"
+    [ "$(wc -l < "{dir}/lists")" -eq 2 ] && exit 1; echo '{{"blocks":[]}}' ;;"#,
+                dir = dir.display()
+            ),
+        );
+        let lists = || std::fs::read_to_string(dir.join("lists")).map_or(0, |s| s.lines().count());
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (_cases, done) = follower(&streams, cli, Duration::from_millis(10), RETRY);
+        until(&streams, |list| {
+            list.pids.len() == 1 && lists() >= 3 && runs(&dir) >= 3
+        });
+        streams.kill_all();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((runs(&dir), lists()), (3, 3));
+    }
+
+    #[test]
+    fn a_quiet_follower_retries_a_failed_read() {
+        let dir = lock::temp_dir("watch-follower-quiet");
+        lock::make_dir(&dir).unwrap();
+        // The first read of block:w fails; later ones say it is blocked.
+        let cli = rex_script(
+            &dir,
+            &format!(
+                r#"  events) exec sleep 30 ;;
+  api) echo '{{"blocks":[{{"block_id":"block:w","label":"docs","placement":"detached"}}]}}' ;;
+  block) [ -e "{dir}/read" ] || {{ : > "{dir}/read"; exit 1; }}
+    echo '{{"records":[{{"id":"meta","app":"rexlead","state":"idle","msg":"{{}}"}},{{"app":"claude-code","state":"blocked","msg":"Allow push?"}}]}}' ;;"#,
+                dir = dir.display()
+            ),
+        );
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (cases, done) = follower(&streams, cli, RETRY, Duration::from_millis(10));
+        // No event comes: the wait for one times out and the read is retried.
+        let got = cases.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(got, "open bert/docs: Allow push?");
+        streams.kill_all();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn a_follower_whose_stream_cannot_start_returns_when_the_watcher_stops() {
+        let dir = lock::temp_dir("watch-follower-nobin");
+        let cli = crate::rex::Cli::with_bin(dir.join("missing"));
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (_cases, done) = follower(&streams, cli, Duration::from_millis(10), RETRY);
+        // Time to fail a few starts; what follows holds either way.
+        std::thread::sleep(Duration::from_millis(100));
+        streams.kill_all();
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
     /// A fake `rex` in `dir`: `events` notes it ran and streams nothing
     /// until ended; `api` lists no blocks.
     fn fake_rex(dir: &Path) -> crate::rex::Cli {
@@ -882,7 +1038,8 @@ esac"#,
         let follower = streams.clone();
         std::thread::spawn(move || {
             let cases = FakeCases::default();
-            follow_remote_with(&away(), &follower, &cli, &cases);
+            let notifier = Notifier::new(away(), &cli, &cases).with_streams(&follower);
+            follow_remote_with(&follower, &cli, notifier, RETRY);
             let _ = done_tx.send(());
         });
         until(&streams, |list| list.pids.len() == 1);
@@ -901,7 +1058,9 @@ esac"#,
         let cli = fake_rex(&dir);
         let streams = Streams::default();
         streams.kill_all();
-        follow_remote_with(&away(), &streams, &cli, &FakeCases::default());
+        let cases = FakeCases::default();
+        let notifier = Notifier::new(away(), &cli, &cases).with_streams(&streams);
+        follow_remote_with(&streams, &cli, notifier, RETRY);
         assert!(!dir.join("events").exists());
     }
 
