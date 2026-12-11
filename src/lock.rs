@@ -98,14 +98,10 @@ impl Lock {
 
 /// The directory the lock files live in.
 pub fn dir() -> PathBuf {
-    dir_from(
-        std::env::var_os("XDG_RUNTIME_DIR"),
-        &std::env::temp_dir(),
-        {
-            // SAFETY: getuid has no preconditions and cannot fail.
-            unsafe { libc::getuid() }
-        },
-    )
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    dir_from(runtime, &std::env::temp_dir(), uid)
 }
 
 fn dir_from(runtime: Option<std::ffi::OsString>, tmp: &Path, uid: u32) -> PathBuf {
