@@ -54,6 +54,24 @@ struct Seen {
 }
 
 impl Seen {
+    /// A worker as the state file holds it: `None` if a field is missing or
+    /// of the wrong type. `host` is optional, and anything but a string is
+    /// no host.
+    fn from_json(w: &Value) -> Option<Seen> {
+        let s = |k: &str| w.get(k)?.as_str().map(str::to_owned);
+        let n = |k: &str| w.get(k)?.as_u64();
+        let b = |k: &str| w.get(k)?.as_bool();
+        Some(Seen {
+            label: s("label")?,
+            host: s("host"),
+            state: s("state")?,
+            turn: n("turn")?,
+            since: n("since")?,
+            printed: b("printed")?,
+            ready: b("ready")?,
+        })
+    }
+
     fn held(&self) -> bool {
         stopped(&self.state) && !self.printed
     }
@@ -88,30 +106,7 @@ impl Tracker {
     /// The tracker the last run left in `path`, so a restart diffs against
     /// what it knew. A missing or unreadable file is a fresh start.
     pub fn load(path: &Path) -> Tracker {
-        let seen = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|v| {
-                v.as_object()?
-                    .iter()
-                    .map(|(block, w)| {
-                        let s = |k: &str| w.get(k)?.as_str().map(str::to_owned);
-                        let n = |k: &str| w.get(k)?.as_u64();
-                        let b = |k: &str| w.get(k)?.as_bool();
-                        let seen = Seen {
-                            label: s("label")?,
-                            host: s("host"),
-                            state: s("state")?,
-                            turn: n("turn")?,
-                            since: n("since")?,
-                            printed: b("printed")?,
-                            ready: b("ready")?,
-                        };
-                        Some((block.clone(), seen))
-                    })
-                    .collect::<Option<HashMap<_, _>>>()
-            });
-        match seen {
+        match Self::read_seen(path) {
             Some(seen) => Tracker {
                 seen,
                 primed: true,
@@ -119,6 +114,17 @@ impl Tracker {
             },
             None => Tracker::default(),
         }
+    }
+
+    /// The workers in the state file at `path`: `None` if it is missing or
+    /// unreadable, isn't an object, or any one worker in it is malformed.
+    fn read_seen(path: &Path) -> Option<HashMap<String, Seen>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let v = serde_json::from_str::<Value>(&text).ok()?;
+        v.as_object()?
+            .iter()
+            .map(|(block, w)| Some((block.clone(), Seen::from_json(w)?)))
+            .collect()
     }
 
     fn to_json(&self) -> String {
