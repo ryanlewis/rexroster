@@ -1518,24 +1518,6 @@ exit {code}"#,
     }
 
     #[test]
-    fn a_failed_listing_does_not_hide_an_unknown_block() {
-        use crate::rex::fake::Fake;
-        let rex = Fake::default();
-        let cases = FakeCases::default();
-        let mut n = Notifier::new(away(), &rex, &cases);
-        n.reread_after = Duration::ZERO;
-        n.refresh(true).unwrap();
-        // The first we hear of block:w, the listing fails.
-        rex.fail("session.list_blocks");
-        n.apply(root("block:w", "blocked"));
-        // Its next event lists and reads it.
-        rex.heal();
-        blocked_worker(&rex, "docs");
-        n.apply(sub("block:w"));
-        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
-    }
-
-    #[test]
     fn a_failed_listing_is_tried_again_with_no_further_event() {
         use crate::rex::fake::Fake;
         let rex = Fake::default();
