@@ -336,6 +336,9 @@ pub struct Notifier<'a> {
     /// Blocks that closed, for as long as the listing still has them: a
     /// stale listing doesn't bring them back.
     closed: HashSet<String>,
+    /// After a listing failed, when the blocks may be listed again for a
+    /// block not known yet.
+    relist_at: Option<Instant>,
     /// The watcher's streams: no case opens once it is stopping.
     streams: Option<&'a Streams>,
 }
@@ -350,6 +353,7 @@ impl<'a> Notifier<'a> {
             reread_after: Duration::from_secs(REREAD_SECS),
             unlisted: HashMap::new(),
             closed: HashSet::new(),
+            relist_at: None,
             streams: None,
         }
     }
@@ -367,7 +371,14 @@ impl<'a> Notifier<'a> {
     /// any not yet read, or with `all` (after a reconnect, when events may
     /// have been missed) of every one, settling each that was read.
     pub fn refresh(&mut self, all: bool) -> Result<()> {
-        let list = rex::list_blocks(self.rex, &self.source.session)?;
+        let list = match rex::list_blocks(self.rex, &self.source.session) {
+            Ok(list) => list,
+            Err(err) => {
+                self.relist_at = Some(Instant::now() + self.reread_after);
+                return Err(err);
+            }
+        };
+        self.relist_at = None;
         let listed = |id: &String| list.iter().any(|b| &b.id == id);
         self.unlisted.retain(|id, _| !listed(id));
         self.closed.retain(|id| listed(id));
@@ -461,8 +472,10 @@ impl<'a> Notifier<'a> {
                 .unlisted
                 .get(&block)
                 .is_some_and(|until| Instant::now() < *until);
-            // A failed listing says nothing: the next event tries again.
-            if self.closed.contains(&block) || unlisted || self.refresh(false).is_err() {
+            // A failed listing says nothing about the block: it is listed
+            // again once the wait after the failure is over.
+            let waiting = self.relist_at.is_some_and(|at| Instant::now() < at);
+            if self.closed.contains(&block) || unlisted || waiting || self.refresh(false).is_err() {
                 return;
             }
             if !self.blocks.contains_key(&block) {
@@ -499,9 +512,13 @@ impl<'a> Notifier<'a> {
         self.settle(block);
     }
 
-    /// Read and settle every block whose wait after a failed read is over,
-    /// for when no event about it comes.
+    /// List the blocks again if the wait after a failed listing is over, and
+    /// read and settle every block whose wait after a failed read is over,
+    /// for when no event about them comes.
     pub fn reread_due(&mut self) {
+        if self.relist_at.is_some_and(|at| Instant::now() >= at) {
+            let _ = self.refresh(false);
+        }
         let due: Vec<String> = self
             .blocks
             .keys()
@@ -1506,6 +1523,7 @@ exit {code}"#,
         let rex = Fake::default();
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
         n.refresh(true).unwrap();
         // The first we hear of block:w, the listing fails.
         rex.fail("session.list_blocks");
@@ -1515,6 +1533,42 @@ exit {code}"#,
         blocked_worker(&rex, "docs");
         n.apply(sub("block:w"));
         assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+    }
+
+    #[test]
+    fn a_failed_listing_is_tried_again_with_no_further_event() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
+        n.refresh(true).unwrap();
+        rex.fail("session.list_blocks");
+        n.apply(root("block:w", "blocked"));
+        rex.heal();
+        blocked_worker(&rex, "docs");
+        // The worker sends nothing more; the quiet stream's retry lists it.
+        n.reread_due();
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+        // Once listed, there is nothing left to retry.
+        n.reread_due();
+        assert_eq!(rex.params("session.list_blocks").len(), 3);
+    }
+
+    #[test]
+    fn a_failed_listing_waits_before_listing_again() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        rex.fail("session.list_blocks");
+        for _ in 0..3 {
+            n.apply(root("block:w", "blocked"));
+        }
+        n.reread_due();
+        // One failed attempt; the rest wait out REREAD_SECS.
+        assert_eq!(rex.params("session.list_blocks").len(), 2);
     }
 
     #[test]
@@ -1534,6 +1588,10 @@ exit {code}"#,
             *cases.log.borrow(),
             ["open bert/docs: Allow push?", "withdraw case-1"]
         );
+        // Once the listing drops it, it is forgotten.
+        rex.on("session.list_blocks", serde_json::json!({"blocks": []}));
+        n.refresh(true).unwrap();
+        assert!(n.closed.is_empty());
     }
 
     #[test]
