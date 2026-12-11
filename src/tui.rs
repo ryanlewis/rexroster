@@ -812,7 +812,7 @@ impl App<'_> {
     /// tries again later, backing off, for up to `size::RETRY_TOTAL`. In the
     /// same call, move it to the lead's pane while it follows the lead.
     fn fit_layer(&mut self) {
-        let mut sizing = std::mem::take(&mut self.fit.dirty) && self.fit.attempts < MAX_FITS;
+        let sizing = std::mem::take(&mut self.fit.dirty) && self.fit.attempts < MAX_FITS;
         let placing = std::mem::take(&mut self.fit.place);
         if !sizing && !placing {
             return;
@@ -820,13 +820,7 @@ impl App<'_> {
         let Some(me) = self.model.me.clone() else {
             return;
         };
-        let view = match self.view.take() {
-            Some(view) => Some(view),
-            None => self
-                .rex
-                .call("session.view", json!({ "session_id": self.session }))
-                .ok(),
-        };
+        let view = self.fetch_view();
         let found = view
             .as_ref()
             .and_then(|v| Some((v, rex::floating_layer_of(v, &me)?)));
@@ -836,42 +830,78 @@ impl App<'_> {
             }
             return;
         };
-        // While another pane is zoomed over the lead there is nothing to
-        // measure by; the fit waits for a view that shows the lead again.
+        let sizing = self.sizing_now(view, sizing);
+        self.note_user_width(bounds);
+        let mut target = bounds;
+        let sized = sizing && self.size_target(&me, view, bounds, &mut target);
+        self.place(view, &me, bounds, &mut target);
+        if !sized && target == bounds {
+            return;
+        }
+        self.resize_layer(&layer, target, sized);
+    }
+
+    /// This pass's view, or a fresh one; `None` if Rex can't give one.
+    fn fetch_view(&mut self) -> Option<Value> {
+        match self.view.take() {
+            Some(view) => Some(view),
+            None => self
+                .rex
+                .call("session.view", json!({ "session_id": self.session }))
+                .ok(),
+        }
+    }
+
+    /// Whether to size the layer in `view`, given whether this pass asked to.
+    /// While another pane is zoomed over the lead there is nothing to
+    /// measure by; the fit waits for a view that shows the lead again.
+    fn sizing_now(&mut self, view: &Value, sizing: bool) -> bool {
         if rex::zoomed_over(view, &self.model.lead) {
             self.fit.hidden |= sizing;
-            sizing = false;
+            false
         } else if std::mem::take(&mut self.fit.hidden) {
-            sizing = self.fit.attempts < MAX_FITS;
+            self.fit.attempts < MAX_FITS
+        } else {
+            sizing
         }
-        // A width other than the roster last set is the user's.
+    }
+
+    /// A width other than the roster last set is the user's.
+    fn note_user_width(&mut self, bounds: [f64; 4]) {
         if let Some(set) = self.follow.set
             && size::off_by_cells(set[2], bounds[2], self.follow.cell[0])
         {
             self.follow.user_width = true;
         }
-        let mut target = bounds;
-        let mut sized = false;
-        if sizing {
-            match self.measure(&me, view, bounds) {
-                Some((height, width)) => {
-                    self.fit.retries = 0;
-                    self.fit.retry_at = None;
-                    sized = height.is_some() || width.is_some();
-                    if let Some((x, w)) = width {
-                        (target[0], target[2]) = (x, w);
-                    }
-                    if let Some(h) = height {
-                        target[3] = h;
-                    }
-                }
-                None => self.retry_fit(),
-            }
+    }
+
+    /// Measure the layer and put the size it should have in `target`.
+    /// Whether that is a new size; a measure that fails is retried later.
+    fn size_target(
+        &mut self,
+        me: &str,
+        view: &Value,
+        bounds: [f64; 4],
+        target: &mut [f64; 4],
+    ) -> bool {
+        let Some((height, width)) = self.measure(me, view, bounds) else {
+            self.retry_fit();
+            return false;
+        };
+        self.fit.retries = 0;
+        self.fit.retry_at = None;
+        if let Some((x, w)) = width {
+            (target[0], target[2]) = (x, w);
         }
-        self.place(view, &me, bounds, &mut target);
-        if !sized && target == bounds {
-            return;
+        if let Some(h) = height {
+            target[3] = h;
         }
+        height.is_some() || width.is_some()
+    }
+
+    /// Resize `layer` to `target`; `sized` if that is a new size, not a
+    /// move alone.
+    fn resize_layer(&mut self, layer: &str, target: [f64; 4], sized: bool) {
         if sized {
             self.fit.attempts += 1;
             // Only a new size resizes the terminal; a move alone doesn't.
@@ -2749,6 +2779,31 @@ mod tests {
         view_pass(&mut a);
         let h = resized(&rex, 0)[3];
         assert!((h - 0.16).abs() < 1e-9, "{h}");
+    }
+
+    #[test]
+    fn a_fit_held_while_zoomed_still_stops_at_max_fits() {
+        // The lead shows again, but the fits for this row count are used up.
+        let rex = Fake::default();
+        sized(&rex, 1);
+        let mut v: Value = serde_json::from_str(include_str!("../testdata/view.json")).unwrap();
+        v["windows"][0]["zoomed_block_id"] = json!("block:other");
+        rex.on("session.view", v);
+        let mut a = app(&rex);
+        a.model.me = Some("block:roster".into());
+        a.note_rows(3);
+        a.fit_layer();
+        assert!(a.fit.hidden);
+        a.fit.attempts = MAX_FITS;
+        a.fit.retry_at = None;
+        rex.on(
+            "session.view",
+            serde_json::from_str(include_str!("../testdata/view.json")).unwrap(),
+        );
+        view_pass(&mut a);
+        assert!(!a.fit.hidden);
+        assert_eq!(a.fit.attempts, MAX_FITS);
+        assert!(rex.params("session.resize_layer").is_empty());
     }
 
     #[test]
