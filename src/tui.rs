@@ -1571,21 +1571,10 @@ impl App<'_> {
         let elapsed = self.spin_start.elapsed();
         let laid = layout(rows, marked, area.width, elapsed, self.expanded());
         let visible = usize::from(list.height);
-        // Keep the selected worker on screen when the list is taller than the
-        // pane; one taller than the pane shows from its header down.
-        let start = sel
-            .and_then(|i| laid.iter().position(|(o, _)| *o == i))
-            .unwrap_or(0);
-        let end = sel.map_or(0, |i| {
-            laid.iter().rposition(|(o, _)| *o == i).map_or(0, |l| l + 1)
-        });
-        self.offset = end.saturating_sub(visible).min(start);
-        self.line_owner = laid.iter().map(|(o, _)| *o).collect();
-        // A row's first line is where its name and idle time are.
-        let first_row = laid
-            .get(self.offset)
-            .map(|(o, _)| *o)
-            .filter(|&o| self.offset == 0 || laid[self.offset - 1].0 != o);
+        let owners: Vec<usize> = laid.iter().map(|(o, _)| *o).collect();
+        self.offset = scroll_offset(&owners, sel, visible);
+        let first_row = row_starting_at(&owners, self.offset);
+        self.line_owner = owners;
         let mut lines: Vec<Line> = laid
             .into_iter()
             .skip(self.offset)
@@ -1594,28 +1583,17 @@ impl App<'_> {
             .collect();
         // The first line gives up its right `reserve` columns. A row line
         // gives them up from its label, so the idle time stays whole.
-        if reserve > 0 && !lines.is_empty() {
-            let first = Rect {
-                width: list.width.saturating_sub(reserve),
-                height: 1,
-                ..list
-            };
-            if let Some(i) = first_row {
-                let over = lines[0].width().saturating_sub(usize::from(first.width));
-                let mut cols = Columns::for_rows(rows);
-                cols.label = cols.label.saturating_sub(over);
-                lines[0] = row_line(&rows[i], marked == Some(i), cols, elapsed);
-            }
-            f.render_widget(Paragraph::new(lines.remove(0)), first);
-            let rest = Rect {
-                y: list.y + 1,
-                height: list.height - 1,
-                ..list
-            };
-            f.render_widget(Paragraph::new(lines), rest);
-        } else {
-            f.render_widget(Paragraph::new(lines), list);
+        if reserve > 0
+            && let (Some(i), Some(first)) = (first_row, lines.first_mut())
+        {
+            let room = usize::from(list.width.saturating_sub(reserve));
+            let mut cols = Columns::for_rows(rows);
+            cols.label = cols
+                .label
+                .saturating_sub(first.width().saturating_sub(room));
+            *first = row_line(&rows[i], marked == Some(i), cols, elapsed);
         }
+        render_lines(f, list, lines, reserve);
         if let Some(line) = footer.filter(|_| footer_rows == 1) {
             let at = Rect {
                 y: area.bottom() - 1,
@@ -1744,6 +1722,48 @@ pub fn row_line(r: &Row, selected: bool, cols: Columns, elapsed: Duration) -> Li
         spans.push(Span::styled(format!(" {age:>w$}", w = cols.age), dim));
     }
     Line::from(spans)
+}
+
+/// Where the list starts, by the row owning each line, to keep the selected
+/// row on screen in `visible` lines; a row taller than that shows from its
+/// first line down.
+fn scroll_offset(owners: &[usize], sel: Option<usize>, visible: usize) -> usize {
+    let start = sel
+        .and_then(|i| owners.iter().position(|&o| o == i))
+        .unwrap_or(0);
+    let end = sel.map_or(0, |i| {
+        owners.iter().rposition(|&o| o == i).map_or(0, |l| l + 1)
+    });
+    end.saturating_sub(visible).min(start)
+}
+
+/// The row whose first line, where its name and idle time are, is at
+/// `line`, by the row owning each line.
+fn row_starting_at(owners: &[usize], line: usize) -> Option<usize> {
+    owners
+        .get(line)
+        .copied()
+        .filter(|&o| line == 0 || owners[line - 1] != o)
+}
+
+/// Draw `lines` in `area`, the first one `reserve` columns short.
+fn render_lines(f: &mut ratatui::Frame, area: Rect, mut lines: Vec<Line>, reserve: u16) {
+    if reserve == 0 || lines.is_empty() {
+        f.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+    let first = Rect {
+        width: area.width.saturating_sub(reserve),
+        height: 1,
+        ..area
+    };
+    f.render_widget(Paragraph::new(lines.remove(0)), first);
+    let rest = Rect {
+        y: area.y + 1,
+        height: area.height - 1,
+        ..area
+    };
+    f.render_widget(Paragraph::new(lines), rest);
 }
 
 /// Word-wrap `text` to `width` columns, in at most `max` lines. When it
