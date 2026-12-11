@@ -221,7 +221,8 @@ impl Streams {
 
     /// End every listed stream, and any being started, waiting up to
     /// [`STOP_WAIT`] for those and for cases being opened; none may start
-    /// after this.
+    /// after this. A case whose open takes longer than [`STOP_WAIT`] can
+    /// still open after the watcher exits, and nothing withdraws it.
     fn kill_all(&self) {
         let mut list = self.list();
         list.stopping = true;
@@ -529,7 +530,8 @@ impl<'a> Notifier<'a> {
         let blocked = w.worker && w.root.as_ref().is_some_and(|r| r.state == "blocked");
         match (&w.case, blocked) {
             (None, true) => {
-                // None once the watcher is stopping; it waits for this one.
+                // None once the watcher is stopping; it waits for this one,
+                // up to STOP_WAIT: an open slower than that is not withdrawn.
                 let busy = match streams.map(Streams::start) {
                     Some(None) => return,
                     busy => busy.flatten(),
@@ -546,6 +548,7 @@ impl<'a> Notifier<'a> {
                 drop(busy);
             }
             (Some(case), false) => {
+                // Holds no guard: kill_all doesn't wait for a withdraw.
                 cases.withdraw(case);
                 w.case = None;
             }
