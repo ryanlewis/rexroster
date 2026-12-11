@@ -305,6 +305,45 @@ mod tests {
     }
 
     #[test]
+    fn pin_without_a_label_fails_when_the_session_has_none_to_read() {
+        let dir = lock::temp_dir("pin-no-label");
+        let rex = Fake::default();
+        rex.on("session.view", json!({"label": ""}));
+        let err = run(&rex, "s", "L", None, &dir).unwrap_err();
+        assert_eq!(format!("{err:#}"), "the session has no label to pin");
+        rex.fail("session.view");
+        let err = run(&rex, "s", "L", None, &dir).unwrap_err();
+        assert!(format!("{err:#}").contains("session.view: boom"), "{err:#}");
+        // Nothing was pinned or renamed.
+        assert_eq!(read(&path(&dir, "s", "L")), None);
+        assert!(rex.params("session.set_label").is_empty());
+    }
+
+    #[test]
+    fn a_pin_that_cannot_be_written_renames_nothing() {
+        let dir = lock::temp_dir("pin-unwritable");
+        let p = path(&dir, "s", "L");
+        // A non-empty directory where the pin goes: the rename into place fails.
+        lock::make_dir(&dir).unwrap();
+        std::fs::create_dir_all(p.join("x")).unwrap();
+        let rex = Fake::default();
+        let err = run(&rex, "s", "L", Some("mine"), &dir).unwrap_err();
+        assert!(format!("{err:#}").starts_with("writing "), "{err:#}");
+        assert!(rex.methods().is_empty());
+    }
+
+    #[test]
+    fn pin_fails_when_its_lock_cannot_be_taken() {
+        let dir = lock::temp_dir("pin-no-lock");
+        // A file where the lock directory should be.
+        std::fs::write(&*dir, "").unwrap();
+        let rex = Fake::default();
+        assert!(run(&rex, "s", "L", Some("mine"), &dir).is_err());
+        assert!(rex.methods().is_empty());
+        let _ = std::fs::remove_file(&*dir);
+    }
+
+    #[test]
     fn a_failed_rename_puts_the_old_pin_back() {
         let dir = lock::temp_dir("pin-run-fail");
         let p = path(&dir, "s", "L");
