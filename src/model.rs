@@ -121,6 +121,9 @@ struct Block {
     created: Option<u64>,
     /// Whether its records have been fetched (or it was seen before the roster started).
     fetched: bool,
+    /// Whether a resync failed to fetch its records, so those it has may be
+    /// stale: the next fetch replaces them, as a resync would.
+    stale: bool,
 }
 
 impl Block {
@@ -342,15 +345,22 @@ impl Model {
     fn list(&mut self, rex: &dyn Rex, session: &str, now: u64, all: bool) -> Result<()> {
         let list = rex::list_blocks(rex, session)?;
         for id in self.take_listing(list, now, all) {
-            // A block that closes between the two calls just has no records.
-            let Ok(status) = rex.block_call(session, &id, "program_status") else {
-                continue;
-            };
+            let status = rex.block_call(session, &id, "program_status");
             let block = self
                 .blocks
                 .get_mut(&id)
                 .expect("take_listing keeps what it returns");
-            block.load_records(status_records(&status), now, all);
+            // A block that closes between the two calls just has no records;
+            // one whose call failed otherwise is tried again next time.
+            let Ok(status) = status else {
+                block.fetched = false;
+                block.stale |= all;
+                continue;
+            };
+            let replace = all || block.stale;
+            block.fetched = true;
+            block.stale = false;
+            block.load_records(status_records(&status), now, replace);
         }
         self.listed = true;
         self.note_workers();
@@ -377,7 +387,6 @@ impl Model {
                 block.created.get_or_insert(now);
             }
             if !block.fetched || all {
-                block.fetched = true;
                 fresh.push(info.id.clone());
             }
             block.label = info.label;
@@ -1004,6 +1013,54 @@ mod tests {
         let ids: Vec<_> = m.blocks["block:b"].records.keys().cloned().collect();
         assert_eq!(ids, [""]);
         assert!(m.listed());
+    }
+
+    #[test]
+    fn a_failed_status_call_is_tried_again_on_the_next_refresh() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.fail("block:a program_status");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        assert!(m.blocks["block:a"].records.is_empty());
+        rex.heal();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"state": "working", "app": "claude-code"}]}),
+        );
+        m.refresh(&rex, "s", 20).unwrap();
+        assert_eq!(m.blocks["block:a"].records[""].state, "working");
+        // Once read, it isn't fetched again.
+        let calls = rex.methods().len();
+        m.refresh(&rex, "s", 30).unwrap();
+        assert_eq!(rex.methods().len(), calls + 1);
+    }
+
+    #[test]
+    fn a_block_whose_resync_failed_is_resynced_on_the_next_refresh() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.on(
+            "block:a program_status",
+            json!({"records": [
+                {"state": "working", "app": "claude-code"},
+                {"id": "sub", "state": "working", "app": "claude-code"},
+            ]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        rex.fail("block:a program_status");
+        m.resync(&rex, "s", 20).unwrap();
+        // What it had may be stale now, so the next refresh replaces it.
+        rex.heal();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"state": "idle", "app": "claude-code"}]}),
+        );
+        m.refresh(&rex, "s", 30).unwrap();
+        let ids: Vec<_> = m.blocks["block:a"].records.keys().cloned().collect();
+        assert_eq!(ids, [""]);
+        assert_eq!(m.blocks["block:a"].records[""].state, "idle");
     }
 
     #[test]
