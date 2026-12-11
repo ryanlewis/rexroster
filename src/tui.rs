@@ -26,7 +26,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::config::{self, Border, Key, Options, View};
 use crate::events::{self, Event};
 use crate::feed::{Connect, Feed, Message, Streams};
-use crate::launch;
+use crate::launch::{self, LEAVING_LABEL};
 use crate::lock::Lock;
 use crate::model::{Model, Needs, Row, short_age};
 use crate::pin::{self, Decision};
@@ -68,9 +68,6 @@ const INDENT: usize = 4;
 /// The label column's width follows the longest label, within these bounds.
 pub const LABEL_MIN: usize = 6;
 pub const LABEL_MAX: usize = 20;
-/// The roster's block label once it is leaving, so `open` and `spawn` no
-/// longer take it for a live roster while its block closes.
-const LEAVING_LABEL: &str = "roster (closing)";
 /// How long every refresh that would confirm a pending exit may fail before
 /// the roster exits without one.
 const EXIT_UNCONFIRMED_AFTER: Duration = Duration::from_secs(30);
@@ -355,10 +352,13 @@ where
 {
     let (tx, rx) = mpsc::channel();
     let input_tx = tx.clone();
-    // Subscribe before the first refresh so nothing falls between them.
-    let stop_events = events(&session, tx.clone())?;
     let clis: Vec<rex::Cli> = settings.sources.iter().map(Source::cli).collect();
-    let mut app = App::new(rex, &clis, tx, lead, session, me, settings);
+    let mut app = App::new(rex, &clis, tx.clone(), lead, session, me, settings);
+    // Subscribe before the first refresh so nothing falls between them.
+    let stop_events = match events(&app.session, tx) {
+        Ok(stop) => stop,
+        Err(err) => return Err(app.unstarted(err)),
+    };
     let result = app.run_guarded(terminal, input_tx, &rx);
     // Stop the event stream however the roster ends.
     stop_events();
@@ -459,15 +459,11 @@ impl<'a> App<'a> {
                     Err(panic)
                 }
             },
-            failed => {
-                // Spawn set the roster's label before it started, so give it
-                // up even though the roster never got going. That can't hide
-                // why: a panic in it is dropped for the first failure.
-                let gave_up = catch_unwind(AssertUnwindSafe(|| self.give_up_label()));
-                match (failed, gave_up) {
-                    (Ok(Err(err)), Ok(Err(why))) => Ok(Err(err.context(why))),
-                    (failed, _) => failed,
-                }
+            Ok(Err(err)) => Ok(Err(self.unstarted(err))),
+            panicked => {
+                // As `unstarted`, for a panic.
+                let _ = catch_unwind(AssertUnwindSafe(|| self.give_up_label()));
+                panicked
             }
         }
     }
@@ -726,9 +722,20 @@ impl App<'_> {
         }
     }
 
+    /// `err`, from a roster that never got going, once its label is given
+    /// up: spawn set it before the roster started. That can't hide `err`:
+    /// a panic in it is dropped, and why it couldn't goes on as context.
+    fn unstarted(&mut self, err: anyhow::Error) -> anyhow::Error {
+        match catch_unwind(AssertUnwindSafe(|| self.give_up_label())) {
+            Ok(Err(why)) => err.context(why),
+            _ => err,
+        }
+    }
+
     /// Give up the label of a roster that never got going. The pin stays:
     /// the spawn that opened this roster pinned the label for a worker that
-    /// may be running, and a spawn that finds no roster keeps that pin. Waits
+    /// may be running, and a spawn that finds this block leaving keeps that
+    /// pin. Waits
     /// [`UNSTARTED_LOCK_WAIT`] at most for the open lock, else gives up
     /// nothing; without a lock to wait for, as [`App::leave`], it goes on.
     fn give_up_label(&mut self) -> Result<(), &'static str> {
