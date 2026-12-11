@@ -17,7 +17,7 @@
 //! finds the lock taken exits at once. The watcher runs until `rex do` ends:
 //! when the Rex server goes away, or when it is killed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -330,9 +330,12 @@ pub struct Notifier<'a> {
     /// How long a failed read waits before it is tried again, and how long
     /// a block found unlisted is taken to stay so.
     reread_after: Duration,
-    /// Blocks closed or found unlisted, until when their events are ignored
-    /// without listing the blocks again.
+    /// Blocks found unlisted, until when their events are ignored without
+    /// listing the blocks again.
     unlisted: HashMap<String, Instant>,
+    /// Blocks that closed, for as long as the listing still has them: a
+    /// stale listing doesn't bring them back.
+    closed: HashSet<String>,
     /// The watcher's streams: no case opens once it is stopping.
     streams: Option<&'a Streams>,
 }
@@ -346,6 +349,7 @@ impl<'a> Notifier<'a> {
             blocks: HashMap::new(),
             reread_after: Duration::from_secs(REREAD_SECS),
             unlisted: HashMap::new(),
+            closed: HashSet::new(),
             streams: None,
         }
     }
@@ -364,8 +368,9 @@ impl<'a> Notifier<'a> {
     /// have been missed) of every one, settling each that was read.
     pub fn refresh(&mut self, all: bool) -> Result<()> {
         let list = rex::list_blocks(self.rex, &self.source.session)?;
-        self.unlisted
-            .retain(|id, _| !list.iter().any(|b| &b.id == id));
+        let listed = |id: &String| list.iter().any(|b| &b.id == id);
+        self.unlisted.retain(|id, _| !listed(id));
+        self.closed.retain(|id| listed(id));
         self.blocks.retain(|id, w| {
             let keep = list.iter().any(|b| &b.id == id);
             if !keep && let Some(case) = w.case.take() {
@@ -374,6 +379,9 @@ impl<'a> Notifier<'a> {
             keep
         });
         for info in list {
+            if self.closed.contains(&info.id) {
+                continue;
+            }
             let new = !self.blocks.contains_key(&info.id);
             let due = self.due(&info.id);
             self.blocks.entry(info.id.clone()).or_default().label = info.label;
@@ -441,21 +449,22 @@ impl<'a> Notifier<'a> {
         if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
             self.cases.withdraw(&case);
         }
-        self.mark_unlisted(block);
+        self.closed.insert(block);
     }
 
     /// Record `id` set on `block`. A block missed by the listing is listed
-    /// and read now; one the listing doesn't have is left alone for a while.
+    /// and read now; one the listing doesn't have is left alone for a while,
+    /// and one that closed for good.
     fn status(&mut self, block: String, id: &str, record: Record) {
         if !self.blocks.contains_key(&block) {
-            if self
+            let unlisted = self
                 .unlisted
                 .get(&block)
-                .is_some_and(|until| Instant::now() < *until)
-            {
+                .is_some_and(|until| Instant::now() < *until);
+            // A failed listing says nothing: the next event tries again.
+            if self.closed.contains(&block) || unlisted || self.refresh(false).is_err() {
                 return;
             }
-            let _ = self.refresh(false);
             if !self.blocks.contains_key(&block) {
                 self.mark_unlisted(block);
                 return;
@@ -1489,6 +1498,42 @@ exit {code}"#,
             ids: vec!["sub".into()],
         });
         assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+    }
+
+    #[test]
+    fn a_failed_listing_does_not_hide_an_unknown_block() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        // The first we hear of block:w, the listing fails.
+        rex.fail("session.list_blocks");
+        n.apply(root("block:w", "blocked"));
+        // Its next event lists and reads it.
+        rex.heal();
+        blocked_worker(&rex, "docs");
+        n.apply(sub("block:w"));
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+    }
+
+    #[test]
+    fn a_stale_listing_does_not_revive_a_closed_block() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        blocked_worker(&rex, "docs");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(Event::BlockClosed("block:w".into()));
+        // The server still lists block:w for a moment after it closed.
+        n.apply(Event::BlockChanged("block:x".into()));
+        n.apply(root("block:w", "blocked"));
+        n.refresh(true).unwrap();
+        assert_eq!(
+            *cases.log.borrow(),
+            ["open bert/docs: Allow push?", "withdraw case-1"]
+        );
     }
 
     #[test]
