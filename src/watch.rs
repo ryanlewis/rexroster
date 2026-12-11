@@ -43,7 +43,7 @@ const REREAD_SECS: u64 = 30;
 
 /// The script to run: a line that sets `NOTIFY`, then the built-in script.
 pub fn script(notify: Notify) -> String {
-    format!("NOTIFY = \"{}\"\n{SCRIPT}", notify)
+    format!("NOTIFY = \"{notify}\"\n{SCRIPT}")
 }
 
 /// The watcher's lock file for the current Rex server.

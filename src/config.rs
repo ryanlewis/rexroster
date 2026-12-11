@@ -124,7 +124,7 @@ impl Options {
         }
     }
 
-    pub fn value(&self, key: Key) -> String {
+    pub fn value(self, key: Key) -> String {
         match key {
             Key::Border => self.border.to_string(),
             Key::View => self.view.to_string(),
@@ -134,7 +134,7 @@ impl Options {
     }
 
     /// `key`'s value as written in the file: `watch` is a boolean, the rest strings.
-    fn toml_value(&self, key: Key) -> toml_edit::Item {
+    fn toml_value(self, key: Key) -> toml_edit::Item {
         match key {
             Key::Watch => value(self.watch),
             _ => value(self.value(key)),
@@ -290,7 +290,7 @@ pub fn load_strict_with_sources(path: Option<&Path>) -> Result<(Options, Vec<Sou
 
 /// Write `keys` from `opts` into the file at `path`, keeping everything else
 /// in it. Creates the directory if needed and replaces the file atomically.
-pub fn save(path: &Path, opts: &Options, keys: &[Key]) -> Result<()> {
+pub fn save(path: &Path, opts: Options, keys: &[Key]) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
@@ -426,7 +426,7 @@ mod tests {
             ..Options::default()
         };
         // Creates the directory; writes only the keys asked for.
-        save(&file, &opts, &[Key::Border]).unwrap();
+        save(&file, opts, &[Key::Border]).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "border = \"rounded\"\n"
@@ -440,7 +440,7 @@ mod tests {
 
         let original = "# my roster\ncolour = \"teal\" # unknown, kept\nborder = \"none\"\n";
         std::fs::write(&file, original).unwrap();
-        save(&file, &opts, &[Key::Border, Key::View]).unwrap();
+        save(&file, opts, &[Key::Border, Key::View]).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(
             text.starts_with("# my roster\ncolour = \"teal\" # unknown, kept\n"),
@@ -462,7 +462,7 @@ mod tests {
         let file = dir.join("config.toml");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&file, "border = [oops").unwrap();
-        assert!(save(&file, &Options::default(), &[Key::Border]).is_err());
+        assert!(save(&file, Options::default(), &[Key::Border]).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "border = [oops");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -493,7 +493,7 @@ mod tests {
             border: Border::Rounded,
             ..Options::default()
         };
-        save(&file, &opts, &[Key::Border]).unwrap();
+        save(&file, opts, &[Key::Border]).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "border = \"rounded\"  # keep it clean\n"
@@ -528,7 +528,7 @@ mod tests {
         assert_eq!(o.value(Key::Watch), "false");
         o.cycle(Key::Notify, -1);
         assert_eq!(o.notify, Notify::Cases);
-        save(&file, &o, &[Key::Watch, Key::Notify]).unwrap();
+        save(&file, o, &[Key::Watch, Key::Notify]).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "watch = false\nnotify = \"cases\"\n"
