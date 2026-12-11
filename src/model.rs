@@ -891,6 +891,96 @@ mod tests {
         assert!(m.should_exit(2));
     }
 
+    /// A `session.list_blocks` answer listing `ids`, all detached.
+    fn listing(ids: &[&str]) -> serde_json::Value {
+        let blocks: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"block_id": id, "label": id, "placement": "detached"}))
+            .collect();
+        json!({ "blocks": blocks })
+    }
+
+    #[test]
+    fn only_blocks_new_since_an_earlier_listing_get_the_startup_grace() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        // The first listing finds blocks that were already there.
+        assert_eq!(m.blocks["block:a"].created, None);
+        rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
+        m.refresh(&rex, "s", 20).unwrap();
+        assert_eq!(m.blocks["block:a"].created, None);
+        assert_eq!(m.blocks["block:b"].created, Some(20));
+    }
+
+    #[test]
+    fn resync_drops_records_that_are_gone_and_keeps_the_rest() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let root = json!({"state": "working", "app": "claude-code"});
+        let meta = json!({"id": "meta", "state": "idle", "app": "rexlead", "msg": format!("{{\"lead\":\"{LEAD}\"}}")});
+        let sub = json!({"id": "sub", "state": "working", "app": "claude-code"});
+        rex.on(
+            "block:a program_status",
+            json!({"records": [root, meta, sub]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        let ids = |m: &Model| {
+            let mut ids: Vec<_> = m.blocks["block:a"].records.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&m), ["", "meta", "sub"]);
+        rex.on("block:a program_status", json!({"records": [root, meta]}));
+        m.resync(&rex, "s", 20).unwrap();
+        assert_eq!(ids(&m), ["", "meta"]);
+    }
+
+    #[test]
+    fn refresh_keeps_a_record_an_event_brought_but_resync_replaces_it() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"state": "idle", "app": "claude-code"}]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        // The event arrives before the listing that first fetches the block.
+        m.apply(
+            Event::Status {
+                block: "block:a".into(),
+                id: String::new(),
+                record: Record::from_json(&json!({"state": "working", "app": "claude-code"}))
+                    .unwrap(),
+            },
+            5,
+        );
+        m.refresh(&rex, "s", 10).unwrap();
+        assert_eq!(m.blocks["block:a"].records[""].state, "working");
+        m.resync(&rex, "s", 20).unwrap();
+        assert_eq!(m.blocks["block:a"].records[""].state, "idle");
+    }
+
+    #[test]
+    fn listing_skips_status_it_cannot_read() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
+        rex.fail("block:a program_status");
+        // A record without a state isn't one.
+        rex.on(
+            "block:b program_status",
+            json!({"records": [{"id": "x", "app": "claude-code"}, {"state": "idle"}]}),
+        );
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        assert!(m.blocks["block:a"].records.is_empty());
+        let ids: Vec<_> = m.blocks["block:b"].records.keys().cloned().collect();
+        assert_eq!(ids, [""]);
+        assert!(m.listed());
+    }
+
     #[test]
     fn refresh_fetches_status_only_for_new_blocks() {
         let rex = Fake::default();
