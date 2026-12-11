@@ -4853,6 +4853,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_resize_clears_its_error_after_a_refit() {
+        let rex = Fake::default();
+        sized(&rex, 1);
+        rex.fail("session.resize_layer");
+        let mut a = app(&rex);
+        a.model.me = Some("block:roster".into());
+        a.note_rows(3);
+        a.fit_layer();
+        assert!(a.error.is_some());
+        // New rows start a new fit before the retry; that one is taken.
+        rex.heal();
+        a.note_rows(4);
+        a.note_columns(30);
+        a.fit_layer();
+        assert_eq!(rex.params("session.resize_layer").len(), 2);
+        assert_eq!(a.error, None);
+    }
+
+    #[test]
     fn a_fit_needs_its_own_block() {
         let rex = Fake::default();
         sized(&rex, 1);
