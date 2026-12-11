@@ -2737,6 +2737,33 @@ mod tests {
     }
 
     #[test]
+    fn the_selection_scrolls_clear_of_the_footer() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        a.error = Some("oops".into());
+        let rows: Vec<Row> = ["a1", "a2", "a3"]
+            .iter()
+            .map(|l| worker(l, "idle", false, None, ""))
+            .collect();
+        a.selected = Some("block:a3".into());
+        let screen = render_at(&mut a, &rows, 20, 3);
+        assert!(
+            screen.lines().nth(1).unwrap().starts_with(" ○  a3"),
+            "{screen}"
+        );
+        assert!(screen.lines().nth(2).unwrap().contains("oops"), "{screen}");
+    }
+
+    #[test]
+    fn a_pane_with_no_rows_draws_nothing_even_with_a_footer() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        a.error = Some("oops".into());
+        let rows = [worker("a1", "idle", false, None, "")];
+        assert_eq!(render_at(&mut a, &rows, 20, 0), "");
+    }
+
+    #[test]
     fn a_focus_change_resizes_once_for_the_footer() {
         let rex = Fake::default();
         // The pane has 3 rows, for 3 workers: it fits until the footer shows.
@@ -3621,6 +3648,45 @@ mod tests {
                 before.lines().skip(1).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn the_reset_control_leaves_the_lines_below_in_place() {
+        let rows = [
+            row("block:1", "first", "idle", false),
+            row("block:2", "second", "idle", false),
+        ];
+        let rex = Fake::default();
+        let mut a = following(&rex);
+        rex.on("session.view", laid_out(FULL, [0.3, 0.4, 0.27, 0.12]));
+        view_pass(&mut a);
+        let screen = render_at(&mut a, &rows, 30, 5);
+        let lines: Vec<_> = screen.lines().collect();
+        assert!(
+            lines[0].contains("first") && lines[0].contains('↺'),
+            "{screen}"
+        );
+        assert!(lines[1].contains("second"), "{screen}");
+    }
+
+    #[test]
+    fn scrolled_into_a_row_the_reset_control_keeps_its_line() {
+        // Scrolled so the top line is a row's message, not its first line.
+        let rows = [
+            tasked("alpha", "one", None),
+            tasked("beta", "two", None),
+            tasked("gamma", "three", None),
+        ];
+        let rex = Fake::default();
+        let mut a = following(&rex);
+        a.opts.view = View::Expanded;
+        rex.on("session.view", laid_out(FULL, [0.3, 0.4, 0.27, 0.12]));
+        view_pass(&mut a);
+        a.selected = Some("block:gamma".into());
+        let screen = render_at(&mut a, &rows, 30, 3);
+        assert_eq!(a.offset, 3);
+        let top = screen.lines().next().unwrap();
+        assert!(top.contains("two") && !top.contains("beta"), "{screen}");
     }
 
     #[test]
