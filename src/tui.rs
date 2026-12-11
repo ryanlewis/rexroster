@@ -3690,6 +3690,24 @@ mod tests {
     }
 
     #[test]
+    fn scrolled_to_a_row_the_reset_control_still_keeps_its_idle_time() {
+        let long = "a-very-long-worker-label-that-runs-on";
+        let rows = [
+            row("block:1", long, "idle", false),
+            row("block:2", long, "idle", false),
+        ];
+        let rex = Fake::default();
+        let mut a = following(&rex);
+        rex.on("session.view", laid_out(FULL, [0.3, 0.4, 0.27, 0.12]));
+        view_pass(&mut a);
+        a.selected = Some("block:2".into());
+        let screen = render_at(&mut a, &rows, 26, 1);
+        assert_eq!(a.offset, 1);
+        let top = screen.lines().next().unwrap();
+        assert!(top.contains("… 1m"), "{screen}");
+    }
+
+    #[test]
     fn with_a_border_the_reset_control_leaves_the_first_row_whole() {
         let rows = [row("block:1", "a-very-long-worker-label", "idle", false)];
         let rex = Fake::default();
