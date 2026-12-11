@@ -4747,7 +4747,7 @@ mod tests {
     }
 
     #[test]
-    fn a_view_without_the_roster_layer_retries_only_a_resize() {
+    fn a_view_without_the_roster_layer_retries_the_move() {
         let rex = Fake::default();
         sized(&rex, 1);
         let mut a = app(&rex);
@@ -4755,15 +4755,18 @@ mod tests {
         a.fit.place = true;
         a.fit_layer();
         assert_eq!(rex.methods(), ["session.view"]);
-        // Pins current behaviour; suspected bug: fit.place is taken before the
-        // view is fetched, so a failed or layerless view drops the move for good.
-        assert_eq!(a.fit.retry_at, None, "a move alone isn't retried");
+        assert!(a.fit.retry_at.is_some(), "the move is retried");
+        assert_eq!(a.fit.retries, 1);
+        a.fit.retry_at = Some(Instant::now());
+        a.fit_if_due();
+        assert_eq!(rex.methods(), ["session.view", "session.view"]);
+        assert!(!a.fit.dirty, "a move is retried as a move, not a fit");
 
         a.note_rows(3);
         a.fit_layer();
         assert!(rex.params("session.resize_layer").is_empty());
         assert!(a.fit.retry_at.is_some());
-        assert_eq!(a.fit.retries, 1);
+        assert_eq!(a.fit.retries, 3);
     }
 
     #[test]
@@ -4778,8 +4781,16 @@ mod tests {
         assert!(a.error.as_deref().unwrap().contains("session.resize_layer"));
         // Where it was, not where the failed resize would have put it.
         assert_eq!(a.follow.set, Some([0.72, 0.02, 0.27, 0.12]));
-        // Pins current behaviour; suspected bug: a failed resize still counts as
-        // an attempt and sets last_resize, and is never retried.
-        assert_eq!(a.fit.attempts, 1, "the attempt still counts");
+        assert_eq!(a.fit.attempts, 0, "a failed resize is no attempt");
+        assert_eq!(a.fit.last_resize, None);
+        assert!(a.fit.retry_at.is_some(), "the resize is retried");
+
+        rex.heal();
+        a.fit.retry_at = Some(Instant::now());
+        a.fit_if_due();
+        assert_eq!(rex.params("session.resize_layer").len(), 2);
+        assert_ne!(a.follow.set, Some([0.72, 0.02, 0.27, 0.12]));
+        assert_eq!(a.fit.attempts, 1);
+        assert_eq!((a.fit.retries, a.fit.retry_at), (0, None));
     }
 }
