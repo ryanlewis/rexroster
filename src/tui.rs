@@ -2956,6 +2956,62 @@ mod tests {
         assert!(rex.params("session.resize_layer").is_empty());
     }
 
+    /// `measure` for the roster in `view`, with 3 rows and 30 columns
+    /// wanted, a lead of 25 rows and 100 columns, and a roster drawn as
+    /// `mine`.
+    fn measured(rex: &Fake, view: &Value, mine: Value) -> Option<Measured> {
+        rex.on(
+            "block:lead size",
+            json!({"rows": 25, "columns": 100, "desired": [{"rows": 25}]}),
+        );
+        rex.on("block:roster size", mine);
+        let mut a = app(rex);
+        a.note_rows(3);
+        a.note_columns(30);
+        a.measure("block:roster", view, [0.72, 0.02, 0.27, 0.12])
+    }
+
+    fn view_fixture() -> Value {
+        serde_json::from_str(include_str!("../testdata/view.json")).unwrap()
+    }
+
+    fn roster_drawn() -> Value {
+        json!({"rows": 1, "columns": 20, "desired": [{"rows": 1}]})
+    }
+
+    #[test]
+    fn measuring_needs_both_sizes() {
+        let rex = Fake::default();
+        rex.fail("block:lead size");
+        assert_eq!(measured(&rex, &view_fixture(), roster_drawn()), None);
+        let rex = Fake::default();
+        rex.fail("block:roster size");
+        assert_eq!(measured(&rex, &view_fixture(), roster_drawn()), None);
+    }
+
+    #[test]
+    fn a_lead_outside_a_tiled_layer_is_measured_by_its_layout_cell() {
+        let rex = Fake::default();
+        let tiled = measured(&rex, &view_fixture(), roster_drawn());
+        let (Some(_), Some(_)) = tiled.unwrap() else {
+            panic!("both fit: {tiled:?}");
+        };
+        let mut v = view_fixture();
+        v["windows"][0]["layers"][0]["kind"] = json!("other");
+        assert!(rex::tiled_area_of(&v, "block:lead").is_none());
+        let rex = Fake::default();
+        assert_eq!(measured(&rex, &v, roster_drawn()), tiled);
+    }
+
+    #[test]
+    fn a_roster_size_without_columns_fits_only_the_height() {
+        let rex = Fake::default();
+        let mine = json!({"rows": 1, "desired": [{"rows": 1}]});
+        let (height, width) = measured(&rex, &view_fixture(), mine).unwrap();
+        assert!(height.is_some());
+        assert_eq!(width, None);
+    }
+
     #[test]
     fn widens_a_narrow_layer_and_keeps_its_height() {
         let rex = Fake::default();
