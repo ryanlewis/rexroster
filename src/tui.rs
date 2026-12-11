@@ -3,6 +3,7 @@
 //! (ratatui only writes the cells that changed).
 
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -379,27 +380,33 @@ where
         follow: Follow::default(),
         reset_area: Rect::default(),
     };
-    let result = app
-        .model
-        .refresh(app.rex, &app.session, now())
-        .and_then(|()| {
-            let (mut terminal, restore) = terminal(input_tx);
-            app.reconnect(now());
-            // A worker minimized before the roster started gets no view event.
-            app.sync(Needs {
-                view: true,
-                blocks: false,
-            });
-            let result = app.run(&mut terminal, &rx);
-            // Nothing reverts once the roster is gone, so leave however the
-            // roster ends. The pin goes only if the roster's label did.
-            app.leave();
-            restore();
-            result
-        });
+    // A panic is caught only to clean up as any other ending would, then
+    // goes on.
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        app.model
+            .refresh(app.rex, &app.session, now())
+            .and_then(|()| {
+                let (mut terminal, restore) = terminal(input_tx);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    app.reconnect(now());
+                    // A worker minimized before the roster started gets no
+                    // view event.
+                    app.sync(Needs {
+                        view: true,
+                        blocks: false,
+                    });
+                    app.run(&mut terminal, &rx)
+                }));
+                // Nothing reverts once the roster is gone, so leave however
+                // the roster ends. The pin goes only if the roster's label did.
+                app.leave();
+                restore();
+                result.unwrap_or_else(|panic| resume_unwind(panic))
+            })
+    }));
     // Stop the event stream however the roster ends.
     stop_events();
-    result
+    result.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 /// Turn off the mouse capture and focus reports that `run` turns on.
@@ -4228,6 +4235,48 @@ mod tests {
         // After the listing, the view for workers minimized before the roster
         // started.
         assert_eq!(rex.methods()[..2], ["session.list_blocks", "session.view"]);
+    }
+
+    #[test]
+    fn a_panic_after_setup_still_leaves_restores_and_stops_the_events() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", json!({"blocks": []}));
+        // The first view, in the sync right after the terminal is taken.
+        rex.on_call("session.view", |_| panic!("boom"));
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let note = |what: &str| {
+            let log = log.clone();
+            let what = what.to_owned();
+            move || log.borrow_mut().push(what.clone())
+        };
+        let left = note("leave");
+        rex.on_call("session.set_block_label", move |_| left());
+        let stop = note("stop");
+        let events = |_: &str, _tx| -> Result<Undo> { Ok(Box::new(stop)) };
+        let restore = note("restore");
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo) {
+            let t = Terminal::new(TestBackend::new(40, 4)).unwrap();
+            (t, Box::new(restore))
+        };
+        let me = Some("block:me".to_owned());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_in(
+                &rex,
+                events,
+                terminal,
+                "block:lead".into(),
+                "s".into(),
+                me,
+                settings(),
+            )
+        }));
+        let payload = panicked.unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"boom"),
+            "the panic goes on"
+        );
+        assert_eq!(*log.borrow(), ["leave", "restore", "stop"]);
     }
 
     #[test]
