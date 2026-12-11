@@ -1879,9 +1879,17 @@ mod tests {
     #[test]
     fn input_is_forwarded_until_reading_fails() {
         let mut keys = vec![key(KeyCode::Char('a')), key(KeyCode::Char('b'))].into_iter();
+        let mut failed = false;
         let (tx, rx) = mpsc::channel();
+        // A read after the failure panics, failing the join, not hanging.
         forward_input(
-            move || keys.next().ok_or_else(|| std::io::Error::other("closed")),
+            move || {
+                assert!(!failed, "read again after reading failed");
+                keys.next().ok_or_else(|| {
+                    failed = true;
+                    std::io::Error::other("closed")
+                })
+            },
             tx,
         )
         .join()
@@ -1898,22 +1906,20 @@ mod tests {
 
     #[test]
     fn input_stops_when_the_loop_is_gone() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let reads = Arc::new(AtomicUsize::new(0));
-        let counted = reads.clone();
+        let mut reads = 0;
         let (tx, rx) = mpsc::channel();
         drop(rx);
+        // A second read panics, failing the join, not hanging.
         forward_input(
             move || {
-                counted.fetch_add(1, Ordering::SeqCst);
+                reads += 1;
+                assert_eq!(reads, 1, "read again after the loop was gone");
                 Ok(key(KeyCode::Char('a')))
             },
             tx,
         )
         .join()
         .unwrap();
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     #[test]
