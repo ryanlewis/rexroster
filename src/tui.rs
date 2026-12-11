@@ -3004,6 +3004,23 @@ mod tests {
     }
 
     #[test]
+    fn no_width_fits_until_the_columns_wanted_are_known() {
+        let rex = Fake::default();
+        rex.on(
+            "block:lead size",
+            json!({"rows": 25, "columns": 100, "desired": [{"rows": 25}]}),
+        );
+        rex.on("block:roster size", roster_drawn());
+        let mut a = app(&rex);
+        a.note_rows(3);
+        let (height, width) = a
+            .measure("block:roster", &view_fixture(), [0.72, 0.02, 0.27, 0.12])
+            .unwrap();
+        assert!(height.is_some());
+        assert_eq!(width, None);
+    }
+
+    #[test]
     fn a_roster_size_without_columns_fits_only_the_height() {
         let rex = Fake::default();
         let mine = json!({"rows": 1, "desired": [{"rows": 1}]});
