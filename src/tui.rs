@@ -840,14 +840,10 @@ impl App<'_> {
             .flatten();
         let sized = measured == Some(true);
         self.place(view, &me, bounds, &mut target);
-        let done = if !sized && target == bounds {
-            true
-        } else {
-            self.resize_layer(&layer, target, sized)
-        };
+        let landed = (!sized && target == bounds) || self.resize_layer(&layer, target, sized);
         // A fit that landed gets fresh retries; one that failed keeps
         // counting, so a resize Rex keeps refusing stops being retried.
-        if done && measured.is_some() {
+        if landed && measured.is_some() {
             self.fit.retries = 0;
         }
     }
