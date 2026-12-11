@@ -75,6 +75,10 @@ const LEAVING_LABEL: &str = "roster (closing)";
 /// the roster exits without one.
 const EXIT_UNCONFIRMED_AFTER: Duration = Duration::from_secs(30);
 
+/// How long a roster that never got going waits for the open lock to give
+/// up its label, so a lock held by a hung spawn can't keep it from exiting.
+const UNSTARTED_LOCK_WAIT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
+
 /// What wakes the loop: an event from Rex (`None` when the stream ends) or
 /// terminal input. Both arrive on one channel, so either wakes it at once.
 enum Msg {
@@ -456,11 +460,14 @@ impl<'a> App<'a> {
                 }
             },
             failed => {
-                // Spawn set the roster's label and pin before it started,
-                // so leave even though it never got going. Leaving can't
-                // hide why: a panic in it is dropped for the first failure.
-                let _ = catch_unwind(AssertUnwindSafe(|| self.leave()));
-                failed
+                // Spawn set the roster's label before it started, so give it
+                // up even though the roster never got going. That can't hide
+                // why: a panic in it is dropped for the first failure.
+                let gave_up = catch_unwind(AssertUnwindSafe(|| self.give_up_label()));
+                match (failed, gave_up) {
+                    (Ok(Err(err)), Ok(Err(why))) => Ok(Err(err.context(why))),
+                    (failed, _) => failed,
+                }
             }
         }
     }
@@ -709,21 +716,49 @@ impl App<'_> {
     /// roster doesn't know its block), the pin stays: a spawn still sees
     /// this roster and keeps the pin, and replaces it once the block is gone.
     fn leave(&mut self) {
-        let _lock = self
-            .leaving
-            .take()
-            .or_else(|| Lock::acquire(&launch::open_lock(&self.pin)).ok());
-        let relabelled = self.model.me.as_ref().is_some_and(|me| {
-            self.rex
-                .call(
-                    "session.set_block_label",
-                    json!({ "session_id": self.session, "block_id": me, "label": LEAVING_LABEL }),
-                )
-                .is_ok()
-        });
-        if relabelled {
+        let held = self.leaving.take();
+        let Some(me) = self.model.me.clone() else {
+            return;
+        };
+        let _lock = held.or_else(|| Lock::acquire(&launch::open_lock(&self.pin)).ok());
+        if self.relabel_leaving(&me) {
             pin::release(&self.pin);
         }
+    }
+
+    /// Give up the label of a roster that never got going. The pin stays:
+    /// the spawn that opened this roster pinned the label for a worker that
+    /// may be running, and a spawn that finds no roster keeps that pin. Waits
+    /// [`UNSTARTED_LOCK_WAIT`] at most for the open lock, else gives up
+    /// nothing; without a lock to wait for, as [`App::leave`], it goes on.
+    fn give_up_label(&mut self) -> Result<(), &'static str> {
+        let Some(me) = self.model.me.clone() else {
+            return Ok(());
+        };
+        let path = launch::open_lock(&self.pin);
+        let deadline = Instant::now() + UNSTARTED_LOCK_WAIT;
+        let _lock = loop {
+            match Lock::try_acquire(&path) {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => return Err("couldn't take the open lock to leave"),
+                Ok(lock) => break lock,
+                Err(_) => break None,
+            }
+        };
+        self.relabel_leaving(&me);
+        Ok(())
+    }
+
+    /// Label the roster's block as leaving; whether Rex took it.
+    fn relabel_leaving(&self, me: &str) -> bool {
+        self.rex
+            .call(
+                "session.set_block_label",
+                json!({ "session_id": self.session, "block_id": me, "label": LEAVING_LABEL }),
+            )
+            .is_ok()
     }
 
     /// Put the pinned label back if a worker renamed the session.
@@ -4595,25 +4630,59 @@ mod tests {
         assert!(!taken.get());
     }
 
+    /// Run `run_in` as `block:me` with `settings`, for a roster whose first
+    /// listing fails: the terminal is never taken.
+    fn run_unstarted(rex: &Fake, settings: Settings) -> std::thread::Result<Result<()>> {
+        let terminal = |_tx| -> (Terminal<TestBackend>, Undo, Undo) {
+            unreachable!("the terminal is not taken")
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_in(
+                rex,
+                |_: &str, _| Ok(Box::new(|| {})),
+                terminal,
+                "block:lead".into(),
+                "s".into(),
+                Some("block:me".into()),
+                settings,
+            )
+        }))
+    }
+
+    /// Settings whose pin holds the lead's label, as spawn leaves it.
+    fn pinned() -> Settings {
+        let s = settings();
+        pin::write(&s.pin, "lead name").unwrap();
+        s
+    }
+
     #[test]
-    fn a_roster_whose_first_listing_fails_still_leaves() {
-        // Spawn set the roster's label and pin before it started.
+    fn a_roster_whose_first_listing_fails_gives_up_its_label_and_keeps_the_pin() {
         let rex = Fake::default();
         rex.fail("session.list_blocks");
-        let log = Log::default();
-        let left = note(&log, "leave");
-        rex.on_call("session.set_block_label", move |_| left());
-        assert_eq!(run_logged(&rex, &log, false), None);
-        assert_eq!(*log.borrow(), ["leave", "stop"]);
+        let s = pinned();
+        let pin = s.pin.clone();
+        let err = run_unstarted(&rex, s).unwrap().unwrap_err();
+        assert!(
+            format!("{err:#}").contains("session.list_blocks"),
+            "{err:#}"
+        );
+        assert_eq!(
+            rex.params("session.set_block_label"),
+            [json!({"session_id": "s", "block_id": "block:me", "label": LEAVING_LABEL})]
+        );
+        // A worker the spawn started may be running: its label stays pinned.
+        assert_eq!(pin::read(&pin).as_deref(), Some("lead name"));
 
         // The listing panics.
         let rex = Fake::default();
-        let log = Log::default();
-        let left = note(&log, "leave");
-        rex.on_call("session.set_block_label", move |_| left());
         rex.on_call("session.list_blocks", |_| panic!("boom"));
-        assert_eq!(run_logged(&rex, &log, false).as_deref(), Some("boom"));
-        assert_eq!(*log.borrow(), ["leave", "stop"]);
+        let s = pinned();
+        let pin = s.pin.clone();
+        let panic = run_unstarted(&rex, s).unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"boom"));
+        assert_eq!(rex.params("session.set_block_label").len(), 1);
+        assert_eq!(pin::read(&pin).as_deref(), Some("lead name"));
     }
 
     #[test]
@@ -4621,24 +4690,30 @@ mod tests {
         let rex = Fake::default();
         rex.fail("session.list_blocks");
         rex.on_call("session.set_block_label", |_| panic!("leaving"));
-        let terminal = |_tx| -> (Terminal<TestBackend>, Undo, Undo) {
-            unreachable!("the terminal is not taken")
-        };
-        let err = run_in(
-            &rex,
-            |_: &str, _| Ok(Box::new(|| {})),
-            terminal,
-            "block:lead".into(),
-            "s".into(),
-            Some("block:me".into()),
-            settings(),
-        )
-        .unwrap_err();
+        let err = run_unstarted(&rex, pinned()).unwrap().unwrap_err();
         assert!(
             format!("{err:#}").contains("session.list_blocks"),
             "{err:#}"
         );
         assert_eq!(rex.params("session.set_block_label").len(), 1);
+    }
+
+    #[test]
+    fn a_held_open_lock_does_not_keep_an_unstarted_roster_from_exiting() {
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let s = pinned();
+        let pin = s.pin.clone();
+        let _held = Lock::acquire(&launch::open_lock(&pin)).unwrap();
+        let err = run_unstarted(&rex, s).unwrap().unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("couldn't take the open lock to leave")
+                && err.contains("session.list_blocks"),
+            "{err}"
+        );
+        assert!(rex.params("session.set_block_label").is_empty());
+        assert_eq!(pin::read(&pin).as_deref(), Some("lead name"));
     }
 
     #[test]
