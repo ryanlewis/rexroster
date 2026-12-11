@@ -346,7 +346,10 @@ impl Model {
             let Ok(status) = rex.block_call(session, &id, "program_status") else {
                 continue;
             };
-            let block = self.blocks.get_mut(&id).expect("inserted above");
+            let block = self
+                .blocks
+                .get_mut(&id)
+                .expect("take_listing keeps what it returns");
             block.load_records(status_records(&status), now, all);
         }
         self.listed = true;
@@ -356,7 +359,8 @@ impl Model {
 
     /// Bring `blocks` in line with a listing: drop those it doesn't name,
     /// add new ones, and update labels and placement. Returns the blocks
-    /// whose records to fetch: the new ones, or with `all` every one.
+    /// whose records to fetch: the new ones, or with `all` every one. Each
+    /// is in `blocks` when this returns.
     fn take_listing(&mut self, list: Vec<rex::BlockInfo>, now: u64, all: bool) -> Vec<String> {
         let mut fresh = Vec::new();
         self.blocks.retain(|id, _| list.iter().any(|b| &b.id == id));
@@ -950,9 +954,13 @@ mod tests {
             ids
         };
         assert_eq!(ids(&m), ["", "meta", "sub"]);
+        let since = m.blocks["block:a"].since;
         rex.on("block:a program_status", json!({"records": [root, meta]}));
         m.resync(&rex, "s", 20).unwrap();
         assert_eq!(ids(&m), ["", "meta"]);
+        // Records that didn't change keep the worker's age.
+        assert_eq!(m.blocks["block:a"].since, since);
+        assert_eq!(since, Some(10));
     }
 
     #[test]
