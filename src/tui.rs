@@ -1760,7 +1760,7 @@ fn render_lines(f: &mut ratatui::Frame, area: Rect, mut lines: Vec<Line>, reserv
     f.render_widget(Paragraph::new(lines.remove(0)), first);
     let rest = Rect {
         y: area.y + 1,
-        height: area.height - 1,
+        height: area.height.saturating_sub(1),
         ..area
     };
     f.render_widget(Paragraph::new(lines), rest);
@@ -2775,7 +2775,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_with_no_rows_draws_nothing_even_with_a_footer() {
+    fn a_zero_height_pane_draws_nothing_even_with_a_footer() {
         let rex = Fake::default();
         let mut a = app(&rex);
         a.error = Some("oops".into());
