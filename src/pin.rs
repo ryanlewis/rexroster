@@ -158,26 +158,32 @@ pub fn run(
     // Pin first, so the roster sees our rename as the pinned label.
     let before = read(&pin);
     write(&pin, &label)?;
-    let err = match apply(rex, session, &label) {
-        Ok(warning) => return Ok(Pinned { label, warning }),
-        Err(err) => err,
-    };
-    // The session keeps its old name, so it keeps its old pin too, unless
-    // the pin was written since by a writer that couldn't take the lock,
-    // such as a roster leaving without it.
-    if read(&pin).as_deref() == Some(&label) {
-        match before {
-            Some(b) => {
-                if let Err(e) = write(&pin, &b) {
-                    return Err(err.context(format!(
-                        "renaming the session failed, and putting the old pin back failed too: {e:#}"
-                    )));
-                }
-            }
-            None => release(&pin),
+    match apply(rex, session, &label) {
+        Ok(warning) => Ok(Pinned { label, warning }),
+        Err(err) => Err(restore(&pin, &label, before, err)),
+    }
+}
+
+/// The rename to `label` failed with `err`, so the session keeps its old
+/// name, and it keeps its old pin too: put back `before`, the pin as it
+/// was. Not if the pin was written since by a writer that couldn't take
+/// the lock, such as a roster leaving without it. The error to report.
+fn restore(pin: &Path, label: &str, before: Option<String>, err: anyhow::Error) -> anyhow::Error {
+    if read(pin).as_deref() != Some(label) {
+        return err;
+    }
+    match before {
+        Some(b) => match write(pin, &b) {
+            Ok(()) => err,
+            Err(e) => err.context(format!(
+                "renaming the session failed, and putting the old pin back failed too: {e:#}"
+            )),
+        },
+        None => {
+            release(pin);
+            err
         }
     }
-    Err(err)
 }
 
 /// Rename the session to `label` unless it already has it. `Ok(None)` when
