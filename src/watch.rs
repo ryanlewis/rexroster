@@ -999,15 +999,21 @@ mod tests {
     while [ "$(cat "{dir}/events" 2>/dev/null | wc -l)" -lt "$n" ] && [ "$i" -lt 1000 ]; do
       sleep 0.01; i=$((i + 1))
     done
+    [ "$i" -lt 1000 ] || : > "{dir}/gave-up"
     [ "$n" -eq 2 ] && exit 1; echo '{{"blocks":[]}}' ;;"#,
                 dir = dir.display()
             ),
         );
         let lists = || std::fs::read_to_string(dir.join("lists")).map_or(0, |s| s.lines().count());
+        let gave_up = || dir.join("gave-up").exists();
         let streams = Streams::default();
         let _stop = StopOnDrop(streams.clone());
         let (_cases, done) = follower(&streams, cli, Duration::from_millis(10), RETRY);
         until(&streams, |list| {
+            assert!(
+                !gave_up(),
+                "a listing gave up waiting for its stream to run"
+            );
             list.pids.len() == 1 && lists() >= 3 && runs(&dir) >= 3
         });
         streams.kill_all();
