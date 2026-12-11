@@ -471,21 +471,21 @@ pub fn parse_utc(s: &str) -> Option<u64> {
         .or_else(|| s.strip_suffix("+00:00"))
         .or_else(|| s.strip_suffix("-00:00"))?;
     let (date, time) = s.split_once(['T', 't'])?;
-    let mut ymd = date.splitn(3, '-');
+    let mut d = date.splitn(3, '-');
     let (y, m, day) = (
-        digits(ymd.next()?, 4)?,
-        digits(ymd.next()?, 2)?,
-        digits(ymd.next()?, 2)?,
+        digits(d.next()?, 4)?,
+        digits(d.next()?, 2)?,
+        digits(d.next()?, 2)?,
     );
     let (time, frac) = time.split_once('.').unwrap_or((time, "0"));
     if !is_digits(frac) {
         return None;
     }
-    let mut hms = time.splitn(3, ':');
+    let mut t = time.splitn(3, ':');
     let (hh, mm, ss) = (
-        digits(hms.next()?, 2)?,
-        digits(hms.next()?, 2)?,
-        digits(hms.next()?, 2)?,
+        digits(t.next()?, 2)?,
+        digits(t.next()?, 2)?,
+        digits(t.next()?, 2)?,
     );
     let month_days = match m {
         2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
