@@ -773,11 +773,12 @@ fn events_fails_when_the_event_stream_ends() {
 
 // --- tag -------------------------------------------------------------------
 
-/// The meta record `tag` wrote, decoded, and the output after it. Without a
-/// terminal, the record goes to stdout.
+/// The meta record `tag` wrote after its clear, decoded, and the output after
+/// it. Without a terminal, the records go to stdout.
 fn split_meta(stdout: &str) -> (Value, &str) {
     let (record, rest) = stdout
-        .strip_prefix("\x1b]7501;state=idle:id=meta:app=rexlead:msg=")
+        .strip_prefix("\x1b]7501;state=clear\x1b\\")
+        .and_then(|s| s.strip_prefix("\x1b]7501;state=idle:id=meta:app=rexlead:msg="))
         .and_then(|s| s.split_once("\x1b\\"))
         .unwrap_or_else(|| panic!("{stdout:?}"));
     let meta = serde_json::from_slice(&STANDARD.decode(record).unwrap()).unwrap();
@@ -842,7 +843,51 @@ fn tag_fails_when_the_command_cannot_run() {
         "{}",
         out.stderr
     );
-    assert!(out.stdout.starts_with("\x1b]7501;"), "{:?}", out.stdout);
+    // The meta record, then an error record with what stderr says.
+    let error = out
+        .stdout
+        .split("\x1b\\")
+        .find_map(|r| r.strip_prefix("\x1b]7501;state=error:app=rexroster:msg="))
+        .unwrap_or_else(|| panic!("{:?}", out.stdout));
+    assert!(out.stdout.contains("\x1b]7501;state=idle:id=meta:"));
+    let error = String::from_utf8(STANDARD.decode(error).unwrap()).unwrap();
+    assert_eq!(out.stderr, format!("rexroster: {error}\n"));
+}
+
+/// The records a terminal holds after `output`, as id and state: each
+/// sequence replaces the record with its id, and a clear with no id removes
+/// them all.
+fn records_after(output: &str) -> Vec<(String, String)> {
+    let mut records = std::collections::BTreeMap::new();
+    for seq in output.split("\x1b]7501;").skip(1) {
+        let body = seq.split_once("\x1b\\").unwrap().0;
+        let field = |key: &str| {
+            body.split(':')
+                .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if field("state") == "clear" {
+            assert_eq!(field("id"), "");
+            records.clear();
+        } else {
+            records.insert(field("id"), field("state"));
+        }
+    }
+    records.into_iter().collect()
+}
+
+#[test]
+fn a_retry_in_the_same_terminal_drops_the_failure() {
+    let rig = Rig::new("tag-retry");
+    let failed = rig.run(&["tag", LEAD, "--", "/nonexistent/cmd"]).stdout;
+    let pair = |id: &str, state: &str| (id.to_owned(), state.to_owned());
+    assert_eq!(
+        records_after(&failed),
+        [pair("", "error"), pair("meta", "idle")]
+    );
+    let retried = rig.run(&["tag", LEAD, "--", "true"]).stdout;
+    assert_eq!(records_after(&(failed + &retried)), [pair("meta", "idle")]);
 }
 
 // --- pin -------------------------------------------------------------------

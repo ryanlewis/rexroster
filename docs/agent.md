@@ -36,8 +36,9 @@ rexroster spawn "$REX_BLOCK" <name> --task '<the task in one line>' --cwd <dir> 
 ```
 
 - `<name>` is the block label shown in the roster. Name it after the work.
-- `--task` is shown in the roster until the worker reports a message. Write a
-  task that starts with `-` as `--task='-…'`.
+- `--task` is shown in the roster until the worker reports a message. A task
+  over about 1,900 bytes is cut there; put the full brief in the worker's own
+  arguments. Write a task that starts with `-` as `--task='-…'`.
 - `--cwd` is the worker's working directory. Without it the worker starts in
   the user's home directory. If it isn't a directory the worker can start in,
   `spawn` fails and starts nothing. In `--cwd=~/dir` the shell may leave `~` as
@@ -79,7 +80,8 @@ subagents, and their state is not the worker's. The state is one of:
 - `working`: busy. `msg` is the current step.
 - `done`: finished its turn.
 - `blocked`: waiting on a permission prompt, question or dialog in the pane.
-- `error`: it hit an error.
+- `error`: it hit an error. If the worker's command couldn't be started, this
+  record's `app` is `rexroster`, not `claude-code`.
 
 No `claude-code` record means Claude Code has not started yet, has exited, or
 is showing a startup dialog. `rex capture -s "$REX_SESSION" -b <block_id> --trim`
@@ -167,7 +169,7 @@ rexroster events "$REX_BLOCK" --reports <dir>
 | `<name> done: <first line> (<path>)` | it stopped, and wrote that report this turn |
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
-| `<name> error: <msg>` | Claude Code reported an error |
+| `<name> error: <msg>` | Claude Code reported an error, or the worker's command couldn't be started (`running <command>: …`) |
 | `<name> exited` | its program exited; the block is still open |
 | `<name> closed` | its block closed |
 
@@ -221,7 +223,9 @@ ESC ] 7501 ; state=idle:id=meta:app=rexlead:msg=<base64 of {"lead":"<lead block 
 ```
 
 Rex drops idle records when a shell prints a new prompt, so the record must
-come from the program that runs in the block, not from a shell before it.
+come from the program that runs in the block, not from a shell before it. It
+also drops a record whose message, before base64, is over 2,048 bytes or holds
+a control character; `tag` escapes and shortens its record to fit.
 
 ## Workers on another Rex server
 
