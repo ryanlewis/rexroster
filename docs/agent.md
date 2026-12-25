@@ -197,9 +197,10 @@ status 0, once you have no workers left. Just before, it asks Rex once more what
 blocks there are, and stays for up to a minute while a source is down or can't
 say. A detached block that isn't tagged as anyone's worker may be one still
 starting, so it holds that exit for up to 30 s after `events` first saw it. A
-block whose status Rex fails to give may be a worker: it is asked again, after a second and then ever less
-often, and holds that exit for up to a minute (five while slow calls to other
-blocks keep it from being asked again), or until it closes if it was a worker
+block whose status Rex fails to give may be a worker: it is asked again, after a
+second and then ever less often, and holds that exit for up to a minute (five
+while slow calls to other blocks keep it from being asked again), or until it
+closes if it was a worker
 when last known. A line `rexroster events: the rex event stream ended`
 and status 1 means the Rex server went away. A stop line
 waits until the worker has stayed stopped for 10 s, so a subagent starting or
