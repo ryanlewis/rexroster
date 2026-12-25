@@ -34,6 +34,14 @@ use crate::source::{self, Source};
 /// finish, and each of those would otherwise wake the lead.
 const SETTLE: u64 = 10;
 
+/// How long `events` waits for a message before it does what is due. That is
+/// due in whole seconds, and the look that makes sure of a dialog in just one:
+/// with a wait of a second, a slow call before it made it miss that.
+const TICK: Duration = Duration::from_millis(250);
+
+/// What a line says of a worker that waits in a dialog it set no status for.
+const NO_STATUS: &str = "no status yet, read its screen";
+
 /// How long `events` goes on with nothing left that it knows of while a source
 /// is down or can't list its blocks: like a block whose records can't be read.
 const UNLISTED: Duration = Duration::from_secs(60);
@@ -76,14 +84,17 @@ struct Seen {
     /// Set once its program exited, which was printed, or with `false` may
     /// have.
     exited: Option<bool>,
+    /// Whether it is stuck in a startup dialog without a status, which was
+    /// printed.
+    stuck: bool,
     /// Whether it was loaded from a state file and not yet found again.
     restored: bool,
 }
 
 impl Seen {
     /// A worker as the state file holds it: `None` if a field is missing or
-    /// of the wrong type. `host`, `at`, `prompts`, `told`, `meta` and
-    /// `exited` are optional, and a malformed one is none.
+    /// of the wrong type. `host`, `at`, `prompts`, `told`, `meta`, `exited`
+    /// and `stuck` are optional, and a malformed one is none.
     fn from_json(w: &Value) -> Option<Seen> {
         let s = |k: &str| w.get(k)?.as_str().map(str::to_owned);
         let n = |k: &str| w.get(k)?.as_u64();
@@ -106,6 +117,7 @@ impl Seen {
             ready: b("ready")?,
             meta: w.get("meta").and_then(Meta::from_json),
             exited: b("exited"),
+            stuck: b("stuck").unwrap_or(false),
             restored: true,
         })
     }
@@ -244,6 +256,9 @@ impl Tracker {
                 if let Some(exited) = w.exited {
                     v["exited"] = exited.into();
                 }
+                if w.stuck {
+                    v["stuck"] = true.into();
+                }
                 (block.clone(), v)
             })
             .collect();
@@ -303,10 +318,16 @@ impl Tracker {
                 ready: false,
                 meta: None,
                 exited: None,
+                stuck: false,
                 restored: false,
             });
             w.restored = false;
             w.label.clone_from(&row.label);
+            // Another run in the same terminal waits in its own dialog.
+            let pid = w.meta.as_ref().and_then(|m| m.pid);
+            if w.exited == Some(true) || pid.is_some_and(|pid| row.meta.pid != Some(pid)) {
+                w.stuck = false;
+            }
             w.meta = Some(row.meta.clone());
             let known = w.prompts.as_ref();
             let another = known.is_some_and(|p| row.prompts.iter().any(|new| !p.contains(new)))
@@ -323,9 +344,12 @@ impl Tracker {
                 let stop = was.as_deref().is_some_and(stopped);
                 if stopped(&row.state) {
                     if !stop {
-                        // A fresh start already knows nothing to report.
+                        // A fresh start knows of nothing to report, except a
+                        // worker that may wait for its brief: Claude Code is
+                        // `idle` before its first turn, and `done` after one
+                        // that wasn't interrupted.
                         w.since = now;
-                        w.printed = fresh;
+                        w.printed = fresh && row.state != "idle";
                         w.ready = was.as_deref().is_none_or(|s| s == "starting")
                             && row.state == "idle"
                             // Not one that goes on after it was suspended.
@@ -358,6 +382,11 @@ impl Tracker {
                 out.push(format!("{} exited", w.name()));
             }
             w.exited = row.exited;
+            let stuck = row.stuck.unwrap_or(w.stuck && row.state == "starting");
+            if stuck && !w.stuck {
+                out.push(format!("{} blocked: {NO_STATUS}", w.name()));
+            }
+            w.stuck = stuck;
             if w.held() && now.saturating_sub(w.since) >= SETTLE {
                 out.push(stop_line(&mut w, reports));
                 w.printed = true;
@@ -535,7 +564,10 @@ struct Follow<'a> {
 }
 
 impl<'a> Follow<'a> {
-    fn new(feeds: Vec<Feed<'a>>, tracker: Tracker, reports: Option<PathBuf>) -> Self {
+    fn new(mut feeds: Vec<Feed<'a>>, tracker: Tracker, reports: Option<PathBuf>) -> Self {
+        for feed in &mut feeds {
+            feed.model.dialogs = true;
+        }
         Self {
             feeds,
             tracker,
@@ -595,9 +627,10 @@ impl<'a> Follow<'a> {
     /// What is due whether or not an event came: reconnect lost sources,
     /// make failed calls again, and let held stops settle.
     fn tick(&mut self, connect: &mut Connect, now: u64) -> Vec<String> {
+        let start = Instant::now();
         let mut out = self.reconnect(connect, now);
         for feed in &mut self.feeds {
-            feed.retry(now);
+            feed.retry(now + start.elapsed().as_secs());
         }
         out.extend(self.diff(now));
         out
@@ -741,8 +774,8 @@ pub fn run(
             return Ok(());
         }
         let ending = left.is_some() && !follow.blind();
-        let wait = if ending { 0 } else { 1 };
-        let lines = match rx.recv_timeout(Duration::from_secs(wait)) {
+        let wait = if ending { Duration::ZERO } else { TICK };
+        let lines = match rx.recv_timeout(wait) {
             Ok(message) => match follow.message(message, now()) {
                 // What is due gets done even while events keep coming.
                 Ok(mut lines) => {
@@ -768,7 +801,7 @@ pub fn run(
                 left = Some((since.0, !follow.blind()));
                 lines
             }
-            // A quiet second still lets a held stop settle.
+            // A quiet moment still lets a held stop settle.
             Err(mpsc::RecvTimeoutError::Timeout) => follow.tick(&mut connect, now()),
         };
         print(lines, &follow.tracker)?;
@@ -794,6 +827,7 @@ mod tests {
             task: None,
             meta: Meta::default(),
             exited: None,
+            stuck: None,
             host: None,
         }
     }
@@ -916,7 +950,7 @@ mod tests {
         let dir = reports_dir("older");
         std::fs::write(dir.join("w-a#1.md"), "w-a#1 succeeded\n").unwrap();
         let mut t = Tracker::default();
-        t.diff(&[row("a", "idle", "")], 0, Some(&dir));
+        t.diff(&[row("a", "done", "")], 0, Some(&dir));
         let later = now() + 60;
         t.diff(&[row("a", "working", "")], later, Some(&dir));
         t.diff(&[row("a", "idle", "")], later, Some(&dir));
@@ -1204,6 +1238,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let dir = format!(" ({}/w-a#1.md)", dir.display());
         lines.iter().map(|l| l.replace(&dir, "")).collect()
+    }
+
+    #[test]
+    fn ready_at_a_first_start_is_only_for_an_idle_worker_and_comes_once() {
+        let dir = reports_dir("first-start");
+        let rows = [row_at("a", "idle", 90), row_at("b", "done", 90)];
+        let mut t = Tracker::default();
+        assert!(t.diff(&rows, 100, Some(&dir)).is_empty());
+        // It ends while it holds `ready`: still due, unless a turn came first.
+        let mut held = restart(&t, &dir);
+        assert_eq!(held.diff(&rows, 200, Some(&dir)), ["w-a ready"]);
+        let mut held = restart(&t, &dir);
+        let turn = [row_at("a", "done", 150), rows[1].clone()];
+        held.diff(&turn, 200, Some(&dir));
+        let lines = held.diff(&turn, 210, Some(&dir));
+        assert_eq!(lines, ["w-a done: no report"]);
+        // Told, it isn't again, and a missed turn is.
+        assert_eq!(t.diff(&rows, 110, Some(&dir)), ["w-a ready"]);
+        let mut t = restart(&t, &dir);
+        assert!(t.diff(&rows, 200, Some(&dir)).is_empty());
+        assert!(t.diff(&rows, 300, Some(&dir)).is_empty());
+        t.diff(&turn, 400, Some(&dir));
+        let lines = t.diff(&turn, 410, Some(&dir));
+        assert_eq!(lines, ["w-a done: no report"]);
+        // Without the file, one interrupted in that turn is `ready` again.
+        let mut fresh = Tracker::default();
+        fresh.diff(&[row_at("a", "idle", 160)], 500, None);
+        let lines = fresh.diff(&[row_at("a", "idle", 160)], 510, None);
+        assert_eq!(lines, ["w-a ready"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2392,12 +2456,13 @@ mod tests {
                 assert!(f.tick(&mut ok, now).is_empty(), "{now}");
                 assert!(!f.done(now));
             }
-            // Every 10 s up to 170, then every 30 s.
-            assert_eq!(rex.params(PROCESS).len(), 6);
+            // Every 10 s up to 170, then every 30 s; twice at first, to learn
+            // that it is Claude Code.
+            assert_eq!(rex.params(PROCESS).len(), 7);
             f.message(root("idle", None), 200).unwrap();
             assert_eq!(f.tick(&mut ok, 210), ["fix ready"]);
             f.tick(&mut ok, 300);
-            assert_eq!(rex.params(PROCESS).len(), 6);
+            assert_eq!(rex.params(PROCESS).len(), 7);
             // One that ends in the dialog is noticed, though nothing says so,
             // and a call that fails is no end.
             f.message(removed(&[""], "clear"), 300).unwrap();
@@ -2407,6 +2472,583 @@ mod tests {
             at_prompt(&rex);
             assert_eq!(f.tick(&mut ok, 340), ["fix exited"]);
             assert!(f.done(340));
+        }
+
+        const MODES: &str = "block:a modes";
+        const TITLE: &str = "block:a title";
+        const SCREEN: &str = "block:a format";
+        const DIALOG: &str = "❯ Continue without it\n\nenter to confirm · esc to reject\n";
+        const MAIN: &str =
+            "enter to confirm\n────\n❯ Try \"fix lint errors\"\n────\n manual mode on\n";
+
+        /// What Rex answers for the text on any block's screen.
+        fn screen(rex: &Fake, text: &str) {
+            rex.on(SCREEN, json!({ "content": text }));
+        }
+        const STUCK: &str = "fix blocked: no status yet, read its screen";
+
+        /// What Rex answers for `block:a`'s terminal modes: as Claude Code
+        /// has them in a startup dialog, or before it shows anything.
+        fn dialog(rex: &Fake, shown: bool) {
+            let paste = json!({"name": "bracketed_paste", "number": 2004, "set": shown});
+            rex.on(MODES, json!({ "modes": [paste] }));
+            // The shell it was started from may have set one.
+            rex.on(TITLE, json!({"title": "~/repo", "owner": {"pid": 7}}));
+            screen(rex, if shown { DIALOG } else { "" });
+        }
+
+        /// The lines of a tick every second, with their times.
+        fn ticks(f: &mut Follow, times: std::ops::Range<u64>) -> Vec<(u64, String)> {
+            let mut out = Vec::new();
+            for now in times {
+                out.extend(f.tick(&mut ok, now).into_iter().map(|line| (now, line)));
+            }
+            out
+        }
+
+        #[test]
+        fn a_worker_stuck_in_a_dialog_without_a_status_is_reported_once() {
+            // After the folder prompt, or as the first thing it shows, in a
+            // worker started before `events` or after.
+            for start in ["cleared", "first", "spawned"] {
+                let rex = server("block:a", "fix");
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                match start {
+                    "first" => records_by(&rex, 8, true, None),
+                    "spawned" => rex.on("session.list_blocks", json!({"blocks": []})),
+                    _ => {}
+                }
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                match start {
+                    "cleared" => drop(f.message(removed(ALL, "clear"), 100).unwrap()),
+                    "spawned" => {
+                        records_by(&rex, 8, true, None);
+                        let created = labelled("block_created", "block:a", "fix");
+                        f.message((0, 1, created), 100).unwrap();
+                        f.message((0, 1, meta_record("block:a")), 100).unwrap();
+                    }
+                    _ => {}
+                }
+                assert_eq!(ticks(&mut f, 100..400), [(132, STUCK.into())], "{start}");
+                // Answered.
+                f.message(root("idle", None), 400).unwrap();
+                assert_eq!(f.tick(&mut ok, 410), ["fix ready"]);
+                // The next wait is another one.
+                f.message(removed(ALL, "clear"), 500).unwrap();
+                assert_eq!(ticks(&mut f, 500..700), [(532, STUCK.into())]);
+            }
+        }
+
+        #[test]
+        fn a_new_worker_that_quits_before_any_status_exited() {
+            let rex = server("block:a", "fix");
+            rex.on("session.list_blocks", json!({"blocks": []}));
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            let created = labelled("block_created", "block:a", "fix");
+            f.message((0, 1, created), 100).unwrap();
+            f.message((0, 1, meta_record("block:a")), 100).unwrap();
+            assert!(ticks(&mut f, 100..115).is_empty());
+            // In a pane whose shell stays.
+            at_prompt(&rex);
+            let lines = ticks(&mut f, 115..140);
+            assert_eq!(lines, [(120, "fix exited".into())]);
+        }
+
+        #[test]
+        fn a_dialog_is_known_by_the_keys_it_names_last() {
+            for (text, stuck) in [
+                (DIALOG, true),
+                ("[✔] two\n\n  space to select · esc to reject all", true),
+                (
+                    "↑/↓ to navigate · Enter to\ncontinue · ctrl+t to disable",
+                    true,
+                ),
+                (MAIN, false),
+                ("enter to confirm\n────\n❯ fix it", false),
+                ("❯ fix it\n manual mode on · esc to interrupt", false),
+                ("", false),
+            ] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                screen(&rex, text);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert_eq!(!ticks(&mut f, 100..200).is_empty(), stuck, "{text}");
+            }
+        }
+
+        #[test]
+        fn a_second_dialog_without_a_status_is_reported_too() {
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(ALL, "clear"), 100).unwrap();
+            assert_eq!(ticks(&mut f, 100..161).len(), 1);
+            dialog(&rex, false);
+            assert!(ticks(&mut f, 161..200).is_empty());
+            dialog(&rex, true);
+            assert_eq!(ticks(&mut f, 200..400), [(254, STUCK.into())]);
+        }
+
+        #[test]
+        fn a_new_run_stuck_in_the_same_terminal_is_reported_too() {
+            let tagged = |pid| {
+                let mut meta = meta_record("block:a");
+                if let Some(Event::Status { record, .. }) = &mut meta {
+                    record.pid = Some(pid);
+                }
+                (0, 1, meta)
+            };
+            // Run again after its exit was seen, or before; or the same one,
+            // its record set again.
+            for (exits, pid, again) in [(true, 9, true), (false, 9, true), (false, 8, false)] {
+                let rex = server("block:a", "fix");
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                records_by(&rex, 8, true, None);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert_eq!(ticks(&mut f, 100..150), [(132, STUCK.into())]);
+                if exits {
+                    at_prompt(&rex);
+                    let lines = ticks(&mut f, 150..165);
+                    assert_eq!(lines, [(152, "fix exited".into())]);
+                    claude_in_front(&rex);
+                }
+                f.message(removed(ALL, "clear"), 165).unwrap();
+                f.message(tagged(pid), 165).unwrap();
+                let want = Vec::from_iter(again.then(|| (197, STUCK.to_owned())));
+                assert_eq!(ticks(&mut f, 165..300), want, "{exits} {pid}");
+            }
+        }
+
+        #[test]
+        fn a_title_counts_only_if_claude_code_set_it_on_its_main_screen() {
+            // A shell sets one for the command it starts, and Rex may take it
+            // for the program's. One that ended may have left one, too.
+            for (title, pid, stuck) in [
+                ("rexroster tag: ~/repo", 8, true),
+                ("claude", 8, true),
+                ("Claude Code", 6, true),
+                ("Claude Code", 8, false),
+                ("✳ Claude Code", 8, false),
+            ] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                let owner = json!({"pid": pid, "name": "2.1.358"});
+                rex.on(TITLE, json!({"title": title, "owner": owner}));
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                let want = Vec::from_iter(stuck.then(|| (132, STUCK.to_owned())));
+                assert_eq!(ticks(&mut f, 100..200), want, "{title} {pid}");
+            }
+        }
+
+        #[test]
+        fn an_answered_dialog_is_not_reported_whenever_that_was() {
+            // Its text stays until the main screen is drawn. Pastes are off
+            // while Claude Code loads, and come back just before the title.
+            // A session's own title tells once a look has seen the dialog's.
+            for (title, from) in [("Claude Code", 101), ("sailing trip", 111)] {
+                for answered in from..132 {
+                    let rex = server("block:a", "fix");
+                    records_by(&rex, 8, true, None);
+                    claude_in_front(&rex);
+                    dialog(&rex, true);
+                    let mut f = alone(&rex);
+                    f.start(&mut ok, 100).unwrap();
+                    let mut lines = ticks(&mut f, 100..answered);
+                    rex.on(MODES, json!({"modes": []}));
+                    lines.extend(ticks(&mut f, answered..answered + 4));
+                    let paste = json!({"name": "bracketed_paste", "number": 2004, "set": true});
+                    rex.on(MODES, json!({ "modes": [paste] }));
+                    lines.extend(ticks(&mut f, answered + 4..answered + 5));
+                    rex.on(TITLE, json!({"title": title, "owner": {"pid": 8}}));
+                    lines.extend(ticks(&mut f, answered + 5..answered + 90));
+                    assert_eq!(lines, [], "{title} {answered}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_worker_killed_in_a_dialog_only_exited() {
+            for killed in 101..132 {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert!(ticks(&mut f, 100..killed).is_empty());
+                // The shell takes pastes, too, and the text stays.
+                at_prompt(&rex);
+                let lines = ticks(&mut f, killed..killed + 60);
+                let lines: Vec<&str> = lines.iter().map(|l| &*l.1).collect();
+                assert_eq!(lines, ["fix exited"], "{killed}");
+            }
+        }
+
+        #[test]
+        fn a_look_without_an_answer_is_no_gap_between_dialogs() {
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..115).is_empty());
+            rex.fail(MODES);
+            assert!(ticks(&mut f, 115..400).is_empty());
+            rex.heal();
+            let looks = rex.params(MODES).len();
+            let mut now = 400;
+            while rex.params(MODES).len() == looks {
+                assert!(f.tick(&mut ok, now).is_empty());
+                now += 1;
+                assert!(now < 500);
+            }
+            // The first good look was at now - 1, and the next one is sure.
+            assert_eq!(ticks(&mut f, now..now + 90), [(now + 1, STUCK.into())]);
+        }
+
+        #[test]
+        fn a_slow_rex_still_finds_the_dialog() {
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            rex.on_call(PROCESS, |_| std::thread::sleep(Duration::from_millis(500)));
+            let from = rex.methods().len();
+            // The first pass only learns that it is Claude Code.
+            assert!(ticks(&mut f, 101..111).is_empty());
+            assert_eq!(rex.methods()[from..], [PROCESS]);
+            // After a rest, the look asks everything at once.
+            assert!(ticks(&mut f, 111..120).is_empty());
+            assert_eq!(rex.methods()[from + 1..], [PROCESS, MODES, TITLE, SCREEN]);
+            assert_eq!(ticks(&mut f, 120..170).len(), 1);
+        }
+
+        #[test]
+        fn a_slow_look_does_not_put_off_the_one_that_makes_sure() {
+            // The two must be closer than Claude Code takes to load.
+            for ms in [0, 600, 1000] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert!(ticks(&mut f, 100..125).is_empty());
+                rex.on_call(MODES, move |_| {
+                    std::thread::sleep(Duration::from_millis(ms))
+                });
+                let mut looks = Vec::new();
+                let mut now = 125;
+                let lines = loop {
+                    let before = rex.params(MODES).len();
+                    let lines = f.tick(&mut ok, now);
+                    if rex.params(MODES).len() > before {
+                        looks.push(now);
+                    }
+                    if !lines.is_empty() {
+                        break lines;
+                    }
+                    now += 1;
+                    assert!(now < 200, "{ms}");
+                };
+                assert_eq!(lines, [STUCK]);
+                assert_eq!(looks[1] - looks[0], 2, "{ms}: {looks:?}");
+                assert_eq!(looks.len(), 2, "{ms}: {looks:?}");
+            }
+        }
+
+        #[test]
+        fn two_looks_far_apart_do_not_make_sure() {
+            // The second look comes late: Claude Code may have loaded since.
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..131).is_empty());
+            assert!(f.tick(&mut ok, 133).is_empty());
+            assert_eq!(ticks(&mut f, 134..150), [(135, STUCK.into())]);
+        }
+
+        #[test]
+        fn a_look_answered_much_later_than_the_last_does_not_make_sure() {
+            // Claude Code may have loaded between its start and its answers.
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..131).is_empty());
+            rex.on_call(MODES, |_| std::thread::sleep(Duration::from_millis(1300)));
+            assert!(ticks(&mut f, 131..133).is_empty());
+            // From then on each takes as long, and that is no reason to wait.
+            assert_eq!(ticks(&mut f, 133..160).len(), 1);
+        }
+
+        #[test]
+        fn a_title_the_shell_sets_late_does_not_hide_a_stuck_worker() {
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..115).is_empty());
+            rex.on(TITLE, json!({"title": "fix", "owner": {"pid": 7}}));
+            assert!(ticks(&mut f, 115..125).is_empty());
+            rex.on(TITLE, json!({"title": "fix", "owner": {"pid": 8}}));
+            assert_eq!(ticks(&mut f, 125..200), [(132, STUCK.into())]);
+        }
+
+        #[test]
+        fn looks_for_a_dialog_become_rare_but_do_not_end() {
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, false);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..1000).is_empty());
+            let calls = |key: &str| rex.methods().iter().filter(|m| *m == key).count();
+            let (looks, asks) = (calls(MODES), calls(PROCESS));
+            assert!(ticks(&mut f, 1000..2200).is_empty());
+            assert_eq!((calls(MODES) - looks, calls(PROCESS) - asks), (10, 40));
+            dialog(&rex, true);
+            assert_eq!(ticks(&mut f, 2200..2460).len(), 1);
+        }
+
+        #[test]
+        fn a_dialog_that_has_a_status_is_not_reported_again() {
+            // Its record that names the lead is gone, and whether it still
+            // runs isn't known at first.
+            let dir = reports_dir("dialog-with-status");
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, Some("working"));
+            let mut f = alone(&rex);
+            f.start(&mut ok, 90).unwrap();
+            let mut next = rerun(&rex, &f, &dir);
+            records_by(&rex, 8, false, Some("blocked"));
+            rex.fail(PROCESS);
+            dialog(&rex, true);
+            next.start(&mut ok, 100).unwrap();
+            rex.heal();
+            claude_in_front(&rex);
+            let lines = ticks(&mut next, 100..300);
+            assert!(lines.iter().all(|(_, line)| line != STUCK), "{lines:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_new_run_after_a_restart_is_reported_too() {
+            // The pid of the last one isn't known then, but its exit is.
+            let dir = reports_dir("restart-new-run");
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(ALL, "clear"), 100).unwrap();
+            assert_eq!(ticks(&mut f, 100..140).len(), 1);
+            records_by(&rex, 8, false, None);
+            let mut next = rerun(&rex, &f, &dir);
+            next.start(&mut ok, 150).unwrap();
+            assert!(ticks(&mut next, 150..200).is_empty());
+            at_prompt(&rex);
+            let lines: Vec<String> = ticks(&mut next, 200..225)
+                .into_iter()
+                .map(|l| l.1)
+                .collect();
+            assert_eq!(lines, ["fix exited"]);
+            claude_in_front(&rex);
+            next.message((0, 1, meta_record("block:a")), 225).unwrap();
+            assert_eq!(ticks(&mut next, 225..300), [(257, STUCK.into())]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_clock_set_back_does_not_hold_up_a_stuck_worker() {
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            records_by(&rex, 8, true, None);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 5000).unwrap();
+            assert!(ticks(&mut f, 5000..5015).is_empty());
+            assert_eq!(ticks(&mut f, 1400..1500), [(1422, STUCK.into())]);
+        }
+
+        #[test]
+        fn a_worker_that_only_starts_slowly_is_not_blocked() {
+            // Nothing shown for minutes; then a dialog, answered at once; then
+            // its main screen, long before the status that goes with it.
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, false);
+            records_by(&rex, 8, true, None);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..400).is_empty());
+            assert!(!f.done(400));
+            dialog(&rex, true);
+            assert!(ticks(&mut f, 400..430).is_empty());
+            dialog(&rex, false);
+            assert!(ticks(&mut f, 430..500).is_empty());
+            dialog(&rex, true);
+            let owner = json!({"pid": 8, "name": "2.1.358"});
+            rex.on(TITLE, json!({"title": "Claude Code", "owner": owner}));
+            assert!(ticks(&mut f, 500..700).is_empty());
+            f.message(root("idle", None), 700).unwrap();
+            assert_eq!(f.tick(&mut ok, 710), ["fix ready"]);
+        }
+
+        #[test]
+        fn a_program_that_never_sends_a_status_is_not_blocked() {
+            let front = |name: &str, argv0: &str| json!({"pid": 8, "name": name, "argv0": argv0});
+            let on = json!({"name": "bracketed_paste", "number": 2004, "set": true});
+            for front in [
+                front("bash", "bash"),
+                front("zsh", "-zsh"),
+                front("make", "make"),
+                front("bash", "/tmp/claude.sh"),
+                front("python3.13", "python3"),
+                json!({"pid": 8, "name": "python3.13", "argv0": "/usr/bin/python3",
+                    "script": "/opt/bin/claude"}),
+            ] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                rex.on(PROCESS, json!({"child": front, "foreground": front}));
+                rex.on(MODES, json!({ "modes": [on] }));
+                rex.on(TITLE, json!({"title": ""}));
+                screen(&rex, DIALOG);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert!(ticks(&mut f, 100..300).is_empty(), "{front}");
+                assert!(!f.done(300));
+            }
+            // Nor is `claude -p`, whatever it prints.
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, false);
+            let off = json!({"name": "bracketed_paste", "number": 2004, "set": false});
+            let other = json!({"name": "wraparound", "number": 7, "set": true});
+            rex.on(MODES, json!({ "modes": [off, other] }));
+            screen(&rex, DIALOG);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..300).is_empty());
+            // Nor is Claude Code told to set no title, on its main screen: it
+            // never sets a status then either.
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            screen(&rex, MAIN);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..300).is_empty());
+            // Nor when Rex doesn't say how its terminal is.
+            for answer in [None, Some(json!({})), Some(json!({"modes": null}))] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                match answer {
+                    Some(answer) => rex.on(MODES, answer),
+                    None => rex.fail(TITLE),
+                }
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert!(ticks(&mut f, 100..300).is_empty());
+            }
+        }
+
+        #[test]
+        fn a_restart_reports_a_stuck_worker_unless_the_last_run_did() {
+            for meta in [true, false] {
+                for reported in [true, false] {
+                    let dir = reports_dir("restart-stuck");
+                    let rex = server("block:a", "fix");
+                    claude_in_front(&rex);
+                    dialog(&rex, true);
+                    let mut f = alone(&rex);
+                    f.start(&mut ok, 100).unwrap();
+                    f.message(removed(ALL, "clear"), 100).unwrap();
+                    let until = if reported { 140 } else { 115 };
+                    assert_eq!(ticks(&mut f, 100..until).len(), usize::from(reported));
+                    records_by(&rex, 8, meta, None);
+                    let mut next = rerun(&rex, &f, &dir);
+                    assert!(next.start(&mut ok, 150).unwrap().is_empty());
+                    let want: &[_] = if reported {
+                        &[]
+                    } else {
+                        &[(182, STUCK.to_owned())]
+                    };
+                    assert_eq!(ticks(&mut next, 150..300), want, "{meta} {reported}");
+                    next.message(root("idle", None), 300).unwrap();
+                    assert_eq!(next.tick(&mut ok, 310), ["fix ready"]);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        #[test]
+        fn a_restart_does_not_take_a_program_without_a_dialog_for_the_worker() {
+            let dir = reports_dir("restart-no-dialog");
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, false);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(ALL, "clear"), 100).unwrap();
+            records_by(&rex, 8, false, None);
+            let mut next = rerun(&rex, &f, &dir);
+            assert!(next.start(&mut ok, 150).unwrap().is_empty());
+            assert!(ticks(&mut next, 150..195).is_empty());
+            assert!(next.feeds[0].model.rows(195).is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_worker_already_at_its_first_prompt_is_ready() {
+            for (state, want) in [
+                ("idle", &["fix ready"][..]),
+                ("done", &[]),
+                ("working", &[]),
+            ] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, Some(state));
+                let mut f = alone(&rex);
+                assert!(f.start(&mut ok, 100).unwrap().is_empty());
+                assert!(f.tick(&mut ok, 109).is_empty());
+                assert_eq!(f.tick(&mut ok, 110), want, "{state}");
+                assert!(ticks(&mut f, 111..200).is_empty());
+                // Briefed before the line was due.
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                f.message(root("working", None), 105).unwrap();
+                assert!(ticks(&mut f, 105..200).is_empty());
+            }
         }
 
         #[test]

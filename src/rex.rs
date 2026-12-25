@@ -5,7 +5,7 @@
 //! can swap in a fake.
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -86,6 +86,17 @@ pub trait Rex {
     fn call(&self, method: &str, params: Value) -> Result<Value>;
     /// `rex block call -s <session> -b <block> <method> '{}'`.
     fn block_call(&self, session: &str, block: &str, method: &str) -> Result<Value>;
+    /// The answers to several such calls, each a method and its arguments, made
+    /// at once where that can be.
+    fn block_calls(
+        &self,
+        session: &str,
+        block: &str,
+        calls: &[(&str, &str)],
+    ) -> Vec<Result<Value>> {
+        let call = |(method, _): &(&str, &str)| self.block_call(session, block, method);
+        calls.iter().map(call).collect()
+    }
     /// Make a call again whose first reply was lost, with the same
     /// `idempotency_key` in `params`, so Rex does nothing twice. `None`, and
     /// no call, unless the server is known to take the key for `method`.
@@ -191,6 +202,26 @@ impl Rex for Cli {
     fn block_call(&self, session: &str, block: &str, method: &str) -> Result<Value> {
         self.run(&["block", "call", "-s", session, "-b", block, method, "{}"])
             .with_context(|| format!("calling {method} on {block}"))
+    }
+
+    fn block_calls(
+        &self,
+        session: &str,
+        block: &str,
+        calls: &[(&str, &str)],
+    ) -> Vec<Result<Value>> {
+        let call =
+            |method, args| self.run(&["block", "call", "-s", session, "-b", block, method, args]);
+        std::thread::scope(|s| {
+            let calls = calls
+                .iter()
+                .map(|&(method, args)| s.spawn(move || call(method, args)));
+            let calls: Vec<_> = calls.collect();
+            let answers = calls
+                .into_iter()
+                .map(|c| c.join().expect("a call doesn't panic"));
+            answers.collect()
+        })
     }
 
     fn repeat(&self, method: &str, params: Value) -> Option<Result<Value>> {
@@ -318,6 +349,74 @@ pub fn is_gone(process: &Value, pid: Option<u64>) -> bool {
         && front["pid"].as_u64().is_some_and(|front| front != pid)
         && (child_in_front(process)
             || started_by.is_some_and(|a| a.iter().all(|p| p["pid"] != pid)))
+}
+
+/// Whether Claude Code is in front in a pane, by its `process` answer. Its
+/// executable is named by version, so what it was started as tells. A script
+/// doesn't count, whatever its name.
+pub fn claude_in_front(process: &Value) -> bool {
+    let path = process["foreground"]["argv0"].as_str().map(Path::new);
+    path.and_then(Path::file_name) == Some(OsStr::new("claude"))
+}
+
+/// What a pane shows.
+pub struct Shown {
+    /// The text on its screen, without what scrolled off it.
+    pub text: String,
+    pub title: String,
+    title_by: Value,
+    modes: Value,
+}
+
+/// Look at a pane: its `process` answer and what it shows, all asked at once,
+/// so that one can't be from before a change and another from after it.
+pub fn look(rex: &dyn Rex, session: &str, block: &str) -> (Option<Value>, Option<Shown>) {
+    let screen = r#"{"area":{"from":{"tag":"active","x":0,"y":0}},"trim":true}"#;
+    let calls = [
+        ("process", "{}"),
+        ("modes", "{}"),
+        ("title", "{}"),
+        ("format", screen),
+    ];
+    let mut answers = rex.block_calls(session, block, &calls).into_iter();
+    let mut next = || answers.next()?.ok();
+    let (process, modes, title, screen) = (next(), next(), next(), next());
+    let shown = || {
+        let title = title?;
+        Some(Shown {
+            text: screen?["content"].as_str()?.to_owned(),
+            title: title["title"].as_str().unwrap_or_default().to_owned(),
+            title_by: title["owner"]["pid"].clone(),
+            modes: modes?,
+        })
+    };
+    let shown = shown();
+    (process, shown)
+}
+
+impl Shown {
+    /// Whether Claude Code, in front by the pane's `process` answer, has set
+    /// the title of its main screen: its own name, or that of a session that
+    /// has one, which isn't the title `before`, in its dialog. Its pid alone
+    /// doesn't tell: `tag` becomes the program it starts, so Rex may take a
+    /// title that the shell set for the command for that program's.
+    pub fn claude_titled(&self, process: &Value, before: Option<&str>) -> bool {
+        // A symbol before it shows what it does.
+        let name = self
+            .title
+            .trim_start_matches(|c: char| !c.is_alphanumeric());
+        let new = name == "Claude Code" || before.is_some_and(|before| before != self.title);
+        new && self.title_by == process["foreground"]["pid"]
+    }
+
+    /// Whether the program takes input a paste at a time. Claude Code turns
+    /// that on with each screen it shows and off in between; while it loads, it
+    /// is off.
+    pub fn takes_pastes(&self) -> bool {
+        let paste = |m: &Value| m["name"] == "bracketed_paste" && m["set"] == true;
+        let modes = self.modes["modes"].as_array();
+        modes.is_some_and(|m| m.iter().any(paste))
+    }
 }
 
 /// The window that holds a block, from a `session.view` snapshot.
@@ -554,6 +653,20 @@ pub mod fake {
 mod tests {
     use super::*;
     use fake::Fake;
+
+    #[test]
+    fn block_calls_are_made_at_once_and_answered_in_order() {
+        let bin = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/fake-rex-slow.sh");
+        let start = std::time::Instant::now();
+        let calls = [("a", "{}"), ("b", "[1]"), ("c", "{}"), ("d", "{}")];
+        let answers = Cli::with_bin(bin.into()).block_calls("s", "block:a", &calls);
+        // One after the other, they take 1.6 s.
+        assert!(start.elapsed().as_millis() < 1200, "{:?}", start.elapsed());
+        let answers: Vec<Value> = answers.into_iter().map(Result::unwrap).collect();
+        assert_eq!(answers[1], json!({"method": "b", "args": [1]}));
+        let methods: Vec<_> = answers.iter().map(|a| a["method"].as_str()).collect();
+        assert_eq!(methods, [Some("a"), Some("b"), Some("c"), Some("d")]);
+    }
 
     #[test]
     fn a_call_did_nothing_only_if_rex_refused_it_or_it_was_never_sent() {
