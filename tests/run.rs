@@ -499,8 +499,7 @@ fn open_prints_the_new_layer_and_passes_flags_to_the_roster() {
             "rounded",
             "--view",
             "expanded",
-            "--source",
-            "bert:session:1"
+            "--source=bert:session:1"
         ]
     );
 }
@@ -567,6 +566,7 @@ fn open_starts_the_watcher_with_its_source_flags() {
 #[test]
 fn spawn_prints_the_block_and_layer_and_pins_the_session_name() {
     let rig = Rig::new("spawn");
+    std::fs::create_dir(rig.root.join("sub")).unwrap();
     rig.reply("session.list_blocks", &json!({ "blocks": [] }));
     rig.view("lead-name");
     rig.reply("session.new_block", &json!({ "block_id": "block:w1" }));
@@ -590,8 +590,7 @@ fn spawn_prints_the_block_and_layer_and_pins_the_session_name() {
             env!("CARGO_BIN_EXE_rexroster"),
             "tag",
             LEAD,
-            "--task",
-            "fix it",
+            "--task=fix it",
             "--",
             "claude",
             "-p"
@@ -626,6 +625,61 @@ fn spawn_prints_the_block_and_layer_and_pins_the_session_name() {
         std::fs::read_to_string(&pins[0]).unwrap().trim(),
         "lead-name"
     );
+}
+
+#[test]
+fn spawn_refuses_a_cwd_the_worker_cannot_start_in() {
+    let rig = Rig::new("spawn-bad-cwd");
+    std::fs::write(rig.root.join("file"), "").unwrap();
+    // Not searchable, so nothing can start in it (unless the tests run as root).
+    let shut = rig.root.join("shut");
+    std::fs::create_dir(&shut).unwrap();
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    for (cwd, why) in [
+        ("missing", "No such file or directory"),
+        ("file", "Not a directory"),
+        ("~/x", "No such file or directory"),
+        ("shut", "Permission denied"),
+    ] {
+        if root && cwd == "shut" {
+            continue;
+        }
+        let out = rig.run(&["spawn", LEAD, "w1", "--cwd", cwd, "--", "true"]);
+        assert_eq!(out.code, Some(1), "{cwd}");
+        let want = format!(
+            "rexroster: --cwd {}: {why} (os error ",
+            rig.root.join(cwd).display()
+        );
+        assert!(out.stderr.starts_with(&want), "{}", out.stderr);
+        assert_eq!(out.stdout, "", "{cwd}");
+    }
+    // Refused before anything was made: no block, roster, pin or lock.
+    assert!(rig.log().is_empty(), "{:?}", rig.log());
+    assert!(!rig.lock_dir().exists());
+}
+
+#[test]
+fn a_task_that_starts_with_a_dash_reaches_the_worker() {
+    let rig = Rig::new("spawn-dash-task");
+    rig.roster_open();
+    rig.reply("session.new_block", &json!({ "block_id": "block:w1" }));
+    let out = rig.run(&["spawn", LEAD, "w1", "--task=-x fix", "--", "printf", "ran"]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    // Run the block's command as Rex would.
+    let blocks = rig.calls("session.new_block");
+    let command: Vec<&str> = blocks[0]["options"]["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let out = rig.run(&command[1..]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let (meta, rest) = split_meta(&out.stdout);
+    assert_eq!(rest, "ran");
+    assert_eq!(meta["task"], "-x fix");
 }
 
 #[test]
@@ -717,19 +771,24 @@ fn events_fails_when_the_event_stream_ends() {
 
 // --- tag -------------------------------------------------------------------
 
+/// The meta record `tag` wrote, decoded, and the output after it. Without a
+/// terminal, the record goes to stdout.
+fn split_meta(stdout: &str) -> (Value, &str) {
+    let (record, rest) = stdout
+        .strip_prefix("\x1b]7501;state=idle:id=meta:app=rexlead:msg=")
+        .and_then(|s| s.split_once("\x1b\\"))
+        .unwrap_or_else(|| panic!("{stdout:?}"));
+    let meta = serde_json::from_slice(&STANDARD.decode(record).unwrap()).unwrap();
+    (meta, rest)
+}
+
 #[test]
 fn tag_writes_the_meta_record_then_runs_the_command() {
     let rig = Rig::new("tag");
     let out = rig.run(&["tag", LEAD, "--task", "t", "--", "sh", "-c", "printf ran"]);
     assert_eq!(out.code, Some(0), "{}", out.stderr);
-    // No terminal, so the record goes to stdout.
-    let (record, rest) = out
-        .stdout
-        .strip_prefix("\x1b]7501;state=idle:id=meta:app=rexlead:msg=")
-        .and_then(|s| s.split_once("\x1b\\"))
-        .unwrap_or_else(|| panic!("{:?}", out.stdout));
+    let (meta, rest) = split_meta(&out.stdout);
     assert_eq!(rest, "ran");
-    let meta: Value = serde_json::from_slice(&STANDARD.decode(record).unwrap()).unwrap();
     assert_eq!(
         meta,
         json!({ "lead": LEAD, "task": "t", "cwd": rig.root.to_str().unwrap() })

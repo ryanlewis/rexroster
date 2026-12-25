@@ -20,12 +20,10 @@ pub struct Sources {
 }
 
 impl Sources {
-    /// The flags again, to pass on to another rexroster command.
+    /// The flags again, to pass on to another rexroster command. Each is one
+    /// argument, as a separate value that starts with `-` would be refused.
     pub fn to_args(&self) -> Vec<String> {
-        self.list
-            .iter()
-            .flat_map(|s| ["--source".to_owned(), s.to_string()])
-            .collect()
+        self.list.iter().map(|s| format!("--source={s}")).collect()
     }
 }
 
@@ -298,6 +296,17 @@ mod tests {
     }
 
     #[test]
+    fn a_source_that_starts_with_a_dash_can_be_passed_on() {
+        let given = ["--source=-h:session:1"];
+        let parse = |args: &[String]| {
+            Cli::try_parse_from(["rexroster".to_owned()].iter().chain(args)).unwrap()
+        };
+        let cli = parse(&given.map(str::to_owned));
+        assert_eq!(cli.sources.to_args(), given);
+        assert_eq!(parse(&cli.sources.to_args()).sources.list, cli.sources.list);
+    }
+
+    #[test]
     fn sources_repeat_and_reach_their_subcommand() {
         let cli = Cli::try_parse_from([
             "rexroster",
@@ -318,7 +327,7 @@ mod tests {
         let sources = cli.subcommand_sources().unwrap();
         assert_eq!(
             Sources { list: sources }.to_args(),
-            ["--source", "b:session:1"]
+            ["--source=b:session:1"]
         );
         let cli = Cli::try_parse_from(["rexroster", "watch", "--source", "b:session:1"]).unwrap();
         assert_eq!(cli.subcommand_sources().unwrap().len(), 1);

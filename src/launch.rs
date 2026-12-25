@@ -115,7 +115,9 @@ fn open_locked(
     Ok(out["layer_id"].as_str().map(str::to_owned))
 }
 
-/// The worker block's command: `<exe> tag <lead> [--task <task>] -- <cmd...>`.
+/// The worker block's command: `<exe> tag <lead> [--task=<task>] -- <cmd...>`.
+/// The task is one argument with its flag, as `tag` would take a separate
+/// one that starts with `-` for another flag.
 pub fn worker_command(
     exe: &Path,
     lead: &str,
@@ -124,13 +126,22 @@ pub fn worker_command(
 ) -> Result<Vec<String>> {
     let mut argv = vec![utf8(exe.as_os_str())?, "tag".to_owned(), lead.to_owned()];
     if let Some(task) = task {
-        argv.extend(["--task".to_owned(), task.to_owned()]);
+        argv.push(format!("--task={task}"));
     }
     argv.push("--".to_owned());
     for arg in cmd {
         argv.push(utf8(arg)?);
     }
     Ok(argv)
+}
+
+/// `--cwd` as an absolute path, or an error if a worker can't start in it:
+/// Rex would start the worker in the home directory and say nothing.
+fn worker_cwd(cwd: &Path) -> Result<String> {
+    let cwd = std::path::absolute(cwd).context("resolving --cwd")?;
+    // Looking up `.` in it needs a directory, and one we may enter.
+    std::fs::metadata(cwd.join(".")).with_context(|| format!("--cwd {}", cwd.display()))?;
+    utf8(cwd.as_os_str())
 }
 
 pub struct Spawn<'a> {
@@ -170,8 +181,9 @@ pub fn pin_label(rex: &dyn Rex, session: &str, lead: &str, lock_dir: &Path) -> R
     }
 }
 
-/// Start a detached worker block, then open the roster. The open lock is
-/// held throughout, so a roster deciding to exit either sees the new worker
+/// Start a detached worker block, then open the roster. A `--cwd` the worker
+/// can't start in is refused before anything is made. The open lock is held
+/// from there on, so a roster deciding to exit either sees the new worker
 /// and stays, or has left before the pin check. A roster that left by
 /// giving up its label also dropped the pin, so this spawn pins afresh and
 /// opens a new roster; one that gave up its label without getting going kept
@@ -188,6 +200,7 @@ pub fn spawn(
     path: Option<&OsString>,
     lock_dir: &Path,
 ) -> Result<Spawned> {
+    let cwd = spec.cwd.map(worker_cwd).transpose()?;
     // Without the lock (say the lock directory is unusable) the worker still
     // starts, and pinning and `open` report what is wrong.
     let held = Lock::acquire(&open_lock(&pin::path(lock_dir, session, spec.lead))).ok();
@@ -209,9 +222,8 @@ pub fn spawn(
             .collect();
         options["path_prepend"] = json!(dirs);
     }
-    if let Some(cwd) = spec.cwd {
-        let cwd = std::path::absolute(cwd).context("resolving --cwd")?;
-        options["cwd"] = json!(utf8(cwd.as_os_str())?);
+    if let Some(cwd) = cwd {
+        options["cwd"] = json!(cwd);
     }
     let out = rex.call(
         "session.new_block",
@@ -373,7 +385,13 @@ mod tests {
         assert_eq!(
             worker_command(Path::new("/bin/rr"), "L", Some("fix it"), &cmd).unwrap(),
             [
-                "/bin/rr", "tag", "L", "--task", "fix it", "--", "claude", "--flag"
+                "/bin/rr",
+                "tag",
+                "L",
+                "--task=fix it",
+                "--",
+                "claude",
+                "--flag"
             ]
         );
         assert_eq!(
@@ -423,7 +441,7 @@ mod tests {
         );
         assert_eq!(
             p["options"]["command"],
-            json!(["/bin/rr", "tag", LEAD, "--task", "t", "--", "sleep", "1"])
+            json!(["/bin/rr", "tag", LEAD, "--task=t", "--", "sleep", "1"])
         );
     }
 
