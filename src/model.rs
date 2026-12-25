@@ -25,7 +25,7 @@ const RETRY_MAX_SECS: u64 = 30;
 /// long or more is followed by a rest of [`RETRY_REST`] times its own length,
 /// up to [`RETRY_MAX_SECS`], so calls that hang leave most of the time for
 /// events: a server that takes 5 s to fail holds them up once in 30 s.
-const RETRY_PASS: Duration = Duration::from_millis(500);
+pub const RETRY_PASS: Duration = Duration::from_millis(500);
 const RETRY_REST: u32 = 5;
 /// How long a block whose records can't be read may be a worker for all we
 /// know, and keeps the roster open. That covers the first five retries, and
@@ -218,9 +218,10 @@ impl Retry {
         self.wait > RETRY_FIRST_SECS
     }
 
-    /// Whether a block whose read this is may still be a worker.
-    fn holds(&self, now: u64) -> bool {
-        let grace = if self.retried() {
+    /// Whether a block whose read this is may still be a worker, for longer
+    /// if `patient`: see [`Model::patient`].
+    fn holds(&self, now: u64, patient: bool) -> bool {
+        let grace = if self.retried() && !patient {
             UNREAD_GRACE_SECS
         } else {
             UNTRIED_GRACE_SECS
@@ -572,6 +573,10 @@ pub struct Model {
     /// Whether it failed though the session may be there: it may have blocks
     /// we don't know of.
     blind: bool,
+    /// Whether a block that can't be read may be a worker for
+    /// [`UNTRIED_GRACE_SECS`], also once it was retried. For another source,
+    /// as a slow way there can fail for longer.
+    pub patient: bool,
     /// When the next pass of retries may start, in Unix seconds.
     retry_from: u64,
     /// The labels of blocks a listing no longer had. Events from before it
@@ -596,6 +601,7 @@ impl Model {
             listed: false,
             relist: None,
             blind: false,
+            patient: false,
             retry_from: 0,
             dropped: HashMap::new(),
             closed: HashSet::new(),
@@ -700,13 +706,9 @@ impl Model {
 
     fn list(&mut self, rex: &dyn Rex, session: &str, now: u64, all: bool) -> Result<()> {
         let start = Instant::now();
-        let list = rex::list_blocks(rex, session).inspect_err(|err| {
-            self.blind = !rex::session_gone(err);
-            let failed = now + start.elapsed().as_secs();
-            self.relist = Some(Retry::after(self.relist, failed));
-        })?;
-        (self.relist, self.blind) = (None, false);
-        for id in self.take_listing(list, now, all) {
+        let list = rex::list_blocks(rex, session);
+        let listed = now + start.elapsed().as_secs();
+        for id in self.take_list(list, now, listed, all)? {
             self.read(rex, session, &id, now, start, all);
         }
         if now >= self.retry_from {
@@ -716,6 +718,35 @@ impl Model {
         self.note_workers(now);
         self.rest(start, now, 1);
         Ok(())
+    }
+
+    /// [`Model::take_listing`], for a listing that may have failed, at
+    /// `failed`.
+    fn take_list(
+        &mut self,
+        list: Result<Vec<rex::BlockInfo>>,
+        now: u64,
+        failed: u64,
+        all: bool,
+    ) -> Result<Vec<String>> {
+        let list = list.inspect_err(|err| {
+            self.blind = !rex::session_gone(err);
+            self.relist = Some(Retry::after(self.relist, failed));
+        })?;
+        (self.relist, self.blind) = (None, false);
+        Ok(self.take_listing(list, now, all))
+    }
+
+    /// Take the listing that `rex` was asked for since the last one failed.
+    /// Nothing else was asked, so new blocks' records are due next, and
+    /// what is due already stays so.
+    pub fn list_again(&mut self, rex: &dyn Rex, session: &str, now: u64) {
+        let list = rex::list_blocks(rex, session);
+        for id in self.take_list(list, now, now, false).unwrap_or_default() {
+            let block = self.blocks.get_mut(&id).expect("just listed");
+            block.retry.get_or_insert(Retry::after(None, now));
+        }
+        self.note_workers(now);
     }
 
     /// Fetch the records of `id`, one of `blocks`. With `all` they replace
@@ -821,11 +852,49 @@ impl Model {
         }
     }
 
+    /// The calls that failed and are due again: the records of a block, or
+    /// `None` for the listing. Those not retried yet go first, then the
+    /// longest due.
+    pub fn failed(&self, now: u64) -> Vec<Option<String>> {
+        let blocks = self.blocks.iter().map(|(id, b)| (b.retry, Some(id)));
+        let mut due: Vec<(bool, u64, Option<String>)> = blocks
+            .chain([(self.relist, None)])
+            .filter_map(|(retry, id)| Some((retry.filter(|r| r.due(now))?, id)))
+            .map(|(r, id)| (r.retried(), r.at, id.cloned()))
+            .collect();
+        due.sort();
+        due.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// Take the records of `id`, asked for since the last try failed, from
+    /// `rex`. It may have closed, or been read, meanwhile. `since` are the
+    /// events that came after they were asked for, with their times. Each was
+    /// applied as it came, and the block's own are again on top of the answer,
+    /// as if that had been there first.
+    pub fn read_again(
+        &mut self,
+        rex: &dyn Rex,
+        session: &str,
+        id: &str,
+        now: u64,
+        since: &[(Event, u64)],
+    ) {
+        if self.blocks.get(id).is_none_or(|b| b.retry.is_none()) {
+            return;
+        }
+        self.read(rex, session, id, now, Instant::now(), false);
+        if self.blocks[id].fetched {
+            for (event, at) in since.iter().filter(|(e, _)| e.block() == Some(id)) {
+                self.apply(event.clone(), *at);
+            }
+        }
+        self.note_workers(now);
+    }
+
     /// Make the calls that are due: those that failed before, the listing or
-    /// blocks' records, and then [`Model::ask`]. Of the failed ones, those not
-    /// retried yet go first, then the longest due. Those not reached within
-    /// [`RETRY_PASS`] wait for the next pass. Gives how the listing went if it
-    /// was made.
+    /// blocks' records, in the order of [`Model::failed`], and then
+    /// [`Model::ask`]. Those not reached within [`RETRY_PASS`] wait for the
+    /// next pass. Gives how the listing went if it was made.
     pub fn retry(&mut self, rex: &dyn Rex, session: &str, now: u64) -> Option<Result<()>> {
         // A rest longer than any is one from before the clock was set back.
         if self.retry_from > now + RETRY_MAX_SECS + 2 {
@@ -835,15 +904,8 @@ impl Model {
             return None;
         }
         let start = Instant::now();
-        let blocks = self.blocks.iter().map(|(id, b)| (b.retry, Some(id)));
-        let mut due: Vec<(bool, u64, Option<String>)> = blocks
-            .chain([(self.relist, None)])
-            .filter_map(|(retry, id)| Some((retry.filter(|r| r.due(now))?, id)))
-            .map(|(r, id)| (r.retried(), r.at, id.cloned()))
-            .collect();
-        due.sort();
         let mut listed = None;
-        for (_, _, id) in due {
+        for id in self.failed(now) {
             if start.elapsed() >= RETRY_PASS {
                 break;
             }
@@ -1045,7 +1107,8 @@ impl Model {
                     .is_some_and(|t| now.abs_diff(t) < STARTUP_GRACE_SECS)
         });
         let mut blocks = self.blocks.values();
-        let unread = blocks.any(|b| b.unread() && b.retry.is_some_and(|r| r.holds(now)));
+        let unread =
+            blocks.any(|b| b.unread() && b.retry.is_some_and(|r| r.holds(now, self.patient)));
         let done = if self.had_workers {
             !self.has_workers(now)
         } else {
@@ -1913,6 +1976,37 @@ mod tests {
         assert_eq!(m.dropped.len(), 1);
         m.resync(&rex, "s", 13).unwrap();
         assert!(m.dropped.is_empty());
+    }
+
+    #[test]
+    fn a_read_again_applies_the_blocks_own_events_at_their_times_if_it_worked() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.fail("block:a program_status");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        let app = "claude-code";
+        let since = [
+            (meta("block:a", LEAD, None), 11),
+            (status("block:a", "", app, "blocked", None), 12),
+            (status("block:b", "", app, "blocked", None), 12),
+        ];
+        // It failed again: they stand as they were applied when they came.
+        m.read_again(&rex, "s", "block:a", 20, &since);
+        assert!(m.blocks["block:a"].records.is_empty());
+        rex.heal();
+        rex.on("block:a program_status", json!({"records": []}));
+        m.read_again(&rex, "s", "block:a", 30, &since);
+        assert_eq!(m.blocks.len(), 1, "another block's");
+        let row = &m.rows(30)[0];
+        assert_eq!((row.state.as_str(), row.age), ("blocked", Some(18)));
+        // An answer for a block that was read meanwhile is an old one.
+        let old = json!({"records": [{"id": "sub", "state": "working", "app": app}]});
+        rex.on("block:a program_status", old);
+        let calls = rex.methods().len();
+        m.read_again(&rex, "s", "block:a", 31, &[]);
+        assert_eq!(rex.methods().len(), calls);
+        assert_eq!(m.blocks["block:a"].records.len(), 2);
     }
 
     #[test]
