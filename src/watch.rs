@@ -2257,6 +2257,7 @@ exit {code}"#,
         n.apply(Event::StatusRemoved {
             block: "block:w".into(),
             ids: vec!["sub".into()],
+            why: crate::events::Removal::Ended,
         });
         rex.heal();
         n.refresh(true).unwrap();
