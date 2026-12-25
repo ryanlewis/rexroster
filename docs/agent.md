@@ -178,7 +178,8 @@ not send it as a message: the stop line then carries the verdict, and one
 turn wakes you once. Start it after your first `spawn`; it exits by itself,
 status 0, once you have no workers left. A block whose status Rex fails to
 give may be a worker: it is asked again, after a second and then ever less
-often, and holds that exit for up to a minute. A line `rexroster events: the rex
+often, and holds that exit for up to a minute, or until it closes if it was a
+worker when last known. A line `rexroster events: the rex
 event stream ended` and status 1 means the Rex server went away. A stop line
 waits until the worker has stayed stopped for 10 s, so a subagent starting or
 finishing does not wake you. With `--reports`, it keeps what it knew in

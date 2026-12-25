@@ -12,7 +12,7 @@
 //! seconds. With a reports dir, the tracker's state is kept there so a
 //! restart picks up where the last run stopped.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -97,6 +97,11 @@ pub struct Tracker {
     primed: bool,
     /// Loaded from a state file and not yet diffed.
     restored: bool,
+    /// When a fresh tracker's first diff was, in Unix seconds.
+    started: u64,
+    /// Blocks that couldn't be read at that diff, and haven't been since:
+    /// their workers may be as old as any it saw.
+    late: HashSet<String>,
 }
 
 fn stopped(state: &str) -> bool {
@@ -112,6 +117,7 @@ impl Tracker {
                 seen,
                 primed: true,
                 restored: true,
+                ..Tracker::default()
             },
             None => Tracker::default(),
         }
@@ -183,11 +189,18 @@ impl Tracker {
         for row in rows {
             let prev = self.seen.get(&row.block).cloned();
             let was = prev.as_ref().map(|p| p.state.clone());
+            // A worker read late is part of the fresh start, unless its state
+            // is known to have changed since.
+            let late = self.late.remove(&row.block);
+            let changed = row
+                .age
+                .is_some_and(|age| age > 0 && now.saturating_sub(age) > self.started);
+            let fresh = fresh || (late && !changed);
             let mut w = prev.unwrap_or_else(|| Seen {
                 label: row.label.clone(),
                 host: row.host.clone(),
                 state: String::new(),
-                turn: now,
+                turn: if late { self.started } else { now },
                 since: now,
                 printed: true,
                 ready: false,
@@ -199,7 +212,8 @@ impl Tracker {
                         // A fresh start already knows nothing to report.
                         w.since = now;
                         w.printed = fresh;
-                        w.ready = was.as_deref().is_none_or(|s| s == "starting");
+                        w.ready = was.as_deref().is_none_or(|s| s == "starting")
+                            && !(late && row.state == "done");
                     }
                 } else {
                     let held = was.is_some() && w.held();
@@ -429,9 +443,10 @@ impl<'a> Follow<'a> {
         out
     }
 
-    /// Done once no source has workers left.
+    /// Done once no source has workers left, nor a block that can't be read
+    /// but was a worker when last known.
     fn done(&self, now: u64) -> bool {
-        self.feeds.iter().all(|f| f.done(now))
+        self.tracker.seen.is_empty() && self.feeds.iter().all(|f| f.done(now))
     }
 
     fn diff(&mut self, now: u64) -> Vec<String> {
@@ -453,6 +468,10 @@ impl<'a> Follow<'a> {
                 row.block = key(i, feed, &row.block);
                 rows.push(row);
             }
+        }
+        if !self.tracker.primed {
+            self.tracker.started = now;
+            self.tracker.late.extend(unread.iter().cloned());
         }
         let unknown = |b: &str| {
             unlisted.iter().any(|host| b.starts_with(host)) || unread.iter().any(|u| u == b)
@@ -1212,6 +1231,7 @@ mod tests {
             // However long the calls fail, while the block is there.
             for now in 111..300 {
                 assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+                assert!(!f.done(now), "{now}");
             }
             let closed = labelled("block_closed", "block:a", "fix");
             assert_eq!(f.message((0, 1, closed), 300).unwrap(), ["fix closed"]);
@@ -1220,6 +1240,80 @@ mod tests {
             assert_eq!(
                 f.message((1, 1, Some(Event::ViewChanged)), 301).unwrap(),
                 ["bert/docs closed"]
+            );
+            assert!(f.done(301));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_remembered_worker_read_as_no_longer_ours_is_closed() {
+            let dir = reports_dir("unread-other");
+            let rex = server("block:a", "fix");
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            let tracker = restart(&f.tracker, &dir);
+            rex.fail(STATUS);
+            let mut f = alone(&rex);
+            f.tracker = tracker;
+            assert!(f.start(&mut ok, 110).unwrap().is_empty());
+            rex.heal();
+            rex.on(STATUS, json!({"records": []}));
+            assert_eq!(f.tick(&mut ok, 111), ["fix closed"]);
+            assert!(f.done(111));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// `block:a`'s worker, done since `at`, in Unix seconds under 60.
+        fn done_since(rex: &Fake, at: u64) {
+            let meta = json!({ "lead": LEAD }).to_string();
+            rex.on(
+                STATUS,
+                json!({"records": [
+                    {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+                    {"app": "claude-code", "state": "done",
+                        "updated_at": format!("1970-01-01T00:00:{at:02}Z")},
+                ]}),
+            );
+        }
+
+        #[test]
+        fn a_stop_from_before_the_start_is_silent_though_read_late() {
+            let rex = server("block:a", "fix");
+            done_since(&rex, 5);
+            rex.fail(STATUS);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 40).unwrap();
+            rex.heal();
+            for now in 41..80 {
+                assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+            }
+            // Its next turn counts.
+            let event = |state| (0, 1, status("block:a", state, None));
+            f.message(event("working"), 80).unwrap();
+            f.message(event("done"), 81).unwrap();
+            assert_eq!(f.tick(&mut ok, 91), ["fix done"]);
+        }
+
+        #[test]
+        fn a_stop_between_the_start_and_a_late_read_is_reported_with_its_report() {
+            let dir = reports_dir("late-read");
+            let rex = server("block:a", "fix");
+            rex.fail(STATUS);
+            let mut f = alone(&rex);
+            f.reports = Some(dir.clone());
+            f.start(&mut ok, 40).unwrap();
+            done_since(&rex, 42);
+            write_report(&dir.join("fix#1.md"), "fix#1 succeeded\n", 41);
+            for now in 41..44 {
+                assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+            }
+            rex.heal();
+            assert!(f.tick(&mut ok, 47).is_empty());
+            let lines = f.tick(&mut ok, 57);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with("fix done: fix#1 succeeded ("),
+                "{lines:?}"
             );
             let _ = std::fs::remove_dir_all(&dir);
         }

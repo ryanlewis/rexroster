@@ -147,6 +147,8 @@ struct App<'a> {
     /// The last Rex error. It goes on the next key press, and on the next
     /// refresh or action that works.
     error: Option<String>,
+    /// What the last listing failed with, to tell its error from others.
+    listing_error: Option<String>,
     /// A problem loading or saving the config file. It goes on the next key
     /// press only, so an unrelated refresh can't hide it.
     config_error: Option<String>,
@@ -413,6 +415,7 @@ impl<'a> App<'a> {
             focused: false,
             last_click: None,
             error: None,
+            listing_error: None,
             config_error: settings.error,
             pin_error: None,
             fit: Fit::default(),
@@ -665,14 +668,26 @@ impl App<'_> {
         }
     }
 
-    /// Make the calls that failed in any source again, once due.
+    /// Make the calls that failed in the lead's own session again, once due.
+    /// A listing's error goes when it works, and hides no other. Another
+    /// source's calls wait for its next listing: its server may hang, and
+    /// would keep the roster from drawing.
     fn retry(&mut self, now: u64) {
-        if let Some(listed) = self.model.retry(self.rex, &self.session, now) {
-            self.report(listed);
+        let Some(listed) = self.model.retry(self.rex, &self.session, now) else {
+            return;
+        };
+        let last = self.listing_error.take();
+        self.listing_error = listed.err().map(|err| format!("{err:#}"));
+        if self.error.is_none() || self.error == last {
+            self.error.clone_from(&self.listing_error);
         }
-        for feed in &mut self.remotes {
-            feed.retry(now);
-        }
+    }
+
+    /// List the blocks of the lead's own session, noting why if it fails.
+    fn list(&mut self) -> Result<()> {
+        let res = self.model.refresh(self.rex, &self.session, now());
+        self.listing_error = res.as_ref().err().map(|err| format!("{err:#}"));
+        res
     }
 
     /// A probe's answer: connect a source that answered; say why one didn't
@@ -707,7 +722,7 @@ impl App<'_> {
     /// exits all the same.
     fn confirm_exit(&mut self, at: Instant, rx: &Receiver<Msg>) -> bool {
         let lock = Lock::acquire(&launch::open_lock(&self.pin));
-        let res = self.model.refresh(self.rex, &self.session, now());
+        let res = self.list();
         let confirmed = if res.is_ok() {
             self.confirm_failing_since = None;
             true
@@ -855,7 +870,7 @@ impl App<'_> {
                 });
         }
         if needs.blocks {
-            res = res.and(self.model.refresh(self.rex, &self.session, now()));
+            res = res.and(self.list());
         }
         self.report(res);
     }
@@ -2068,6 +2083,7 @@ mod tests {
             focused: false,
             last_click: None,
             error: None,
+            listing_error: None,
             config_error: None,
             pin_error: None,
             fit: Fit::default(),
@@ -2638,6 +2654,62 @@ mod tests {
         assert_eq!(a.remotes[0].generation, 2);
         a.on_feed((0, 2, Some(Event::BlockClosed("block:b".into(), None))));
         assert!(a.done(now()));
+    }
+
+    #[test]
+    fn a_retry_calls_no_other_source_as_its_server_may_hang() {
+        let (local, bert) = (Fake::default(), Fake::default());
+        let mut a = with_remote(&local, &bert);
+        bert.fail("block:c program_status");
+        let listing = json!({"blocks": [{"block_id": "block:c", "label": "new"}]});
+        bert.on("session.list_blocks", listing);
+        a.on_feed((0, 1, Some(Event::ViewChanged)));
+        let calls = bert.methods().len();
+        a.retry(now() + 100);
+        assert_eq!(bert.methods().len(), calls);
+    }
+
+    #[test]
+    fn a_listing_retried_clears_only_its_own_error() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let failing = |a: &mut App, view| {
+            rex.fail("session.list_blocks");
+            a.sync(Needs { blocks: true, view });
+            rex.heal();
+        };
+        failing(&mut a, false);
+        a.retry(now() + 100);
+        assert_eq!(a.error, None);
+        // An action failed since.
+        failing(&mut a, false);
+        a.error = Some("can't show it".into());
+        a.retry(now() + 200);
+        assert_eq!(a.error.as_deref(), Some("can't show it"));
+        // Nor does a retry that fails too take its place.
+        failing(&mut a, false);
+        a.error = Some("can't show it".into());
+        rex.fail("session.list_blocks");
+        a.retry(now() + 300);
+        assert_eq!(a.error.as_deref(), Some("can't show it"));
+        // The view failed as well, and isn't read again.
+        rex.fail("session.view");
+        failing(&mut a, true);
+        a.retry(now() + 400);
+        assert!(a.error.as_deref().unwrap().contains("session.view"));
+        // One that goes on failing shows again after a key press.
+        rex.fail("session.list_blocks");
+        a.error = None;
+        a.sync(Needs {
+            blocks: true,
+            view: false,
+        });
+        a.error = None;
+        a.retry(now() + 500);
+        assert!(a.error.is_some());
+        rex.heal();
+        a.retry(now() + 600);
+        assert_eq!(a.error, None);
     }
 
     #[test]
