@@ -99,7 +99,6 @@ pub trait Rex {
 pub struct Cli {
     bin: PathBuf,
     server: Option<String>,
-    autostart: bool,
 }
 
 impl Cli {
@@ -109,16 +108,13 @@ impl Cli {
             .map(|dir| PathBuf::from(dir).join("rex"))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("rex"));
-        Self::with_bin(bin)
+        Self { bin, server: None }
     }
 
-    /// A CLI that runs `bin` in place of `rex`.
+    /// A CLI that runs `bin` in place of `rex`, for tests.
+    #[cfg(test)]
     pub fn with_bin(bin: PathBuf) -> Self {
-        Self {
-            bin,
-            server: None,
-            autostart: true,
-        }
+        Self { bin, server: None }
     }
 
     /// The same CLI on `server`, a host's label or a server address; `None`
@@ -127,21 +123,8 @@ impl Cli {
         Self { server, ..self }
     }
 
-    /// The same CLI, but its commands fail (`rex` exits 4) when no server
-    /// runs, where `rex` would start one. For whatever keeps running: its
-    /// next call may come just after the user stopped the server.
-    pub fn without_autostart(self) -> Self {
-        Self {
-            autostart: false,
-            ..self
-        }
-    }
-
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.bin);
-        if !self.autostart {
-            cmd.arg("--autostart=false");
-        }
         if let Some(server) = &self.server {
             cmd.args(["-S", server, "--timeout", REMOTE_TIMEOUT]);
         }
@@ -689,12 +672,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(args(&Cli::new()).is_empty());
-        let bert = Cli::new().on(Some("bert".into()));
-        let on = ["-S", "bert", "--timeout", REMOTE_TIMEOUT];
-        assert_eq!(args(&bert), on);
-        let bert = bert.without_autostart();
-        assert_eq!(args(&bert)[0], "--autostart=false");
-        assert_eq!(args(&bert)[1..], on);
+        assert_eq!(
+            args(&Cli::new().on(Some("bert".into()))),
+            ["-S", "bert", "--timeout", REMOTE_TIMEOUT]
+        );
     }
 
     #[test]

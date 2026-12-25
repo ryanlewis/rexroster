@@ -24,11 +24,10 @@ const SESSION: &str = "session:test";
 /// call of a method (or subcommand), from 0, prints `<key>.<n>.json` or fails
 /// with `<key>.<n>.fail` as stderr, falling back to `<key>.json` and
 /// `<key>.fail`, or runs `<key>.sh`; otherwise it exits with `<key>.exit`,
-/// or 0. A call that may start a server goes in `may-start` too.
+/// or 0.
 const FAKE_REX: &str = r#"#!/bin/sh
 dir=$FAKE_REX
 server=
-if [ "$1" = --autostart=false ]; then shift; else echo "$*" >> "$dir/may-start"; fi
 if [ "$1" = -S ]; then server=$2; shift 4; fi
 if [ "$1" = api ]; then
   key=$3
@@ -1137,27 +1136,6 @@ fn events_waits_for_a_source_that_is_down_when_the_last_worker_closes() {
     let back = "\nrexroster events: bert: reconnected\nbert/b blocked: Allow?\n";
     assert!(out.stdout.contains(back), "{}", out.stdout);
     assert_eq!(out.code, Some(1));
-}
-
-#[test]
-fn what_keeps_running_never_starts_a_rex_server() {
-    let rig = rig_whose_last_worker_closes("events-no-start", "exec sleep 30");
-    rig.reply("session.list_blocks.1", &blocks(&["c"]));
-    let may_start = rig.root.join("fake/may-start");
-    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
-    assert_eq!(out.code, Some(0), "{}", out.stdout);
-    assert!(rig.log().len() > 4);
-    assert!(
-        !may_start.exists(),
-        "{:?}",
-        std::fs::read_to_string(&may_start)
-    );
-    // The roster, which asks for its events first.
-    let rig = Rig::new("roster-no-start");
-    rig.run(&["--lead", LEAD]);
-    assert!(rig.log()[0].starts_with("events "), "{:?}", rig.log());
-    let may_start = std::fs::read_to_string(rig.root.join("fake/may-start"));
-    assert!(may_start.is_err(), "{may_start:?}");
 }
 
 // --- tag -------------------------------------------------------------------
