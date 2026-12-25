@@ -1370,6 +1370,26 @@ mod tests {
     }
 
     #[test]
+    fn a_rest_lasts_as_many_times_the_calls_as_asked() {
+        let Some(start) = Instant::now().checked_sub(Duration::from_secs(10)) else {
+            return; // A monotonic clock this young can't go back that far.
+        };
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        assert!(m.refresh(&rex, "s", 100).is_err());
+        m.rest(start, 100, 1);
+        assert!((122..=123).contains(&m.retry_from), "{}", m.retry_from);
+        m.rest(start, 100, 5);
+        assert!((162..=164).contains(&m.retry_from), "{}", m.retry_from);
+        // A shorter one doesn't cut it down.
+        let from = m.retry_from;
+        m.rest(start, 100, 1);
+        assert!(m.retry(&rex, "s", from - 1).is_none());
+        assert!(m.retry(&rex, "s", from).is_some());
+    }
+
+    #[test]
     fn a_retry_waits_from_the_end_of_the_call_that_failed() {
         let rex = Fake::default();
         rex.on("session.list_blocks", listing(&["block:a"]));
