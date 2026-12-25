@@ -190,9 +190,11 @@ rex do roster_show_worker block=fix-login   # a block id or label
 
 It watches every session on the Rex server, including ones created later. Workers on other servers can't float; see [Remote sources](#remote-sources). The work is done by a Lua script built into the binary ([`lua/blocked-float.lua`](lua/blocked-float.lua)). The watcher replaces itself with `rex do -e <script> --all`, so in a process list it shows as `rex do`.
 
-`open` and `spawn` start the watcher in the background, in its own session with no terminal, so closing the shell or the roster does not stop it. Set `watch = false` in the config to turn this off.
+`open` and `spawn` start the watcher in the background, in its own session with no terminal, so closing the shell or the roster does not stop it. If the watcher can't start or ends at once, they print why on stderr, and an open roster shows it on its bottom line until you press a key. Set `watch = false` in the config to turn this off.
 
-Only one watcher runs per user per Rex server. It holds a lock file in `$XDG_RUNTIME_DIR/rexroster/`, or in `rexroster-<uid>/` under the temp directory when `XDG_RUNTIME_DIR` is not set, for as long as it runs. A second watcher finds the lock taken and exits. The lock goes when the process ends, however it ends. rexroster refuses a lock directory that another user owns or can open.
+Only one watcher runs per user per Rex server. It holds a lock file in `$XDG_RUNTIME_DIR/rexroster/`, or in `rexroster-<uid>/` under the temp directory when `XDG_RUNTIME_DIR` is not set, for as long as it runs. A second watcher finds the lock taken and exits. A watcher that was told to stop can hold the lock for a few seconds more, so when `open` or `spawn` finds the lock taken, it leaves a process behind that waits up to 12 seconds for it and then starts a new watcher. The lock goes when the process ends, however it ends. rexroster refuses a lock directory that another user owns or can open.
+
+What a watcher in the background prints on stderr goes to `watch-….log` beside the lock, and the next one that starts clears it.
 
 Beside the lock, the watcher keeps a `watch-….json` file of the blocks it floated and the cases it opened, and one more file for each remote source. The next watcher on the same Rex server starts from those files:
 

@@ -150,6 +150,15 @@ fn lua(loader: bool) -> String {
 
 /// `rexroster watch`.
 fn run_watch(flagged: &[Source]) -> Result<()> {
+    if let Some(free) = watch::wait_for_lock(&watch::lock_path())? {
+        if free {
+            // Reads the config again: it may be off by now.
+            let list = flagged.to_vec();
+            let exe = std::env::current_exe().context("finding rexroster's own path")?;
+            start_watcher(&exe, &cli::Sources { list }.to_args());
+        }
+        return Ok(());
+    }
     let path = config::path();
     let (opts, file) = config::load_strict_with_sources(path.as_deref())?;
     // The local server's sessions are heard already.
@@ -187,6 +196,7 @@ fn run_roster(
             path,
             error,
             pin,
+            watch_lock: watch::lock_path(),
             sources,
         },
     )

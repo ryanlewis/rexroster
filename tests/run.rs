@@ -528,6 +528,39 @@ fn a_second_watcher_withdraws_the_case_the_first_one_opened() {
     assert_eq!(watch("! grep -qs case-1"), did("withdraw case-1\n", false));
 }
 
+#[test]
+fn open_leaves_a_process_that_starts_a_watcher_once_the_last_one_has_ended() {
+    let rig = Rig::new("open-watch-ending");
+    rig.config("");
+    rig.roster_open();
+    std::fs::write(rig.root.join("fake/do.fail"), "Error: no server\n").unwrap();
+    // Nothing holds the lock, so `open` sees the watcher fail itself.
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!(out.code, Some(0));
+    let why = "rexroster: couldn't start the watcher: no server\n";
+    assert_eq!(out.stderr, why);
+    let locks = rig.lock_files(|name| name.ends_with(".lock") && name.starts_with("watch-"));
+    let note = locks[0].with_extension("failed");
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "no server");
+    std::fs::remove_file(&note).unwrap();
+
+    let held = std::fs::File::open(&locks[0]).unwrap();
+    held.try_lock().unwrap();
+    let watchers = || rig.log().iter().filter(|l| l.starts_with("do ")).count();
+    let out = rig.run(&["open", LEAD, "--source", "bert:session:1"]);
+    assert_eq!((out.code, out.stderr.as_str()), (Some(0), ""));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(watchers(), 1);
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !note.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // It isn't left to wait again.
+    assert!(note.exists());
+    assert_eq!(watchers(), 2);
+}
+
 // --- open ------------------------------------------------------------------
 
 #[test]

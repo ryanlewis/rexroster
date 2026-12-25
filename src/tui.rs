@@ -33,6 +33,7 @@ use crate::pin::{self, Decision};
 use crate::rex::{self, Rex};
 use crate::size;
 use crate::source::{self, Source};
+use crate::watch;
 
 /// Where a shown worker floats: centred, most of the tab.
 pub(crate) const SHOWN_BOUNDS: [f64; 4] = [0.1, 0.08, 0.8, 0.84];
@@ -155,6 +156,13 @@ struct App<'a> {
     /// A revert that failed, or giving up on reverts. Like `config_error`, it
     /// goes on the next key press only.
     pin_error: Option<String>,
+    /// Why `open` or `spawn` couldn't start the watcher. Like `config_error`,
+    /// it goes on the next key press only.
+    watch_error: Option<String>,
+    /// The watcher's lock file, and the time up to which its failures to start
+    /// are old news.
+    watch_lock: PathBuf,
+    watch_seen: SystemTime,
     fit: Fit,
     row_scale: size::RowScale,
     /// The `session.view` this pass fetched, so a fit in the same pass
@@ -210,6 +218,8 @@ pub struct Settings {
     pub error: Option<String>,
     /// The lead's pin file.
     pub pin: PathBuf,
+    /// The watcher's lock file.
+    pub watch_lock: PathBuf,
     /// Sources besides the lead's own session.
     pub sources: Vec<Source>,
 }
@@ -418,6 +428,10 @@ impl<'a> App<'a> {
             listing_error: None,
             config_error: settings.error,
             pin_error: None,
+            watch_error: None,
+            watch_lock: settings.watch_lock,
+            // `open` starts the watcher while the roster it opened starts.
+            watch_seen: SystemTime::now() - Duration::from_secs(2),
             fit: Fit::default(),
             row_scale: size::RowScale::default(),
             view: None,
@@ -575,6 +589,7 @@ impl App<'_> {
             self.sync(needs);
             self.reconnect(now());
             self.retry(now());
+            self.check_watcher();
         }
     }
 
@@ -665,6 +680,14 @@ impl App<'_> {
                 self.probing[i] = true;
                 (self.probe)(i, &feed.source);
             }
+        }
+    }
+
+    /// Say once that a watcher couldn't be started.
+    fn check_watcher(&mut self) {
+        if let Some((at, why)) = watch::failure(&self.watch_lock, self.watch_seen) {
+            self.watch_seen = at;
+            self.watch_error = Some(format!("couldn't start the watcher: {why}"));
         }
     }
 
@@ -888,6 +911,7 @@ impl App<'_> {
             .as_deref()
             .or(self.config_error.as_deref())
             .or(self.pin_error.as_deref())
+            .or(self.watch_error.as_deref())
             .or_else(|| {
                 self.remote_errors
                     .iter()
@@ -1230,6 +1254,7 @@ impl App<'_> {
         self.error = None;
         self.config_error = None;
         self.pin_error = None;
+        self.watch_error = None;
         if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c' | 'C'))
         {
             return true;
@@ -2091,6 +2116,9 @@ mod tests {
             listing_error: None,
             config_error: None,
             pin_error: None,
+            watch_error: None,
+            watch_lock: own_dir().join("watch.lock"),
+            watch_seen: UNIX_EPOCH,
             fit: Fit::default(),
             row_scale: size::RowScale::default(),
             view: None,
@@ -4353,6 +4381,32 @@ mod tests {
     }
 
     #[test]
+    fn says_once_that_a_watcher_could_not_be_started() {
+        let dir = crate::lock::temp_dir("tui-watcher");
+        let lock = dir.join("watch.lock");
+        let start = || watch::start(std::path::Path::new("/nonexistent/x"), &[], &lock);
+        let rex = Fake::default();
+        // One from before the roster is old news.
+        start().unwrap_err();
+        let mut a = starting(&rex, &dir);
+        a.watch_lock.clone_from(&lock);
+        a.watch_seen = SystemTime::now() + Duration::from_secs(60);
+        a.check_watcher();
+        assert_eq!(a.shown_error(), None);
+
+        a.watch_seen = UNIX_EPOCH;
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Term(TermEvent::FocusGained)).unwrap();
+        send_later(&tx, Duration::from_millis(300), Msg::Rex(None));
+        let mut t = Terminal::new(TestBackend::new(60, 4)).unwrap();
+        a.run(&mut t, &rx).unwrap_err();
+        assert!(screen(&t).contains("couldn't start the watcher: starting /non"));
+        a.on_terminal_event(&press('j'), &[]);
+        a.check_watcher();
+        assert_eq!(a.shown_error(), None);
+    }
+
+    #[test]
     fn retries_the_fit_until_the_pane_is_drawn() {
         let rex = Fake::default();
         sized(&rex, 1);
@@ -4846,6 +4900,7 @@ mod tests {
             path: None,
             error: None,
             pin: own_dir().join("pin"),
+            watch_lock: own_dir().join("watch.lock"),
             sources: Vec::new(),
         }
     }
