@@ -16,6 +16,12 @@
 //! as it runs, kept across the exec into `rex do`, and a second watcher that
 //! finds the lock taken exits at once. The watcher runs until `rex do` ends:
 //! when the Rex server goes away, or when it is killed.
+//!
+//! What it did outlives it, in files beside the lock, so the next watcher
+//! picks up from there. The script writes the one for local workers, as
+//! `rexroster watch` usually becomes `rex do` and only the script is left to
+//! write it; each [`Notifier`] writes one for its source. So each file has one
+//! writer.
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
@@ -25,7 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::config::Notify;
 use crate::events::{self, Event};
@@ -55,6 +61,18 @@ fn lock_path_in(dir: &Path, server: &str) -> PathBuf {
     dir.join(format!("watch-{}.lock", lock::key(&[server])))
 }
 
+/// The variable that tells the script where its state file is.
+const STATE_ENV: &str = "REXROSTER_WATCH_STATE";
+
+/// The file that keeps what the watcher holding `lock` did: for the local
+/// workers, or for those of one remote `source`.
+fn state_path(lock: &Path, source: Option<&Source>) -> PathBuf {
+    lock.with_extension(match source {
+        None => "json".to_owned(),
+        Some(source) => format!("{}.json", lock::key(&[&source.to_string()])),
+    })
+}
+
 /// `rex do`'s arguments.
 fn args(notify: Notify) -> Vec<String> {
     vec!["do".into(), "-e".into(), script(notify), "--all".into()]
@@ -65,7 +83,10 @@ fn args(notify: Notify) -> Vec<String> {
 /// With `remotes` and `notify = "cases"`, it runs `rex do` as a child
 /// instead, and follows each remote source until that child ends.
 pub fn run(rex: Command, notify: Notify, remotes: &[Source], lock: &Path) -> Result<()> {
-    run_with(rex, notify, remotes, lock, follow_remote)
+    let path = lock.to_owned();
+    run_with(rex, notify, remotes, lock, move |source, streams| {
+        follow_remote(source, streams, state_path(&path, Some(source)));
+    })
 }
 
 /// [`run`], with `follow` run on its own thread for each remote source.
@@ -85,6 +106,7 @@ where
     // --all hears every session; drop the caller's session and block so
     // nothing narrows that.
     rex.args(args(notify))
+        .env(STATE_ENV, state_path(lock, None))
         .env_remove("REX_SESSION")
         .env_remove("REX_BLOCK");
     if notify == Notify::Cases && !remotes.is_empty() {
@@ -122,6 +144,21 @@ where
     let err = rex.exec();
     drop(held);
     Err(err).context("running rex do")
+}
+
+/// The cases in the state file at `path`, by block. An entry without a case
+/// id is skipped.
+fn saved_cases(path: &Path) -> Result<Vec<(String, String)>> {
+    let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let state: Value =
+        serde_json::from_slice(&text).with_context(|| format!("{} is damaged", path.display()))?;
+    let blocks = state["blocks"]
+        .as_object()
+        .with_context(|| format!("{} has no blocks", path.display()))?;
+    Ok(blocks
+        .iter()
+        .filter_map(|(id, b)| Some((id.clone(), b["case"].as_str()?.to_owned())))
+        .collect())
 }
 
 /// How long the watcher waits, as it stops, for streams being started.
@@ -424,6 +461,8 @@ pub struct Notifier<'a> {
     relist_at: Option<Instant>,
     /// The watcher's streams: no case opens once it is stopping.
     streams: Option<&'a Streams>,
+    /// The file that keeps the open cases for the next watcher.
+    state: Option<PathBuf>,
 }
 
 impl<'a> Notifier<'a> {
@@ -438,6 +477,7 @@ impl<'a> Notifier<'a> {
             closed: HashSet::new(),
             relist_at: None,
             streams: None,
+            state: None,
         }
     }
 
@@ -450,12 +490,57 @@ impl<'a> Notifier<'a> {
         }
     }
 
+    /// Keep the open cases in the file at `path`, starting with those the
+    /// last watcher left there. Its blocks are read on the first refresh,
+    /// which settles their cases like any other's.
+    fn with_state(mut self, path: PathBuf) -> Self {
+        match saved_cases(&path) {
+            Ok(cases) => {
+                for (id, case) in cases {
+                    self.blocks.entry(id).or_default().case = Some(case);
+                }
+            }
+            Err(err) => eprintln!("rexroster: starting with no saved cases: {err:#}"),
+        }
+        self.state = Some(path);
+        self
+    }
+
+    /// Write the open cases to the state file, whole or not at all. The
+    /// watcher goes on without if it can't.
+    fn save(&self) {
+        let Some(path) = &self.state else { return };
+        let blocks: serde_json::Map<_, _> = self
+            .blocks
+            .iter()
+            .filter_map(|(id, w)| {
+                let case = w.case.as_ref()?;
+                let saved = json!({ "session": self.source.session, "case": case });
+                Some((id.clone(), saved))
+            })
+            .collect();
+        let tmp = path.with_extension("tmp");
+        let written = std::fs::write(&tmp, json!({ "blocks": blocks }).to_string())
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(err) = written {
+            eprintln!("rexroster: can't write {}: {err}", path.display());
+        }
+    }
+
+    /// Withdraw `case`, which its block no longer has, and forget it.
+    fn withdraw(&self, case: &str) {
+        self.cases.withdraw(case);
+        self.save();
+    }
+
     /// List the blocks: labels for all, and the records of new ones and of
     /// any not yet read, or with `all` (after a reconnect, when events may
     /// have been missed) of every one, settling each that was read.
     pub fn refresh(&mut self, all: bool) -> Result<()> {
         let list = match rex::list_blocks(self.rex, &self.source.session) {
             Ok(list) => list,
+            // The session was destroyed, and its blocks with it.
+            Err(err) if rex::session_gone(&err) => Vec::new(),
             Err(err) => {
                 self.relist_at = Some(Instant::now() + self.reread_after);
                 return Err(err);
@@ -465,13 +550,18 @@ impl<'a> Notifier<'a> {
         let listed = |id: &String| list.iter().any(|b| &b.id == id);
         self.unlisted.retain(|id, _| !listed(id));
         self.closed.retain(|id| listed(id));
+        let mut withdrawn = false;
         self.blocks.retain(|id, w| {
             let keep = list.iter().any(|b| &b.id == id);
             if !keep && let Some(case) = w.case.take() {
                 self.cases.withdraw(&case);
+                withdrawn = true;
             }
             keep
         });
+        if withdrawn {
+            self.save();
+        }
         for info in list {
             if self.closed.contains(&info.id) {
                 continue;
@@ -541,7 +631,7 @@ impl<'a> Notifier<'a> {
     /// `block` closed: withdraw its case, and ignore its late events.
     fn closed(&mut self, block: String) {
         if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
-            self.cases.withdraw(&case);
+            self.withdraw(&case);
         }
         self.closed.insert(block);
     }
@@ -663,12 +753,15 @@ impl<'a> Notifier<'a> {
                 {
                     cases.withdraw(&case);
                 }
+                // Before letting go too, so the next watcher knows of it.
+                self.save();
                 drop(busy);
             }
-            (Some(case), false) => {
+            (Some(_), false) => {
                 // Holds no guard: kill_all doesn't wait for a withdraw.
-                cases.withdraw(case);
-                w.case = None;
+                if let Some(case) = w.case.take() {
+                    self.withdraw(&case);
+                }
             }
             _ => {}
         }
@@ -677,9 +770,11 @@ impl<'a> Notifier<'a> {
 
 /// Follow one remote source until the watcher stops, reconnecting every
 /// [`RETRY_SECS`] when its stream ends or can't start.
-fn follow_remote(source: &Source, streams: &Streams) {
+fn follow_remote(source: &Source, streams: &Streams, state: PathBuf) {
     let (cli, cases) = (source.cli(), CasesCli::default());
-    let notifier = Notifier::new(source.clone(), &cli, &cases).with_streams(streams);
+    let notifier = Notifier::new(source.clone(), &cli, &cases)
+        .with_streams(streams)
+        .with_state(state);
     let retry = Duration::from_secs(RETRY_SECS);
     follow_remote_with(streams, &cli, notifier, retry);
 }
@@ -1270,6 +1365,7 @@ esac"#,
             "-c",
             r#"[ "$1 $2 $4" = "do -e --all" ] || exit 10
                [ -z "${REX_SESSION+x}${REX_BLOCK+x}" ] || exit 11
+               [ "$REXROSTER_WATCH_STATE" = "$D/watch.json" ] || exit 13
                n=0; while [ ! -e "$D/h1" ] || [ ! -e "$D/h2" ]; do
                  n=$((n + 1)); [ $n -lt 1000 ] || exit 12; sleep 0.01; done"#,
             "rex",
@@ -1972,6 +2068,186 @@ exit {code}"#,
         notifier.join().unwrap();
     }
 
+    /// What one watcher after another does with cases for `rex`'s workers,
+    /// keeping its state in `path`: each connects, then `then` runs.
+    fn restarted(
+        path: &Path,
+        rex: &crate::rex::fake::Fake,
+        cases: &FakeCases,
+        then: impl FnOnce(&mut Notifier),
+    ) {
+        let mut n = Notifier::new(away(), rex, cases).with_state(path.to_owned());
+        n.reread_after = Duration::ZERO;
+        let _ = n.refresh(true);
+        then(&mut n);
+    }
+
+    #[test]
+    fn a_case_is_kept_across_a_restart_while_the_worker_is_blocked() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-state-kept");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        restarted(&path, &rex, &cases, |_| {});
+        restarted(&path, &rex, &cases, |_| {});
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+        // Its records can't be read at first: the case waits for them.
+        rex.fail("block:w program_status");
+        restarted(&path, &rex, &cases, |n| {
+            assert_eq!(cases.log.borrow().len(), 1);
+            rex.heal();
+            n.reread_due();
+            n.apply(root("block:w", "working"));
+        });
+        assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
+        // Withdrawn once; its next prompt is a new case.
+        restarted(&path, &rex, &cases, |_| {});
+        assert_eq!(cases.log.borrow()[2..], ["open bert/docs: Allow push?"]);
+        assert!(!path.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn a_case_is_withdrawn_after_a_restart_once_the_worker_moved_on_or_went() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        type Change = fn(&Fake);
+        let gone: [(&str, Change); 4] = [
+            ("working", |rex| worker(rex, "docs", "working")),
+            // Closed.
+            ("closed", |rex| {
+                rex.on("session.list_blocks", json!({"blocks": []}));
+            }),
+            // Rex restarted: a plain shell, or Claude Code it resumed, which
+            // has no meta record.
+            ("shell", |rex| {
+                rex.on("block:w program_status", json!({"records": []}));
+            }),
+            ("resumed", |rex| {
+                rex.on(
+                    "block:w program_status",
+                    json!({"records": [{"app": "claude-code", "state": "blocked"}]}),
+                );
+            }),
+        ];
+        for (name, change) in gone {
+            let dir = lock::temp_dir(&format!("watch-state-{name}"));
+            lock::make_dir(&dir).unwrap();
+            let path = dir.join("state.json");
+            let (rex, cases) = (Fake::default(), FakeCases::default());
+            blocked_worker(&rex, "docs");
+            restarted(&path, &rex, &cases, |_| {});
+            change(&rex);
+            // The listing fails at first: that says nothing about the worker.
+            rex.fail("session.list_blocks");
+            restarted(&path, &rex, &cases, |n| {
+                assert_eq!(cases.log.borrow().len(), 1, "{name}");
+                rex.heal();
+                n.reread_due();
+            });
+            restarted(&path, &rex, &cases, |_| {});
+            assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_case_is_forgotten_when_its_worker_closes() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-state-closes");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        restarted(&path, &rex, &cases, |n| {
+            n.apply(Event::BlockClosed("block:w".into(), None));
+        });
+        assert_eq!(cases.log.borrow().len(), 2);
+        rex.on("session.list_blocks", serde_json::json!({"blocks": []}));
+        restarted(&path, &rex, &cases, |_| {});
+        assert_eq!(cases.log.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_case_is_withdrawn_when_its_session_is_gone() {
+        let dir = lock::temp_dir("watch-state-session");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, r#"{"blocks":{"block:w":{"case":"case-7"}}}"#).unwrap();
+        // How Rex answers for a session that was destroyed.
+        let cli = rex_script(
+            &dir,
+            "  api) echo 'Error: failed: session session:away not found (status=404 code=session_not_found)' >&2; exit 1 ;;",
+        );
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &cli, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), ["withdraw case-7"]);
+    }
+
+    #[test]
+    fn a_bad_state_file_is_a_start_with_no_memory() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-state-bad");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        for text in [
+            "",
+            r#"{"blocks":{"block:w":{"ca"#,
+            "null",
+            "[]",
+            r#"{"blocks":7}"#,
+            r#"{"blocks":{"block:w":{"case":7}}}"#,
+            r#"{"blocks":{"block:w":null}}"#,
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let (rex, cases) = (Fake::default(), FakeCases::default());
+            blocked_worker(&rex, "docs");
+            restarted(&path, &rex, &cases, |_| {});
+            // And the next watcher has a good one again.
+            restarted(&path, &rex, &cases, |_| {});
+            assert_eq!(
+                *cases.log.borrow(),
+                ["open bert/docs: Allow push?"],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_state_file_that_cannot_be_written_stops_nothing() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-state-unwritable");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        two_blocked_workers(&rex);
+        restarted(&dir.join("missing/state.json"), &rex, &cases, |n| {
+            n.apply(root("block:a", "working"));
+        });
+        assert_eq!(
+            *cases.log.borrow(),
+            [
+                "open bert/a: Allow push?",
+                "open bert/b: Allow push?",
+                "withdraw case-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn each_source_has_a_state_file_beside_the_lock() {
+        let lock = Path::new("/run/x/watch-1.lock");
+        let (a, b) = (away(), Source::parse("bert:session:other").unwrap());
+        assert_eq!(state_path(lock, None), Path::new("/run/x/watch-1.json"));
+        let paths = [None, Some(&a), Some(&b)].map(|s| state_path(lock, s));
+        assert!(paths.iter().all(|p| p.parent() == lock.parent()));
+        assert_ne!(paths[0], paths[1]);
+        assert_ne!(paths[1], paths[2]);
+        assert_ne!(
+            paths[1],
+            state_path(Path::new("/run/x/watch-2.lock"), Some(&a))
+        );
+    }
+
     #[test]
     fn a_block_untagged_since_it_was_read_is_no_longer_a_worker() {
         use crate::rex::fake::Fake;
@@ -2178,68 +2454,212 @@ exit {code}"#,
         let lines: Vec<_> = cases.iter().map(|(l, _)| l.as_str()).collect();
         let lines = serde_json::to_string(&lines).unwrap();
         assert!(!lines.contains("]==]"));
-        let lua = format!(
+        let got = in_world(&format!(
             r#"
-local real, real_print = rex, print
-local handlers, log = {{}}, {{}}
-local function ok() return {{}} end
-rex = setmetatable({{
-  on = function(name, f) handlers[name] = f end,
-  log = function() end,
-  session = {{
-    describe_block = function() return {{ block = {{ placement = "detached", label = "w" }} }} end,
-    view = function()
-      return {{ active_window_id = "w", windows = {{ {{ window_id = "w",
-        layers = {{ {{ kind = "tiled", blocks = {{ {{ block_id = "anchor" }} }} }} }} }} }} }}
-    end,
-    move_block = ok, float_block = ok, detach_block = ok,
-  }},
-}}, {{ __index = real }})
-print = function(s) log[#log + 1] = s end
-{script}
 local out = {{}}
-for _, line in ipairs(rex.json.decode([==[{lines}]==])) do
-  local e = rex.json.decode(line).payload.event
-  local ctx = {{ session_id = "session:test", block_id = e.payload.block_id }}
+for _, line in ipairs(json.decode([==[{lines}]==])) do
+  local e = json.decode(line).payload.event
+  local ctx = {{ session_id = "s1", block_id = e.payload.block_id }}
   local name, ev = e.type, e.payload
   if name == "block_event" then name, ev = "terminal." .. e.payload.name, e.payload.payload end
   local function after(floated)
-    handlers.block_closed(ctx, {{ block_id = ctx.block_id }})
-    if floated then
-      handlers["terminal.program_status_changed"](ctx, {{ id = "", record = {{ state = "blocked" }} }})
-    end
+    fresh()
+    watcher()
+    block(ctx.block_id, "s1", "working")
+    if floated then set(ctx.block_id, "blocked") end
+    if name == "block_closed" then blocks[ctx.block_id] = nil end
     log = {{}}
     if handlers[name] then handlers[name](ctx, ev) end
-    return log[1] or ""
+    return table.concat(log, "|")
   end
   local action = "ignore"
-  if after(false):find("^floated") then action = "float"
-  elseif after(true):find("^sank") then action = "sink" end
+  if after(false):find("floated") then action = "float"
+  elseif after(true):find("sank") then action = "sink" end
   out[#out + 1] = action
 end
-real_print("PARITY " .. rex.json.encode(out))
-"#,
-            script = script(Notify::None),
+"#
+        ));
+        assert_eq!(got.len(), cases.len());
+        for ((line, want), got) in cases.iter().zip(&got) {
+            assert_eq!(got, want, "{line}");
+        }
+    }
+
+    /// Run `body` through `rex do -e` in the pretend Rex of
+    /// testdata/watch-world.lua, where `watcher()` starts the real script,
+    /// notifying with `cases`. Returns the strings it leaves in `out`.
+    fn in_world(body: &str) -> Vec<String> {
+        static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = lock::temp_dir(&format!("watch-world-{n}"));
+        lock::make_dir(&dir).unwrap();
+        let lua = format!(
+            "{}\nlocal function watcher()\n{}\nend\n{body}\nreal_print(\"OUT \" .. json.encode(out))",
+            include_str!("../testdata/watch-world.lua"),
+            script(Notify::Cases)
         );
         let out = crate::rex::Cli::new()
             .command()
             .args(["do", "-e", &lua])
+            .env(STATE_ENV, dir.join("state.json"))
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success(),
-            "{stdout}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let got = stdout
-            .lines()
-            .find_map(|l| l.strip_prefix("PARITY "))
-            .unwrap_or_else(|| panic!("no result in {stdout}"));
-        let got: Vec<String> = serde_json::from_str(got).unwrap();
-        assert_eq!(got.len(), cases.len());
-        for ((line, want), got) in cases.iter().zip(&got) {
-            assert_eq!(got, want, "{line}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        let line = stdout.lines().find_map(|l| l.strip_prefix("OUT "));
+        serde_json::from_str(line.unwrap_or_else(|| panic!("no result in {stdout}{stderr}")))
+            .unwrap()
+    }
+
+    /// Each scenario: a name, what happens, and what the watchers do. Every
+    /// one starts with `fresh()`, and a scan runs at each `tick()`.
+    const RESTARTS: &[(&str, &str, &str)] = &[
+        (
+            "blocked before the watcher starts",
+            r#"block("a", "s1", "blocked", "p"); block("b", "s2", "blocked", "q"); block("c", "s1", "working")
+               start(); set("a", "working"); where("a"); where("b")"#,
+            "floated a: p|floated b: q|open a: p|open b: q|sank a|withdraw case-1|a is detached|b is placed",
+        ),
+        (
+            "still blocked after a restart",
+            r#"block("a", "s1", "working"); start(); set("a", "blocked", "p"); start(); set("a", "working"); where("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "moved on while no watcher ran",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); set("a", "working"); start(); where("a"); start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "closed while no watcher ran",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); close("a"); start(); start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "closed while the watcher runs",
+            r#"block("a", "s1", "blocked", "p"); start(); close("a"); start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "moved to another session, then on",
+            r#"block("a", "s1", "blocked", "p"); start(); transfer("a", "s2"); set("a", "blocked", "p"); set("a", "working"); where("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "moved to another session while no watcher ran",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); transfer("a", "s2"); start(); set("a", "working"); where("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "Rex restarted: the pane is a shell or a resumed program, and stays",
+            r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); start(); kill()
+               run = "run-2"; blocks.a.records = {}; blocks.b.records = { { state = "idle" } }; start()
+               set("b", "working"); where("a"); where("b"); start()"#,
+            "floated a: p|floated b: q|open a: p|open b: q|withdraw case-1|withdraw case-2|a is placed|b is placed",
+        ),
+        (
+            "only what the watcher floated is hidden",
+            r#"block("a", "s1", "blocked", "p"); blocks.a.placement = "placed"; start(); set("a", "working"); where("a")"#,
+            "a is placed",
+        ),
+        (
+            "a float the user hid stays hidden",
+            r#"block("a", "s1", "blocked", "p"); start(); blocks.a.placement = "detached"; start(); where("a")"#,
+            "floated a: p|open a: p|a is detached",
+        ),
+        (
+            "calls that fail skip only their own worker, and are made again",
+            r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); block("c", "s2", "blocked", "r")
+               broken = { ["status a"] = true, ["list s2"] = true }; start(); broken = {}; tick(); tick()"#,
+            "floated b: q|open b: q|log: looking again in 30 s: list s2 broke|floated a: p|floated c: r|open a: p|open c: r",
+        ),
+        (
+            "a saved float whose check fails is kept until it can be checked",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); set("a", "working")
+               broken = { ["target.resolve"] = true }; start(); broken = { ["status a"] = true }; tick(); where("a"); broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: target.resolve broke|log: looking again in 30 s: status a broke|a is placed|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "a case that doesn't open holds up nobody, and is asked for once",
+            r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); broken = { cases = true, ["list s2"] = true }
+               start(); tick(); where("a"); where("b")"#,
+            "floated a: p|floated b: q|open a: p|log: cases open failed: cases broke|open b: q|log: cases open failed: cases broke|log: looking again in 30 s: list s2 broke|log: looking again in 30 s: list s2 broke|a is placed|b is placed",
+        ),
+    ];
+
+    #[test]
+    #[ignore = "needs rex and a running Rex server: cargo test -- --ignored"]
+    fn the_lua_watcher_picks_up_where_the_last_one_left_off() {
+        use std::fmt::Write;
+        let mut body =
+            "local out = {}\nlocal function start() kill(); watcher(); tick() end\n".to_owned();
+        for (_, steps, _) in RESTARTS {
+            // A valid empty file: only the first start would log it missing.
+            let _ = writeln!(
+                body,
+                "fresh() write_state('{{\"run\":\"run-1\",\"blocks\":{{}}}}')\n{steps}\nout[#out + 1] = table.concat(log, '|')"
+            );
+        }
+        for ((name, _, want), got) in RESTARTS.iter().zip(in_world(&body)) {
+            // Each table's blocks come in any order, so its cases do too.
+            assert_eq!(sorted(&got), sorted(want), "{name}");
+        }
+    }
+
+    fn sorted(log: &str) -> Vec<&str> {
+        let mut lines: Vec<_> = log.split('|').collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    #[test]
+    #[ignore = "needs rex and a running Rex server: cargo test -- --ignored"]
+    fn a_bad_lua_state_file_is_a_start_with_no_memory() {
+        // None is a missing file, and the last a path that can't be written.
+        let bad = [
+            r#"os.remove(STATE)"#,
+            r#"write_state("")"#,
+            r#"write_state('{"run":"run-1","blocks":{"a":{"ca')"#,
+            r#"write_state("null")"#,
+            r#"write_state('{"run":"run-1","blocks":7}')"#,
+            r#"os.remove(STATE) assert(os.rename(DIR, DIR .. ".gone"))"#,
+        ];
+        let mut body = r#"
+local out, DIR = {}, STATE:match("^(.*)/")
+local function start() kill(); watcher(); tick() end
+"#
+        .to_owned();
+        for text in bad {
+            body.push_str("fresh() ");
+            body.push_str(text);
+            body.push_str(
+                r#"
+block("a", "s1", "blocked", "p") start() set("a", "working") where("a")
+out[#out + 1] = table.concat(log, "|")
+"#,
+            );
+        }
+        body.push_str("os.rename(DIR .. '.gone', DIR)");
+        for (text, got) in bad.iter().zip(in_world(&body)) {
+            let lines: Vec<_> = got.split('|').collect();
+            assert!(
+                lines[0].starts_with("log: starting with no saved state: "),
+                "{text}: {got}"
+            );
+            let rest: Vec<_> = lines[1..]
+                .iter()
+                .filter(|l| !l.starts_with("log: can't write the state file: "))
+                .copied()
+                .collect();
+            let want = [
+                "floated a: p",
+                "open a: p",
+                "sank a",
+                "withdraw case-1",
+                "a is detached",
+            ];
+            assert_eq!(sorted(&rest.join("|")), sorted(&want.join("|")), "{text}");
         }
     }
 }

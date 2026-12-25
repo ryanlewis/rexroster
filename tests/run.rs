@@ -459,7 +459,13 @@ fn watch_with_cases_and_a_remote_source_runs_rex_do_as_a_child() {
     rig.exit("do", 3);
     let out = rig.run(&["watch"]);
     assert_eq!(out.code, Some(1));
-    assert_eq!(out.stderr, "rexroster: rex do ended: exit status: 3\n");
+    // Before it, the source's follower may say that it has no saved cases.
+    assert!(
+        out.stderr
+            .ends_with("rexroster: rex do ended: exit status: 3\n"),
+        "{}",
+        out.stderr
+    );
     assert!(
         rig.log()
             .contains(&"do  --all REX_SESSION=unset".to_owned()),

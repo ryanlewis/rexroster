@@ -185,12 +185,22 @@ rex do roster_show_worker block=fix-login   # a block id or label
 - When a detached block's own status record turns `blocked` (for example a Claude Code permission prompt), the watcher moves it into its session's active window as a large floating pane.
 - When the record turns to any other state, or goes away, the watcher detaches the block again. A sub-task record going away (a Claude Code subagent finishing, say) changes nothing. If the block closed, there is nothing to do.
 - Blocks that are already in a window are left alone.
+- When the watcher starts, it floats the detached blocks that are blocked already.
 
 It watches every session on the Rex server, including ones created later. Workers on other servers can't float; see [Remote sources](#remote-sources). The work is done by a Lua script built into the binary ([`lua/blocked-float.lua`](lua/blocked-float.lua)). The watcher replaces itself with `rex do -e <script> --all`, so in a process list it shows as `rex do`.
 
 `open` and `spawn` start the watcher in the background, in its own session with no terminal, so closing the shell or the roster does not stop it. Set `watch = false` in the config to turn this off.
 
 Only one watcher runs per user per Rex server. It holds a lock file in `$XDG_RUNTIME_DIR/rexroster/`, or in `rexroster-<uid>/` under the temp directory when `XDG_RUNTIME_DIR` is not set, for as long as it runs. A second watcher finds the lock taken and exits. The lock goes when the process ends, however it ends. rexroster refuses a lock directory that another user owns or can open.
+
+Beside the lock, the watcher keeps a `watch-….json` file of the blocks it floated and the cases it opened, and one more file for each remote source. The next watcher on the same Rex server starts from those files:
+
+- A block that is still blocked stays as it is, with the same case.
+- A block that moved on is put back, and its case is withdrawn.
+- If a block has closed, its case is withdrawn.
+- If the Rex server restarted in between, the watcher withdraws the cases and leaves the panes where they are, as you may be using them by now.
+
+The cases of a remote source wait until a watcher follows that source again. Without a readable file, the watcher starts with no memory of earlier floats: it leaves those panes and cases as they are, and logs a line. If a call to Rex fails while it looks for blocked blocks, it looks again 30 seconds later.
 
 If the config file can't be parsed, `open` and `spawn` print a warning and don't start the watcher, and `rexroster watch` stops with the error.
 
@@ -200,7 +210,7 @@ The watcher runs until the Rex server goes away or the process is killed. It rea
 
 Notifications are optional and off by default. With `notify = "none"` (the default) the watcher only floats and sinks.
 
-With `notify = "cases"`, the watcher also runs a separate `cases` CLI: it opens a "stuck" case with the prompt's message when it floats a worker (`cases open --kind stuck …`), and withdraws the case when the worker sinks (`cases withdraw`). rexroster does not provide `cases`; leave this off unless you have a tool by that name that takes those commands.
+With `notify = "cases"`, the watcher also runs a separate `cases` CLI: it opens a "stuck" case with the prompt's message when it floats a worker (`cases open --kind stuck …`), and withdraws the case when the worker sinks (`cases withdraw`). A worker that is still blocked when the watcher restarts keeps its case. rexroster does not provide `cases`; leave this off unless you have a tool by that name that takes those commands.
 
 ## Options
 

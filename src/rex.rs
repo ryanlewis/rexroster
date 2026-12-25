@@ -73,6 +73,12 @@ pub fn did_nothing(err: &anyhow::Error) -> bool {
     }
 }
 
+/// Whether the call that failed with `err` named a session Rex doesn't have.
+pub fn session_gone(err: &anyhow::Error) -> bool {
+    let failed = err.root_cause().downcast_ref::<Failed>();
+    failed.is_some_and(|f| f.text.contains("code=session_not_found"))
+}
+
 /// One-off requests to the Rex server.
 pub trait Rex {
     /// `rex api call <method> <params>`.
