@@ -197,6 +197,7 @@ mod tests {
         let first = Lock::try_acquire(&path).unwrap().expect("first gets it");
         // A separate open file description, as another process would have.
         assert!(Lock::try_acquire(&path).unwrap().is_none());
+        assert!(!free_within(&path, Duration::from_millis(60)).unwrap());
         drop(first);
         assert!(freed(&path));
     }
