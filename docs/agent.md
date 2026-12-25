@@ -192,7 +192,7 @@ write its final report to `<dir>/<name>#<n>.md`, first line the verdict, and
 not send it as a message: the stop line then carries the verdict, and one
 turn wakes you once. Start it after your first `spawn`; it exits by itself,
 status 0, once you have no workers left. Just before, it asks Rex once more what
-blocks there are, and stays while Rex can't say. A detached block that isn't
+blocks there are, and stays for up to a minute while Rex can't say. A detached block that isn't
 tagged as anyone's worker may be one still starting, so it holds that exit for
 up to 30 s after `events` first saw it. A block whose status Rex fails to
 give may be a worker: it is asked again, after a second and then ever less

@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -32,6 +32,10 @@ use crate::source::{self, Source};
 /// worker's root record goes idle for a moment while its subagents start and
 /// finish, and each of those would otherwise wake the lead.
 const SETTLE: u64 = 10;
+
+/// How long `events` goes on with nothing left that it knows of while a source
+/// can't list its blocks: like a block whose records can't be read.
+const UNLISTED: Duration = Duration::from_secs(60);
 
 /// The file in the reports dir that keeps the tracker's state across
 /// restarts of `rexroster events`.
@@ -499,10 +503,10 @@ impl<'a> Follow<'a> {
         self.tracker.seen.is_empty() && self.feeds.iter().all(|f| f.done(now))
     }
 
-    /// Done, and every source that is up could list its blocks when last
-    /// asked: one that couldn't may have a worker we don't know of.
-    fn surely_done(&self, now: u64) -> bool {
-        self.done(now) && !self.feeds.iter().any(|f| f.live && f.model.blind())
+    /// Whether a source that is up couldn't list its blocks when last asked:
+    /// it may have a worker we don't know of.
+    fn blind(&self) -> bool {
+        self.feeds.iter().any(|f| f.live && f.model.blind())
     }
 
     /// List the blocks of every source that is up, and give the lines.
@@ -604,10 +608,17 @@ pub fn run(
     };
     let lines = follow.start(&mut connect, now())?;
     print(lines, &follow.tracker)?;
+    // Since when nothing is left, and whether every source was listed since.
+    let mut left: Option<(Instant, bool)> = None;
     loop {
-        // Before it ends, take what is queued and list once more: the next
-        // worker may be there already.
-        let ending = follow.surely_done(now());
+        // Before it ends, take what is queued, list once more and take what
+        // came meanwhile: the next worker may be there already.
+        let since = left.unwrap_or((Instant::now(), false));
+        left = follow.done(now()).then_some(since);
+        if left.is_some_and(|(at, _)| at.elapsed() >= UNLISTED) {
+            return Ok(());
+        }
+        let ending = left.is_some() && !follow.blind();
         let wait = if ending { 0 } else { 1 };
         let lines = match rx.recv_timeout(Duration::from_secs(wait)) {
             Ok(message) => match follow.message(message, now()) {
@@ -617,7 +628,7 @@ pub fn run(
                     lines
                 }
                 // Its session went with its last worker.
-                Err(_) if follow.done(now()) => return Ok(()),
+                Err(_) if follow.done(now()) && !follow.feeds[0].model.blind() => return Ok(()),
                 Err(err) => {
                     print(vec![ENDED.to_owned()], &follow.tracker)?;
                     return Err(err);
@@ -628,10 +639,11 @@ pub fn run(
                 anyhow::bail!("the rex event stream ended");
             }
             Err(mpsc::RecvTimeoutError::Timeout) if ending => {
-                let lines = follow.relist(now());
-                if follow.surely_done(now()) {
+                if since.1 {
                     return Ok(());
                 }
+                let lines = follow.relist(now());
+                left = Some((since.0, !follow.blind()));
                 lines
             }
             // A quiet second still lets a held stop settle.
