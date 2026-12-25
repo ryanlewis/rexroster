@@ -1912,7 +1912,8 @@ mod tests {
                 records_by(&rex, 8, true, None);
                 claude_in_front(&rex);
                 dialog(&rex, true);
-                rex.on(TITLE, json!({"title": title, "owner": {"pid": pid}}));
+                let owner = json!({"pid": pid, "name": "2.1.358"});
+                rex.on(TITLE, json!({"title": title, "owner": owner}));
                 let mut f = alone(&rex);
                 f.start(&mut ok, 100).unwrap();
                 let want = Vec::from_iter(stuck.then(|| (130, STUCK.to_owned())));
