@@ -4,6 +4,7 @@
 //! The [`Rex`] trait is the only IO the model and the commands see, so tests
 //! can swap in a fake.
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -243,6 +244,52 @@ fn parse_blocks(v: &Value) -> Option<Vec<BlockInfo>> {
         })
         .collect();
     Some(blocks)
+}
+
+/// Shells Rex may start in a pane, besides `$SHELL`.
+const SHELLS: [&str; 13] = [
+    "ash", "bash", "csh", "dash", "elvish", "fish", "ksh", "mksh", "nu", "pwsh", "sh", "tcsh",
+    "zsh",
+];
+
+pub fn is_shell(name: &str) -> bool {
+    let own = std::env::var_os("SHELL").map(PathBuf::from);
+    SHELLS.contains(&name) || own.is_some_and(|s| s.file_name() == Some(OsStr::new(name)))
+}
+
+/// Whether the program a pane started with is in front, by its `process`
+/// answer.
+pub fn child_in_front(process: &Value) -> bool {
+    process["child"]["pid"] == process["foreground"]["pid"]
+}
+
+/// Whether a pane is at the prompt of its own shell, by its `process` answer.
+/// Rex starts that as a login shell, named `-zsh` say; a script that a block
+/// was made to run is not one.
+pub fn at_prompt(process: &Value) -> bool {
+    let front = &process["foreground"];
+    let is = |key: &str, test: fn(&str) -> bool| front[key].as_str().is_some_and(test);
+    child_in_front(process) && is("name", is_shell) && is("argv0", |a| a.starts_with('-'))
+}
+
+/// Whether nothing of the program `pid` is left in a pane, by its `process`
+/// answer. `pid` is what Rex called the foreground process as the program
+/// set a record: the program itself, or the shell script that runs it. One
+/// that is not known is gone when the pane is at its own prompt.
+pub fn is_gone(process: &Value, pid: Option<u64>) -> bool {
+    if process["child"].is_null() {
+        // A pane kept open after its command ended.
+        return !process["last_exit"].is_null();
+    }
+    let Some(pid) = pid else {
+        return at_prompt(process);
+    };
+    let front = &process["foreground"];
+    let started_by = process["ancestors"].as_array();
+    front["name"].as_str().is_some_and(is_shell)
+        && front["pid"].as_u64().is_some_and(|front| front != pid)
+        && (child_in_front(process)
+            || started_by.is_some_and(|a| a.iter().all(|p| p["pid"] != pid)))
 }
 
 /// The window that holds a block, from a `session.view` snapshot.

@@ -14,6 +14,18 @@ use serde_json::Value;
 use crate::model::Record;
 use crate::rex;
 
+/// Why program-status records were removed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Removal {
+    /// Rex saw that their program had ended, or was suspended.
+    Ended,
+    /// Rex keeps so many for a block, and these were the oldest.
+    Evicted,
+    /// The program cleared them or the terminal was reset, or some reason we
+    /// don't know. It may run on.
+    Cleared,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A block was made, with its label when Rex gives one.
@@ -29,7 +41,11 @@ pub enum Event {
         record: Record,
     },
     /// Program-status records were removed.
-    StatusRemoved { block: String, ids: Vec<String> },
+    StatusRemoved {
+        block: String,
+        ids: Vec<String>,
+        why: Removal,
+    },
     /// Windows, layers or placement changed.
     ViewChanged,
     /// The session was renamed. The event doesn't say by whom.
@@ -81,6 +97,11 @@ fn block_event(block: String, payload: &Value) -> Option<Event> {
     let inner = &payload["payload"];
     // No id is the root record; one that isn't a string names nothing, so
     // an event that needs it is ignored.
+    let why = match inner["reason"].as_str() {
+        Some("foreground" | "child_exited") => Removal::Ended,
+        Some("evicted") => Removal::Evicted,
+        _ => Removal::Cleared,
+    };
     let id = || match &inner["id"] {
         Value::Null => Some(String::new()),
         id => id.as_str().map(str::to_owned),
@@ -95,6 +116,7 @@ fn block_event(block: String, payload: &Value) -> Option<Event> {
             None => Some(Event::StatusRemoved {
                 block,
                 ids: vec![id()?],
+                why,
             }),
         },
         // A removal names its records in `ids`; a null `ids` is the root.
@@ -110,7 +132,7 @@ fn block_event(block: String, payload: &Value) -> Option<Event> {
                     .collect(),
                 None => vec![id()?],
             };
-            Some(Event::StatusRemoved { block, ids })
+            Some(Event::StatusRemoved { block, ids, why })
         }
         _ => None,
     }
@@ -440,6 +462,7 @@ mod tests {
             Some(Event::StatusRemoved {
                 block: "b".into(),
                 ids: ids.iter().map(|&i| i.to_owned()).collect(),
+                why: Removal::Cleared,
             })
         };
         for name in ["program_status_removed", "program_status_cleared"] {
@@ -473,7 +496,8 @@ mod tests {
             parse(line),
             Some(Event::StatusRemoved {
                 block: "b".into(),
-                ids: vec!["meta".into()]
+                ids: vec!["meta".into()],
+                why: Removal::Cleared,
             })
         );
     }
@@ -486,7 +510,8 @@ mod tests {
             parse(line),
             Some(Event::StatusRemoved {
                 block: "b".into(),
-                ids: vec!["a3467379b2f7b231a".into()]
+                ids: vec!["a3467379b2f7b231a".into()],
+                why: Removal::Cleared,
             })
         );
     }

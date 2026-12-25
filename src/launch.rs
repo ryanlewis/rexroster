@@ -1,8 +1,8 @@
 //! `rexroster open` and `rexroster spawn`.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::hash::{BuildHasher, RandomState};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::lock::Lock;
 use crate::pin;
-use crate::rex::{self, BlockInfo, Rex, SHELL_FLAVOR};
+use crate::rex::{self, BlockInfo, Rex, SHELL_FLAVOR, is_shell};
 use crate::size;
 
 /// Where the roster opens when the lead isn't a tiled pane: top right of the
@@ -28,12 +28,6 @@ const PLAIN_LABEL: &str = "shell";
 
 /// What macOS starts every terminal's program under.
 const LOGIN: &str = "login";
-
-/// Shells Rex may start in a pane it brings back, besides `$SHELL`.
-const SHELLS: [&str; 13] = [
-    "ash", "bash", "csh", "dash", "elvish", "fish", "ksh", "mksh", "nu", "pwsh", "sh", "tcsh",
-    "zsh",
-];
 
 /// The roster's block label: `roster-` and the last 6 characters of the lead's id.
 pub fn roster_label(lead: &str) -> String {
@@ -81,13 +75,8 @@ fn is_dead(rex: &dyn Rex, session: &str, block: &str, exe: &Path) -> bool {
     // `open` or `spawn` run from the pane is in front of its shell.
     let us = front["pid"] == std::process::id();
     // At its prompt the pane's own shell is in front; another may be a script.
-    let script = is_shell(top) && is_shell(name) && child["pid"] != front["pid"];
+    let script = is_shell(top) && is_shell(name) && !rex::child_in_front(&process);
     (top == LOGIN || is_shell(top)) && name != LOGIN && !script && (us || !roster)
-}
-
-fn is_shell(name: &str) -> bool {
-    let own = std::env::var_os("SHELL").map(PathBuf::from);
-    SHELLS.contains(&name) || own.is_some_and(|s| s.file_name() == Some(OsStr::new(name)))
 }
 
 /// What a session's listing says about the lead's roster. Read once, with
