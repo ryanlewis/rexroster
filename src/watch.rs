@@ -2657,7 +2657,7 @@ end
             r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); start(); kill()
                run = "run-2"; blocks.a.records = {}; blocks.b.records = { { state = "idle" } }; start()
                set("b", "working"); where("a"); where("b"); start()"#,
-            "floated a: p|floated b: q|open a: p|open b: q|in the background:|withdraw case-1|in the background:|withdraw case-2|a is placed|b is placed",
+            "floated a: p|floated b: q|open a: p|open b: q|withdraw case-1|waited|withdraw case-2|waited|a is placed|b is placed",
         ),
         (
             "only what the watcher floated is hidden",
@@ -2734,7 +2734,7 @@ end
             r#"block("a", "s1", "blocked", "p"); start(); kill(); run = "run-2"; block("b", "s1", "blocked", "q")
                broken = { ["server.status"] = true }; start(); set("a", "working"); where("a"); blocks.a.placement = "detached"; set("a", "blocked", "r")
                broken = {}; tick(); start()"#,
-            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|floated b: q|open b: q|a is placed|in the background:|withdraw case-1|floated a: r|open a: r",
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|floated b: q|open b: q|a is placed|withdraw case-1|waited|floated a: r|open a: r",
         ),
         (
             "nor does it float again what the user hid",

@@ -44,9 +44,10 @@ rex = {
   on = function(name, f) handlers[name] = f end,
   after = function(_, f) timers[#timers + 1] = f end,
   exec = setmetatable({ start = function(argv, opts)
-    -- Rex ends what a timer started when the timer returns.
-    note(opts.detach and "in the background:" or "ended at once:")
-    return run_cases(argv)
+    -- Detached, it would keep the watcher's lock after the watcher.
+    if opts.detach then note("detached") end
+    run_cases(argv)
+    return { wait = function() note("waited") end }
   end }, { __call = function(_, argv) return run_cases(argv) end }),
   call = function(method, a)
     if method == "server.status" then return reply(method, { instance_id = run }) end

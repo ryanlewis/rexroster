@@ -41,6 +41,9 @@ local floated = {}
 -- the server. No event moves them before that.
 local waiting = {}
 
+-- The `cases withdraw` calls that `take_over` started.
+local withdrawing = {}
+
 -- A failed call says nothing about its block, so nothing is done on the
 -- strength of one: the scan looks again later.
 local scan
@@ -273,8 +276,10 @@ local function take_over()
     if saved_run == RUN then
       floated[id] = f
     elseif f.case then
-      -- Not waited for, so a slow `cases` doesn't hold up the scan.
-      rex.exec.start({ "cases", "withdraw", f.case, "--reason", "No longer blocked" }, { timeout = 10, detach = true })
+      -- The scan waits for it at its end, so a slow `cases` holds up no float.
+      -- Not detached: it would outlive the watcher, and keep its lock.
+      local argv = { "cases", "withdraw", f.case, "--reason", "No longer blocked" }
+      withdrawing[#withdrawing + 1] = rex.exec.start(argv, { timeout = 10 })
     end
   end
   waiting = {}
@@ -331,6 +336,8 @@ function scan()
   for _, f in pairs(floated) do
     if not f.check then open_missing_case(f) end
   end
+  for _, call in ipairs(withdrawing) do call:wait() end
+  withdrawing = {}
 end
 
 -- A timer runs only once Rex sends this script its events, and those that come
