@@ -182,7 +182,7 @@ rexroster events "$REX_BLOCK" --reports <dir>
 | `<name> done: <first line> (<path>)` | it stopped, and wrote that report this turn |
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
-| `<name> blocked: no status yet, read its screen` | Claude Code has waited in a startup dialog for 30 s or more and sent no status for it, such as "New MCP server found in this project". Answer it, then read the screen again, as another may follow. `ready` comes once it is at its prompt |
+| `<name> blocked: no status yet, read its screen` | Claude Code has waited in a startup dialog for 30 s or more and sent no status for it, such as "New MCP server found in this project". Read the screen first: the line can come a few seconds after you answered. Answer it, then read the screen again, as another may follow. `ready` comes once it is at its prompt |
 | `<name> error: <msg>` | Claude Code reported an error, or the worker's command couldn't be started (`running <command>: …`) |
 | `<name> exited` | its program exited, or was suspended with Ctrl-Z; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported, unless a suspended program goes on while `events` still runs. If it was your only worker, `events` ends 10 s after this line, and nobody reports it after `fg` |
 | `<name> closed` | its block closed. It can follow `exited` by up to 10 s. After a restart of `events` it can also mean that the block, though open, has no status left: the program ended meanwhile, or Rex restarted (see [Traps](#traps)) |
@@ -218,7 +218,8 @@ restarted with the same `--reports`. As the worker may run on, `<name> exited`
 comes at least 10 s late then, once Rex shows that its program is gone (asked
 every 10 s for a minute, then every 30 s). If its block closes first, both
 lines come at once. A worker that quits before it ever sent a status also gets
-`exited` that way, 10 to 30 s after it quits. No `exited` comes for a worker started as
+`exited` that way, 10 to 30 s after it quits, or later with many silent workers
+or a slow Rex server. No `exited` comes for a worker started as
 `bash -c '(<worker>); exec bash'`: Rex shows the same process before and after,
 so close its block yourself.
 
@@ -226,12 +227,13 @@ The `no status yet` line is only for Claude Code, started as `claude`: a shell,
 a build or a script under `tag` never gets it, nor does a worker that runs
 inside a shell script or a Claude Code that npm installed, which runs as a
 script. A dialog is known by the keys on its last lines, such as "enter to
-confirm", so one that names other keys gets no line. The line comes once per
-dialog, unless one follows another so fast that `events` sees no gap: it looks
-every 10 s for the first minute, every 30 s until ten minutes are over, and then
-every 2 minutes. If a worker that got the line is started again in the same
-terminal while `events` is down, and waits in a dialog again, an `events`
-restarted with the same `--reports` takes it for the same wait: no line comes.
+confirm", so one that names other keys gets no line. Nor does any if Rex takes
+three seconds or more to answer. The line comes once per dialog, unless one
+follows another so fast that `events` sees no gap: it looks every 10 s for the
+first minute, every 30 s until ten minutes are over, and then every 2 minutes.
+If a worker that got the line is started again in the same terminal while
+`events` is down, and waits in a dialog again, an `events` restarted with the
+same `--reports` takes it for the same wait: no line comes.
 
 An `events` or roster started fresh after the prompt was answered can't tell
 and leaves the worker out, so start `events` before you answer it. If someone

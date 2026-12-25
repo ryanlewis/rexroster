@@ -55,9 +55,9 @@ const STUCK_SECS: u64 = 20;
 /// How long after the start of that look another one makes sure, no sooner and
 /// no later. Once a dialog is answered, there is a moment in which it still
 /// seems to be there: its text is, and Claude Code takes pastes again but hasn't
-/// set its title yet (0.4 s, slowed to 1% of a CPU). Before that moment it
-/// loads, for 2.4 s or more at that speed, so a look this long before finds no
-/// dialog. At full speed it can load in less, but the moment is shorter, too.
+/// set its title yet. Before that it loads, and takes none. Slowed to 1% of a
+/// CPU, it nearly always loads for longer than this, so that a look this long
+/// before finds no dialog. Where it loads faster, that is no proof.
 const SURE_SECS: u64 = 2;
 /// How long a worker without a status is looked at for a dialog each time Rex
 /// is asked about it. After that it is once every [`LOOK_RARE_SECS`].

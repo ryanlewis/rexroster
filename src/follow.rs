@@ -33,6 +33,11 @@ use crate::source::{self, Source};
 /// finish, and each of those would otherwise wake the lead.
 const SETTLE: u64 = 10;
 
+/// How long `events` waits for a message before it does what is due. That is
+/// due in whole seconds, and the look that makes sure of a dialog in just one:
+/// with a wait of a second, a slow call before it made it miss that.
+const TICK: Duration = Duration::from_millis(250);
+
 /// What a line says of a worker that waits in a dialog it set no status for.
 const NO_STATUS: &str = "no status yet, read its screen";
 
@@ -621,7 +626,7 @@ pub fn run(
         if follow.done(now()) {
             return Ok(());
         }
-        let lines = match rx.recv_timeout(Duration::from_secs(1)) {
+        let lines = match rx.recv_timeout(TICK) {
             Ok(message) => match follow.message(message, now()) {
                 // What is due gets done even while events keep coming.
                 Ok(mut lines) => {
@@ -637,7 +642,7 @@ pub fn run(
                 print(vec![ENDED.to_owned()], &follow.tracker)?;
                 anyhow::bail!("the rex event stream ended");
             }
-            // A quiet second still lets a held stop settle.
+            // A quiet moment still lets a held stop settle.
             Err(mpsc::RecvTimeoutError::Timeout) => follow.tick(&mut connect, now()),
         };
         print(lines, &follow.tracker)?;
