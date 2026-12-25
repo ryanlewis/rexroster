@@ -488,7 +488,7 @@ fn a_second_watcher_withdraws_the_case_the_first_one_opened() {
     let script = |name: &str, text: &str| std::fs::write(rig.root.join(name), text).unwrap();
     script("fake/events.sh", "exec sleep 30");
     // Written by `sh`, so no fork in another test holds it open for writing.
-    let cases = r#"printf '#!/bin/sh\necho "$1 $2" >> "$FAKE_REX/cases"\necho %s\n' "'{\"id\":\"case-1\"}'" > cases && chmod 755 cases"#;
+    let cases = r#"printf '#!/bin/sh\necho "$1 $2" >> "$FAKE_REX/cases"\ncat "$FAKE_REX/id"\n' > cases && chmod 755 cases"#;
     assert!(
         run(Command::new("sh")
             .args(["-c", cases])
@@ -506,12 +506,22 @@ fn a_second_watcher_withdraws_the_case_the_first_one_opened() {
         script("fake/do.sh", &wait);
         let out = run(rig.cmd(&["watch"]).env("PATH", &path));
         assert_eq!(out.code, Some(0), "{}", out.stderr);
-        std::fs::read_to_string(rig.root.join("fake/cases")).unwrap_or_default()
+        let cases = std::fs::read_to_string(rig.root.join("fake/cases")).unwrap_or_default();
+        (
+            cases,
+            out.stderr
+                .contains("a case opened earlier for bert/w may still be open"),
+        )
     };
+    let did = |cases: &str, warned| (cases.to_owned(), warned);
     state("blocked");
-    assert_eq!(watch("grep -qs case-1"), "open --json\n");
+    // `cases` gives no id, so the next watcher can't tell whether one opened.
+    script("fake/id", "");
+    assert_eq!(watch("grep -qs asking"), did("open --json\n", false));
+    script("fake/id", r#"{"id":"case-1"}"#);
+    assert_eq!(watch("grep -qs case-1"), did("open --json\n", true));
     state("working");
-    assert_eq!(watch("! grep -qs case-1"), "withdraw case-1\n");
+    assert_eq!(watch("! grep -qs case-1"), did("withdraw case-1\n", false));
 }
 
 // --- open ------------------------------------------------------------------

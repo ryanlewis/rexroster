@@ -147,7 +147,8 @@ where
 }
 
 /// The cases in the state file at `path`, by block. An entry without a case
-/// id is skipped.
+/// id is skipped, with a warning if one was being opened: the last watcher
+/// may have ended before it learnt the id.
 fn saved_cases(path: &Path) -> Result<Vec<(String, String)>> {
     let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let state: Value =
@@ -157,7 +158,13 @@ fn saved_cases(path: &Path) -> Result<Vec<(String, String)>> {
         .with_context(|| format!("{} has no blocks", path.display()))?;
     Ok(blocks
         .iter()
-        .filter_map(|(id, b)| Some((id.clone(), b["case"].as_str()?.to_owned())))
+        .filter_map(|(id, b)| {
+            let case = b["case"].as_str();
+            if let (None, Some(name)) = (case, b["asking"].as_str()) {
+                eprintln!("rexroster: a case opened earlier for {name} may still be open");
+            }
+            Some((id.clone(), case?.to_owned()))
+        })
         .collect())
 }
 
@@ -420,6 +427,8 @@ struct Watched {
     root: Option<Record>,
     /// The case opened while it is blocked.
     case: Option<String>,
+    /// The name a case was asked for with, until `cases` gives its id.
+    asking: Option<String>,
     /// Whether its records have been read since it was listed.
     read: bool,
     /// When a block whose read failed may be read again.
@@ -514,8 +523,11 @@ impl<'a> Notifier<'a> {
             .blocks
             .iter()
             .filter_map(|(id, w)| {
-                let case = w.case.as_ref()?;
-                let saved = json!({ "session": self.source.session, "case": case });
+                let (key, value) = match &w.case {
+                    Some(case) => ("case", case),
+                    None => ("asking", w.asking.as_ref()?),
+                };
+                let saved = json!({ "session": self.source.session, key: value });
                 Some((id.clone(), saved))
             })
             .collect();
@@ -735,6 +747,10 @@ impl<'a> Notifier<'a> {
         let Some(w) = self.blocks.get_mut(block) else {
             return;
         };
+        // Unread, its records say nothing about the case it has.
+        if w.case.is_some() && !w.read {
+            return;
+        }
         let blocked = w.worker && w.root.as_ref().is_some_and(|r| r.state == "blocked");
         match (&w.case, blocked) {
             (None, true) => {
@@ -744,9 +760,19 @@ impl<'a> Notifier<'a> {
                     Some(None) => return,
                     busy => busy.flatten(),
                 };
-                let msg = w.root.as_ref().and_then(|r| r.msg.as_deref());
+                let msg = w.root.as_ref().and_then(|r| r.msg.clone());
+                let worker = crate::source::qualify(&name, &w.label);
+                w.asking = Some(worker.clone());
+                self.save();
                 // A case that didn't open is tried again on the next change.
-                w.case = cases.open(&crate::source::qualify(&name, &w.label), msg);
+                let case = cases.open(&worker, msg.as_deref());
+                let Some(w) = self.blocks.get_mut(block) else {
+                    return;
+                };
+                w.case = case;
+                if w.case.is_some() {
+                    w.asking = None;
+                }
                 // Stopped while it opened: take it back before letting go.
                 if streams.is_some_and(Streams::stopping)
                     && let Some(case) = w.case.take()
@@ -867,7 +893,7 @@ mod tests {
         assert!(script(Notify::Cases).starts_with("NOTIFY = \"cases\"\n"));
         // The script reads the global and only calls cases when told to.
         assert!(SCRIPT.contains("local NOTIFY = NOTIFY or \"none\""));
-        assert!(SCRIPT.contains("if NOTIFY ~= \"cases\" then return nil end"));
+        assert!(SCRIPT.contains("if NOTIFY ~= \"cases\" then return end"));
         assert_eq!(args(Notify::None)[..2], ["do", "-e"]);
         assert_eq!(args(Notify::None)[3], "--all");
     }
@@ -2152,6 +2178,81 @@ exit {code}"#,
     }
 
     #[test]
+    fn a_saved_case_waits_until_its_worker_can_be_read() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-state-unread");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        restarted(&path, &rex, &cases, |_| {});
+        rex.fail("block:w program_status");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        // Unread, it isn't known for a worker: no event settles its case.
+        n.apply(root("block:w", "blocked"));
+        n.apply(sub("block:w"));
+        n.apply(Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: vec!["sub".into()],
+        });
+        rex.heal();
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+        n.apply(root("block:w", "working"));
+        assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
+    }
+
+    /// [`Cases`] that keeps what the state file held while a case opened.
+    struct SeesState<'a>(&'a Path, std::cell::RefCell<Vec<Value>>);
+
+    impl Cases for SeesState<'_> {
+        fn open(&self, _: &str, _: Option<&str>) -> Option<String> {
+            let text = std::fs::read(self.0).unwrap();
+            self.1
+                .borrow_mut()
+                .push(serde_json::from_slice(&text).unwrap());
+            (self.1.borrow().len() > 1).then(|| "case-2".into())
+        }
+
+        fn withdraw(&self, _: &str) {}
+    }
+
+    #[test]
+    fn a_case_being_opened_is_marked_until_it_has_an_id() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        let dir = lock::temp_dir("watch-state-asking");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let saved = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+        let (rex, cases) = (Fake::default(), SeesState(&path, Default::default()));
+        blocked_worker(&rex, "docs");
+        let asking =
+            json!({"blocks": {"block:w": {"session": "session:away", "asking": "bert/docs"}}});
+        // The first open gives no id, so the mark stays; the second does.
+        for want in [
+            &asking,
+            &json!({"blocks": {"block:w": {"session": "session:away", "case": "case-2"}}}),
+        ] {
+            let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+            n.refresh(true).unwrap();
+            assert_eq!(cases.1.borrow().last(), Some(&asking));
+            assert_eq!(&saved(), want);
+        }
+        // Withdrawn, it leaves no mark.
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(root("block:w", "working"));
+        assert_eq!(saved(), json!({"blocks": {}}));
+        // Nor does one opened and withdrawn by the same watcher.
+        n.apply(root("block:w", "blocked"));
+        n.apply(root("block:w", "working"));
+        assert_eq!(saved(), json!({"blocks": {}}));
+    }
+
+    #[test]
     fn a_case_is_forgotten_when_its_worker_closes() {
         use crate::rex::fake::Fake;
         let dir = lock::temp_dir("watch-state-closes");
@@ -2556,7 +2657,7 @@ end
             r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); start(); kill()
                run = "run-2"; blocks.a.records = {}; blocks.b.records = { { state = "idle" } }; start()
                set("b", "working"); where("a"); where("b"); start()"#,
-            "floated a: p|floated b: q|open a: p|open b: q|withdraw case-1|withdraw case-2|a is placed|b is placed",
+            "floated a: p|floated b: q|open a: p|open b: q|in the background:|withdraw case-1|in the background:|withdraw case-2|a is placed|b is placed",
         ),
         (
             "only what the watcher floated is hidden",
@@ -2572,7 +2673,78 @@ end
             "calls that fail skip only their own worker, and are made again",
             r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); block("c", "s2", "blocked", "r")
                broken = { ["status a"] = true, ["list s2"] = true }; start(); broken = {}; tick(); tick()"#,
-            "floated b: q|open b: q|log: looking again in 30 s: list s2 broke|floated a: p|floated c: r|open a: p|open c: r",
+            "floated b: q|open b: q|log: looking again in 30 s: status a broke|floated a: p|floated c: r|open a: p|open c: r",
+        ),
+        (
+            "a float that fails at describe a is tried again",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["describe a"] = true }; start(); broken = {}; tick(); tick()"#,
+            "log: looking again in 30 s: describe a broke|floated a: p|open a: p",
+        ),
+        (
+            "a float that fails at view is tried again",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["view"] = true }; start(); broken = {}; tick(); tick()"#,
+            "log: looking again in 30 s: view broke|floated a: p|open a: p",
+        ),
+        (
+            "a float that fails at move a is tried again",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["move a"] = true }; start(); broken = {}; tick(); tick()"#,
+            "log: looking again in 30 s: move a broke|floated a: p|open a: p",
+        ),
+        (
+            "a prompt that comes while Rex fails is floated later",
+            r#"block("a", "s1", "working"); start(); broken = { view = true }; set("a", "blocked", "p"); broken = {}; tick()"#,
+            "log: looking again in 30 s: view broke|floated a: p|open a: p",
+        ),
+        (
+            "a move whose reply is lost is still the watcher's",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["reply to move a"] = true }; start(); broken = {}; set("a", "working"); where("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "a worker that can't be hidden is hidden later",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["detach a"] = true }; set("a", "working"); where("a")
+               broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: detach a broke|a is placed|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "a worker that can't be hidden and blocks again keeps its case",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["detach a"] = true }; set("a", "working")
+               broken = {}; set("a", "blocked", "q"); tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: detach a broke|a is placed",
+        ),
+        (
+            "moved to another session while Rex can't say where to",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["target.resolve"] = true }; transfer("a", "s2")
+               broken = {}; tick(); set("a", "working"); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: target.resolve broke|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "closed while Rex can't say so",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["target.resolve"] = true }; close("a"); broken = {}; tick()"#,
+            "floated a: p|open a: p|log: looking again in 30 s: target.resolve broke|sank a|withdraw case-1",
+        ),
+        (
+            "a start that can't tell whether Rex restarted keeps what is saved",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["server.status"] = true }; start(); start()
+               broken = {}; tick(); set("a", "working"); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|log: looking again in 30 s: server.status broke|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "nor does it hide a pane, or hold up another worker",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); run = "run-2"; block("b", "s1", "blocked", "q")
+               broken = { ["server.status"] = true }; start(); set("a", "working"); where("a"); blocks.a.placement = "detached"; set("a", "blocked", "r")
+               broken = {}; tick(); start()"#,
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|floated b: q|open b: q|a is placed|in the background:|withdraw case-1|floated a: r|open a: r",
+        ),
+        (
+            "killed while a case opens",
+            r#"block("a", "s1", "blocked", "p"); broken = { killed = true }; pcall(start); broken = {}; start(); start()"#,
+            "floated a: p|open a: p|log: a case opened earlier for a may still be open|open a: p",
+        ),
+        (
+            "a full disk keeps the last good state file",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { close = true }; set("a", "working"); broken = {}; start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|log: can't write the state file: disk full|sank a|withdraw case-1",
         ),
         (
             "a worker that can't be read is read again",
@@ -2583,7 +2755,7 @@ end
             "a saved float without a case gets one once it is checked",
             r#"block("a", "s1", "blocked", "p"); broken = { cases = true }; start()
                broken = { ["target.resolve"] = true }; start(); broken = {}; tick(); set("a", "working")"#,
-            "floated a: p|open a: p|log: cases open failed: cases broke|log: looking again in 30 s: target.resolve broke|open a: p|sank a|withdraw case-1",
+            "floated a: p|open a: p|log: cases open failed: cases broke|log: a case opened earlier for a may still be open|log: looking again in 30 s: target.resolve broke|open a: p|sank a|withdraw case-1",
         ),
         (
             "a saved float whose check fails is kept until it can be checked",

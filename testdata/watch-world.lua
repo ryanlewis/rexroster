@@ -23,9 +23,18 @@ local function run_cases(argv)
   if argv[2] == "withdraw" then return note("withdraw " .. argv[3]) end
   -- cases open --json --kind K --urgency U --title T --body B --worker W …
   note("open " .. argv[13] .. ": " .. argv[11])
+  if broken.killed then error("the watcher is killed here") end
   if broken.cases then return { ok = false, stderr = "cases broke" } end
   cases = cases + 1
   return { ok = true, stdout = '{"id":"case-' .. cases .. '"}' }
+end
+
+-- A file whose last bytes don't fit on the disk, seen only when it closes.
+local real_open = io.open
+io.open = function(path, mode)
+  local f, err = real_open(path, mode)
+  if not (f and mode == "w" and broken.close) then return f, err end
+  return { write = function() return true end, close = function() f:close() return nil, "disk full" end }
 end
 
 print = note
@@ -34,7 +43,11 @@ rex = {
   log = function(_, s) note("log: " .. s) end,
   on = function(name, f) handlers[name] = f end,
   after = function(_, f) timers[#timers + 1] = f end,
-  exec = setmetatable({ start = run_cases }, { __call = function(_, argv) return run_cases(argv) end }),
+  exec = setmetatable({ start = function(argv, opts)
+    -- Rex ends what a timer started when the timer returns.
+    note(opts.detach and "in the background:" or "ended at once:")
+    return run_cases(argv)
+  end }, { __call = function(_, argv) return run_cases(argv) end }),
   call = function(method, a)
     if method == "server.status" then return reply(method, { instance_id = run }) end
     if method == "session.list" then
@@ -63,17 +76,23 @@ rex = {
     end,
     describe_block = function(a)
       local b, err = in_session(a)
-      return b and { block = { placement = b.placement, label = a.block_id } }, err
+      if not b then return nil, err end
+      return reply("describe " .. a.block_id, { block = { placement = b.placement, label = a.block_id } })
     end,
     view = function()
-      return { active_window_id = "w", windows = { { window_id = "w",
-        layers = { { kind = "tiled", blocks = { { block_id = "anchor" } } } } } } }
+      return reply("view", { active_window_id = "w", windows = { { window_id = "w",
+        layers = { { kind = "tiled", blocks = { { block_id = "anchor" } } } } } } })
     end,
-    move_block = function(a) in_session(a).placement = "placed" return {} end,
+    move_block = function(a)
+      if broken["move " .. a.block_id] then return nil, "move " .. a.block_id .. " broke" end
+      in_session(a).placement = "placed"
+      return reply("reply to move " .. a.block_id, {})
+    end,
     float_block = function() return {} end,
     detach_block = function(a)
       local b, err = in_session(a)
       if not b then return nil, err end
+      if broken["detach " .. a.block_id] then return nil, "detach " .. a.block_id .. " broke" end
       b.placement = "detached"
       return {}
     end,
