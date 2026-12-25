@@ -1022,11 +1022,11 @@ mod tests {
         // Nothing new while no watcher ran, but the second record.
         let mut t = restart(&t, &dir);
         assert!(
-            t.diff(&[row_at("a", "done", 205)], 300, Some(&dir))
+            t.diff(&[row_at("a", "done", 203 + SETTLE)], 300, Some(&dir))
                 .is_empty()
         );
         assert!(
-            t.diff(&[row_at("a", "done", 205)], 400, Some(&dir))
+            t.diff(&[row_at("a", "done", 203 + SETTLE)], 400, Some(&dir))
                 .is_empty()
         );
         // A turn without a report of its own.
@@ -1114,7 +1114,7 @@ mod tests {
     fn a_turn_starts_when_the_last_one_stopped_however_late_that_is_seen() {
         let dir = reports_dir("late-turn");
         let path = dir.join("w-a#1.md");
-        write_report(&path, "w-a#1 succeeded\n", 205);
+        write_report(&path, "w-a#1 succeeded\n", 207);
         let line = format!("w-a done: w-a#1 succeeded ({})", path.display());
         // First seen in the middle of it, or read 20 s behind.
         for first in [("working", 206), ("idle", 201)] {
@@ -1131,6 +1131,22 @@ mod tests {
             let lines = t.diff(&[row_at("a", "done", 302)], 312, Some(&dir));
             assert_eq!(lines, ["w-a done: no report"], "{first:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_after_an_error_is_a_new_turn() {
+        let dir = reports_dir("after-error");
+        write_report(&dir.join("w-a#1.md"), "w-a#1 failed\n", 205);
+        let mut t = Tracker::default();
+        t.diff(&[row_at("a", "working", 200)], 200, Some(&dir));
+        t.diff(&[row_at("a", "error", 206)], 206, Some(&dir));
+        t.diff(&[row_at("a", "working", 220)], 220, Some(&dir));
+        t.diff(&[row_at("a", "done", 230)], 230, Some(&dir));
+        assert_eq!(
+            t.diff(&[row_at("a", "done", 230)], 240, Some(&dir)),
+            ["w-a done: no report"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2459,17 +2475,20 @@ mod tests {
 
         #[test]
         fn a_run_that_starts_right_after_a_clear_is_a_new_turn() {
-            let dir = reports_dir("clear-turn");
-            write_report(&dir.join("fix#1.md"), "fix#1 succeeded\n", 105);
-            let rex = server("block:a", "fix");
-            let mut f = alone(&rex);
-            f.reports = Some(dir.clone());
-            f.start(&mut ok, 100).unwrap();
-            f.message(removed(ALL, "clear"), 110).unwrap();
-            f.message(root("working", None), 111).unwrap();
-            f.message(root("done", None), 112).unwrap();
-            assert_eq!(f.tick(&mut ok, 122), ["fix done: no report"]);
-            let _ = std::fs::remove_dir_all(&dir);
+            // Also if its first record seen is its stop.
+            for first in ["working", "done"] {
+                let dir = reports_dir("clear-turn");
+                write_report(&dir.join("fix#1.md"), "fix#1 succeeded\n", 105);
+                let rex = server("block:a", "fix");
+                let mut f = alone(&rex);
+                f.reports = Some(dir.clone());
+                f.start(&mut ok, 100).unwrap();
+                f.message(removed(ALL, "clear"), 110).unwrap();
+                f.message(root(first, None), 111).unwrap();
+                f.message(root("done", None), 112).unwrap();
+                assert_eq!(f.tick(&mut ok, 122), ["fix done: no report"], "{first}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
 
         #[test]
