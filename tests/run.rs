@@ -424,26 +424,51 @@ fn autostart(rig: &Rig) -> Vec<String> {
 }
 
 #[test]
-fn only_a_command_that_ends_may_start_a_rex_server() {
+fn only_what_a_person_runs_may_start_a_rex_server() {
+    let all = |calls: &[&str], told: &str| -> Vec<String> {
+        calls.iter().map(|call| format!("{call} {told}")).collect()
+    };
+    let without_session = |rig: &Rig, args: &[&str]| {
+        rig.reply(
+            "target.resolve",
+            &json!({"results": [{"status": "resolved", "target": {"session_id": SESSION}}]}),
+        );
+        run(rig
+            .cmd(args)
+            .env_remove("REX_SESSION")
+            .env("REX_BLOCK", "block:r"))
+    };
     // The roster's calls as it starts, fails and leaves.
     let rig = Rig::new("autostart-roster");
     std::fs::write(rig.root.join("fake/session.list_blocks.fail"), "gone").unwrap();
-    let out = run(rig.cmd(&["--lead", LEAD]).env("REX_BLOCK", "block:r"));
+    let out = without_session(&rig, &["--lead", LEAD]);
     assert_eq!(out.code, Some(1), "{}", out.stderr);
-    let calls = ["events", "session.list_blocks", "session.set_block_label"];
-    assert_eq!(autostart(&rig), calls.map(|c| format!("{c} false")));
+    let calls = [
+        "events",
+        "session.list_blocks",
+        "session.set_block_label",
+        "target.resolve",
+    ];
+    assert_eq!(autostart(&rig), all(&calls, "false"));
 
     let rig = Rig::new("autostart-events");
     rig.reply("session.list_blocks", &json!({ "blocks": [] }));
-    rig.run(&["events", LEAD, "--source", "bert:session:1"]);
-    let calls = ["events", "session.list_blocks"];
-    assert_eq!(autostart(&rig), calls.map(|c| format!("{c} false")));
+    without_session(&rig, &["events", LEAD, "--source", "bert:session:1"]);
+    let calls = ["events", "session.list_blocks", "target.resolve"];
+    assert_eq!(autostart(&rig), all(&calls, "false"));
 
     let rig = Rig::new("autostart-open");
+    rig.config("");
     rig.roster_open();
-    rig.run(&["open", LEAD]);
-    let calls = ["block", "session.list_blocks"];
-    assert_eq!(autostart(&rig), calls.map(|c| format!("{c} unset")));
+    without_session(&rig, &["open", LEAD]);
+    rig.wait_for_the_watcher();
+    let mut want = all(&["block", "session.list_blocks", "target.resolve"], "unset");
+    want.insert(1, "do false".into());
+    assert_eq!(autostart(&rig), want);
+
+    let rig = Rig::new("autostart-watch");
+    rig.run(&["watch"]);
+    assert_eq!(autostart(&rig), ["do unset"]);
 }
 
 // --- watch -----------------------------------------------------------------

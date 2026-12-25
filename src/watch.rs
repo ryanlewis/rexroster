@@ -1207,6 +1207,8 @@ pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<bool> {
     // From /, so it doesn't hold on to a directory the caller later removes.
     cmd.arg("watch")
         .args(args)
+        // A server ran a moment ago. If it was stopped since, it stays so.
+        .env(rex::NO_AUTOSTART.0, rex::NO_AUTOSTART.1)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

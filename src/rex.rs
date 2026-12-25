@@ -94,6 +94,10 @@ pub trait Rex {
     }
 }
 
+/// What keeps `rex` from starting a server when none runs. Not the flag, as a
+/// `rex` that doesn't know that one would fail.
+pub const NO_AUTOSTART: (&str, &str) = ("REX_AUTOSTART", "false");
+
 /// The real `rex` CLI, on the default Rex server or, with a server, on that
 /// one: every command then starts `rex -S <server>`.
 pub struct Cli {
@@ -134,7 +138,9 @@ impl Cli {
     }
 
     /// The same CLI for a process that keeps running. It must not bring back a
-    /// server that someone stopped, so its commands fail when none runs.
+    /// server that someone stopped, so its commands fail when none runs. That
+    /// goes for this machine: `rex` may still start one on a host it reaches
+    /// over ssh, where that host's own `$REX_AUTOSTART` seems to decide.
     pub fn no_autostart(self) -> Self {
         Self {
             autostart: false,
@@ -145,8 +151,7 @@ impl Cli {
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.bin);
         if !self.autostart {
-            // Not the flag: a `rex` that doesn't know it would fail.
-            cmd.env("REX_AUTOSTART", "false");
+            cmd.env(NO_AUTOSTART.0, NO_AUTOSTART.1);
         }
         if let Some(server) = &self.server {
             cmd.args(["-S", server, "--timeout", REMOTE_TIMEOUT]);
