@@ -288,6 +288,8 @@ struct Block {
     since: Option<u64>,
     /// See [`Row::changed`].
     changed: Option<u64>,
+    /// See [`Row::late`].
+    late: bool,
     /// When a `block_created` event announced it, in Unix seconds.
     created: Option<u64>,
     /// Whether its records have been fetched.
@@ -364,6 +366,24 @@ impl Block {
         )
     }
 
+    /// See [`Row::prompts`].
+    fn prompts(&self) -> Vec<String> {
+        let Some(root) = self
+            .records
+            .get("")
+            .filter(|_| self.state() == Some("blocked"))
+        else {
+            return Vec::new();
+        };
+        let blocked = self
+            .records
+            .iter()
+            .filter(|(id, r)| *id != "meta" && r.app == root.app && r.state == "blocked");
+        blocked
+            .map(|(id, r)| format!("{id} {}", r.msg.as_deref().unwrap_or_default()))
+            .collect()
+    }
+
     /// Run `change` and restart the age at `at` if the effective state
     /// changed, which `changed` is known to be the time of.
     fn track(&mut self, at: u64, changed: Option<u64>, change: impl FnOnce(&mut Self)) {
@@ -395,6 +415,9 @@ impl Block {
                 return;
             }
             self.forget = None;
+        }
+        if id.is_empty() {
+            self.late = !self.fetched;
         }
         self.track(record.updated_at.unwrap_or(now), changed, |b| {
             b.records.insert(id, record);
@@ -449,7 +472,9 @@ impl Block {
             if (all && self.records.get(&rid) != Some(&record)) || !self.records.contains_key(&rid)
             {
                 let at = record.updated_at;
+                let root = rid.is_empty();
                 self.set_record(rid, record, now, at);
+                self.late |= root;
             }
         }
         self.claim();
@@ -492,6 +517,15 @@ pub struct Row {
     /// When that state is known to have begun, in Unix seconds: when an
     /// event brought it, or the time in the record if a call did.
     pub changed: Option<u64>,
+    /// When the program last set its root record, in Unix seconds, by its
+    /// server's clock.
+    pub at: Option<u64>,
+    /// Whether that record may have come late, with others missed before it:
+    /// a call brought it, or an event while the calls fail.
+    pub late: bool,
+    /// The prompts it is blocked on, its own and its subagents', each after
+    /// the id of its record.
+    pub prompts: Vec<String>,
     /// The root record's message, falling back to the task.
     pub msg: String,
     /// The task from the meta record.
@@ -934,6 +968,9 @@ impl Model {
                     state: b.state().unwrap_or("starting").to_owned(),
                     age: b.since.map(|s| now.saturating_sub(s)),
                     changed: b.changed,
+                    at: root.and_then(|r| r.updated_at),
+                    late: b.late,
+                    prompts: b.prompts(),
                     msg: {
                         let msg = root
                             .and_then(|r| r.msg.clone())
@@ -1933,6 +1970,9 @@ mod tests {
                 state: "working".into(),
                 age: Some(10),
                 changed: Some(10),
+                at: Some(10),
+                late: true,
+                prompts: Vec::new(),
                 msg: "Reading".into(),
                 task: Some("t".into()),
                 host: None,
@@ -2134,6 +2174,24 @@ mod tests {
         let row = &m.rows(30)[0];
         assert_eq!(row.state, "blocked");
         assert_eq!(row.age, Some(10));
+        // Which prompts they are doesn't change with the root's message.
+        let prompts = |m: &Model| {
+            let mut prompts = m.rows(30)[0].prompts.clone();
+            prompts.sort();
+            prompts
+        };
+        let app = "claude-code";
+        assert_eq!(prompts(&m), ["sub2 "]);
+        m.apply(status("block:a", "", app, "done", Some("All done")), 21);
+        assert_eq!(prompts(&m), ["sub2 "]);
+        let ask = Some("Allow?");
+        m.apply(status("block:a", "sub", app, "blocked", ask), 22);
+        assert_eq!(prompts(&m), ["sub Allow?", "sub2 "]);
+        // Its own is one too, and at work it has none.
+        m.apply(status("block:a", "", app, "blocked", Some("Mine?")), 23);
+        assert_eq!(prompts(&m), [" Mine?", "sub Allow?", "sub2 "]);
+        m.apply(status("block:a", "", app, "working", None), 24);
+        assert!(prompts(&m).is_empty());
     }
 
     #[test]
