@@ -528,10 +528,10 @@ impl<'a> Notifier<'a> {
 
     pub fn apply(&mut self, event: Event) {
         match event {
-            Event::BlockCreated(_) | Event::BlockChanged(_) => {
+            Event::BlockCreated(..) | Event::BlockChanged(_) => {
                 let _ = self.refresh(false);
             }
-            Event::BlockClosed(block) => self.closed(block),
+            Event::BlockClosed(block, _) => self.closed(block),
             Event::Status { block, id, record } => self.status(block, &id, record),
             Event::StatusRemoved { block, ids } => self.status_removed(&block, &ids),
             Event::ViewChanged | Event::SessionLabel(_) => {}
@@ -841,7 +841,7 @@ mod tests {
         n.apply(root("block:w", "blocked"));
         n.apply(root("block:w", "working"));
         n.apply(root("block:w", "blocked"));
-        n.apply(Event::BlockClosed("block:w".into()));
+        n.apply(Event::BlockClosed("block:w".into(), None));
         assert_eq!(
             *cases.log.borrow(),
             [
@@ -1551,7 +1551,7 @@ exit {code}"#,
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         blocked_worker(&rex, "docs");
-        n.apply(Event::BlockCreated("block:w".into()));
+        n.apply(Event::BlockCreated("block:w".into(), None));
         assert_eq!(
             rex.methods(),
             [
@@ -1588,8 +1588,8 @@ exit {code}"#,
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
         rex.fail("session.list_blocks");
-        n.apply(Event::BlockCreated("block:x".into()));
-        n.apply(Event::BlockClosed("block:w".into()));
+        n.apply(Event::BlockCreated("block:x".into(), None));
+        n.apply(Event::BlockClosed("block:w".into(), None));
         assert_eq!(
             *cases.log.borrow(),
             ["open bert/docs: Allow push?", "withdraw case-1"]
@@ -1737,7 +1737,7 @@ exit {code}"#,
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
-        n.apply(Event::BlockClosed("block:w".into()));
+        n.apply(Event::BlockClosed("block:w".into(), None));
         // The server still lists block:w for a moment after it closed.
         n.apply(Event::BlockChanged("block:x".into()));
         n.apply(root("block:w", "blocked"));
@@ -1761,7 +1761,7 @@ exit {code}"#,
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(true).unwrap();
-        n.apply(Event::BlockClosed("block:w".into()));
+        n.apply(Event::BlockClosed("block:w".into(), None));
         rex.on("session.list_blocks", json!({"blocks": []}));
         // A late event for the closed block: the listing doesn't have it.
         n.apply(root("block:w", "blocked"));
@@ -1857,7 +1857,7 @@ exit {code}"#,
         let mut n = Notifier::new(away(), &rex, &cases);
         let lists = || rex.params("session.list_blocks").len();
         // A closed block's late events list nothing.
-        n.apply(Event::BlockClosed("block:gone".into()));
+        n.apply(Event::BlockClosed("block:gone".into(), None));
         for _ in 0..5 {
             n.apply(root("block:gone", "blocked"));
         }
@@ -2031,8 +2031,8 @@ exit {code}"#,
         n.apply(removed(&["sub", ""]));
         assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
         // Closed with no case open: nothing to withdraw.
-        n.apply(Event::BlockClosed("block:w".into()));
-        n.apply(Event::BlockClosed("block:x".into()));
+        n.apply(Event::BlockClosed("block:w".into(), None));
+        n.apply(Event::BlockClosed("block:x".into(), None));
         assert_eq!(cases.log.borrow().len(), 2);
     }
 
@@ -2156,7 +2156,7 @@ exit {code}"#,
                 }
             }
             Some(Event::StatusRemoved { ids, .. }) if ids.iter().any(String::is_empty) => "sink",
-            Some(Event::BlockClosed(_)) => "sink",
+            Some(Event::BlockClosed(..)) => "sink",
             _ => "ignore",
         }
     }

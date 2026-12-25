@@ -4,10 +4,11 @@
 //! Status changes arrive complete in the event stream, so they need no calls.
 //! Only structural events (a block created, the view changed) cost one
 //! `session.list_blocks`, plus one `program_status` per block whose records
-//! haven't been read yet. A block whose `program_status` failed is asked
-//! again on a listing at least [`REFETCH_SECS`] later.
+//! haven't been read yet. A call that failed is made again by
+//! [`Model::retry`], soon at first and then ever less often.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::Value;
@@ -15,9 +16,25 @@ use serde_json::Value;
 use crate::events::Event;
 use crate::rex::{self, Rex};
 
-/// How long a block whose `program_status` failed waits before it is asked
-/// again, so one that always fails doesn't cost a call on every listing.
-const REFETCH_SECS: u64 = 30;
+/// How long after a failed call it is made again. Each further failure
+/// doubles the wait, up to [`RETRY_MAX_SECS`], so one that always fails
+/// costs little.
+const RETRY_FIRST_SECS: u64 = 1;
+const RETRY_MAX_SECS: u64 = 30;
+/// How long a pass of retries goes on starting calls. One that took this
+/// long or more is followed by a rest of [`RETRY_REST`] times its own length,
+/// up to [`RETRY_MAX_SECS`], so calls that hang leave most of the time for
+/// events: a server that takes 5 s to fail holds them up once in 30 s.
+const RETRY_PASS: Duration = Duration::from_millis(500);
+const RETRY_REST: u32 = 5;
+/// How long a block whose records can't be read may be a worker for all we
+/// know, and keeps the roster open. That covers the first five retries, and
+/// a block that never answers (one that isn't a terminal, say) doesn't keep
+/// it open for good.
+const UNREAD_GRACE_SECS: u64 = 60;
+/// The same for a block that hasn't been retried yet, because slow calls to
+/// others came first: longer, but not for good either.
+const UNTRIED_GRACE_SECS: u64 = 300;
 /// How long a roster that has never had a worker waits before giving up.
 /// `open` runs right after the first `spawn`, before its meta record lands.
 pub const STARTUP_GRACE_SECS: u64 = 30;
@@ -132,6 +149,58 @@ fn push_dotted(out: &mut String, s: &str, cwd: &str) {
     out.push_str(&s[last..]);
 }
 
+/// A call that failed, to be made again.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    /// When it first failed, in Unix seconds, as `at`.
+    since: u64,
+    wait: u64,
+    /// When to make it again.
+    at: u64,
+}
+
+impl Retry {
+    /// The retry after a failure at `now`, given the one that was pending. A
+    /// failure before that was due, of a call some event asked for, doesn't
+    /// put it off.
+    fn after(pending: Option<Self>, now: u64) -> Self {
+        let (since, wait) = match pending {
+            Some(r) if !r.due(now) => return r,
+            Some(r) => (r.since.min(now), (r.wait * 2).min(RETRY_MAX_SECS)),
+            None => (now, RETRY_FIRST_SECS),
+        };
+        let at = now + wait;
+        Self { since, wait, at }
+    }
+
+    /// Whether to make the call. No wait is longer than [`RETRY_MAX_SECS`],
+    /// so one that seems to be means that the clock was set back.
+    fn due(&self, now: u64) -> bool {
+        now >= self.at || self.at > now + RETRY_MAX_SECS
+    }
+
+    /// Whether it was made again since it first failed.
+    fn retried(&self) -> bool {
+        self.wait > RETRY_FIRST_SECS
+    }
+
+    /// Whether a block whose read this is may still be a worker.
+    fn holds(&self, now: u64) -> bool {
+        let grace = if self.retried() {
+            UNREAD_GRACE_SECS
+        } else {
+            UNTRIED_GRACE_SECS
+        };
+        now.saturating_sub(self.since) < grace
+    }
+
+    /// Whether a listing should make the call: nothing has, though it was
+    /// due, since [`RETRY_MAX_SECS`] after the last failure.
+    fn overdue(&self, now: u64) -> bool {
+        now >= self.at - self.wait + RETRY_MAX_SECS
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Block {
     label: String,
@@ -139,12 +208,14 @@ struct Block {
     records: HashMap<String, Record>,
     /// When the effective state last changed, in Unix seconds.
     since: Option<u64>,
+    /// See [`Row::changed`].
+    changed: Option<u64>,
     /// When a `block_created` event announced it, in Unix seconds.
     created: Option<u64>,
     /// Whether its records have been fetched.
     fetched: bool,
-    /// When a block whose fetch failed may be fetched again, in Unix seconds.
-    refetch_at: u64,
+    /// Set while the last try to fetch them failed.
+    retry: Option<Retry>,
     /// Whether a resync failed to fetch its records, so those it has may be
     /// stale: the next fetch replaces them, as a resync would.
     stale: bool,
@@ -153,6 +224,12 @@ struct Block {
 impl Block {
     fn meta(&self) -> Option<Meta> {
         Meta::from_record(self.records.get("meta")?)
+    }
+
+    /// Whether it may be a worker for all we know: its records couldn't be
+    /// read, and no event brought its meta record.
+    fn unread(&self) -> bool {
+        self.retry.is_some() && self.meta().is_none()
     }
 
     /// The root record's state, except that an idle or done root shows its
@@ -177,26 +254,27 @@ impl Block {
         )
     }
 
-    /// Run `change` and restart the age at `at` if the effective state changed.
-    fn track(&mut self, at: u64, change: impl FnOnce(&mut Self)) {
+    /// Run `change` and restart the age at `at` if the effective state
+    /// changed, which `changed` is known to be the time of.
+    fn track(&mut self, at: u64, changed: Option<u64>, change: impl FnOnce(&mut Self)) {
         let before = self.state().map(str::to_owned);
         change(self);
         let after = self.state();
         if after.is_none() {
-            self.since = None;
+            (self.since, self.changed) = (None, None);
         } else if after != before.as_deref() {
-            self.since = Some(at);
+            (self.since, self.changed) = (Some(at), changed);
         }
     }
 
-    fn remove_record(&mut self, id: &str, now: u64) {
-        self.track(now, |b| {
+    fn remove_record(&mut self, id: &str, now: u64, changed: Option<u64>) {
+        self.track(now, changed, |b| {
             b.records.remove(id);
         });
     }
 
-    fn set_record(&mut self, id: String, record: Record, now: u64) {
-        self.track(record.updated_at.unwrap_or(now), |b| {
+    fn set_record(&mut self, id: String, record: Record, now: u64, changed: Option<u64>) {
+        self.track(record.updated_at.unwrap_or(now), changed, |b| {
             b.records.insert(id, record);
         });
     }
@@ -214,13 +292,14 @@ impl Block {
                 .cloned()
                 .collect();
             for rid in gone {
-                self.remove_record(&rid, now);
+                self.remove_record(&rid, now, None);
             }
         }
         for (rid, record) in records {
             if (all && self.records.get(&rid) != Some(&record)) || !self.records.contains_key(&rid)
             {
-                self.set_record(rid, record, now);
+                let at = record.updated_at;
+                self.set_record(rid, record, now, at);
             }
         }
     }
@@ -251,6 +330,9 @@ pub struct Row {
     pub state: String,
     /// Seconds in the current state, when known.
     pub age: Option<u64>,
+    /// When that state is known to have begun, in Unix seconds: when an
+    /// event brought it, or the time in the record if a call did.
+    pub changed: Option<u64>,
     /// The root record's message, falling back to the task.
     pub msg: String,
     /// The task from the meta record.
@@ -288,6 +370,16 @@ pub struct Model {
     /// Whether a refresh has listed the blocks yet. Blocks a later listing
     /// is first to find count as created then.
     listed: bool,
+    /// Set while the last listing failed.
+    relist: Option<Retry>,
+    /// When the next pass of retries may start, in Unix seconds.
+    retry_from: u64,
+    /// The labels of blocks a listing no longer had. Events from before it
+    /// may still come, and bring a block back until its `block_closed`.
+    dropped: HashMap<String, String>,
+    /// Blocks that closed, for as long as the listing still has them: a
+    /// listing may be behind the events, and must not bring them back.
+    closed: HashSet<String>,
 }
 
 impl Model {
@@ -299,7 +391,20 @@ impl Model {
             started: now,
             had_workers: false,
             listed: false,
+            relist: None,
+            retry_from: 0,
+            dropped: HashMap::new(),
+            closed: HashSet::new(),
         }
+    }
+
+    /// The block, added under the label it had if it isn't there.
+    fn entry(&mut self, id: String) -> &mut Block {
+        let dropped = &self.dropped;
+        self.blocks.entry(id).or_insert_with_key(|id| Block {
+            label: dropped.get(id).cloned().unwrap_or_default(),
+            ..Block::default()
+        })
     }
 
     fn ignored(&self, block: &str) -> bool {
@@ -308,12 +413,27 @@ impl Model {
 
     /// Apply one event. Returns what has to be fetched to finish the update.
     pub fn apply(&mut self, event: Event, now: u64) -> Needs {
-        if event.block().is_some_and(|b| self.ignored(b)) {
+        // A block keeps its id when its window moves to another session and
+        // back, so one that closed may be created again.
+        if let Event::BlockCreated(block, _) = &event {
+            self.closed.remove(block);
+        }
+        if event
+            .block()
+            .is_some_and(|b| self.ignored(b) || self.closed.contains(b))
+        {
             return Needs::default();
         }
         let needs = match event {
-            Event::BlockCreated(block) => {
-                self.blocks.entry(block).or_default().created = Some(now);
+            Event::BlockCreated(block, label) => {
+                let block = self.entry(block);
+                block.created = Some(now);
+                // A listing may have brought a newer one.
+                if let Some(label) = label
+                    && block.label.is_empty()
+                {
+                    block.label = label;
+                }
                 Needs {
                     blocks: true,
                     ..Needs::default()
@@ -327,23 +447,22 @@ impl Model {
                 blocks: true,
                 view: true,
             },
-            Event::BlockClosed(block) => {
+            Event::BlockClosed(block, _) => {
                 self.blocks.remove(&block);
+                self.dropped.remove(&block);
+                self.closed.insert(block);
                 Needs::default()
             }
             // The roster handles renames itself; the rows don't change.
             Event::SessionLabel(_) => Needs::default(),
             Event::Status { block, id, record } => {
-                self.blocks
-                    .entry(block)
-                    .or_default()
-                    .set_record(id, record, now);
+                self.entry(block).set_record(id, record, now, Some(now));
                 Needs::default()
             }
             Event::StatusRemoved { block, ids } => {
                 if let Some(b) = self.blocks.get_mut(&block) {
                     for id in ids {
-                        b.remove_record(&id, now);
+                        b.remove_record(&id, now, Some(now));
                     }
                 }
                 Needs::default()
@@ -367,40 +486,127 @@ impl Model {
     }
 
     fn list(&mut self, rex: &dyn Rex, session: &str, now: u64, all: bool) -> Result<()> {
-        let list = rex::list_blocks(rex, session)?;
+        let start = Instant::now();
+        let list = rex::list_blocks(rex, session).inspect_err(|_| {
+            let failed = now + start.elapsed().as_secs();
+            self.relist = Some(Retry::after(self.relist, failed));
+        })?;
+        self.relist = None;
         for id in self.take_listing(list, now, all) {
-            let status = rex.block_call(session, &id, "program_status");
-            let block = self
-                .blocks
-                .get_mut(&id)
-                .expect("take_listing keeps what it returns");
-            // A block that closes between the two calls just has no records;
-            // one whose call failed otherwise is tried again next time.
-            let Ok(status) = status else {
-                block.fetched = false;
-                block.stale |= all;
-                block.refetch_at = now + REFETCH_SECS;
-                continue;
-            };
-            let replace = all || block.stale;
-            block.fetched = true;
-            block.stale = false;
-            block.load_records(status_records(&status), now, replace);
+            self.read(rex, session, &id, now, start, all);
         }
         self.listed = true;
         self.note_workers();
+        self.rest(start, now, 1);
         Ok(())
+    }
+
+    /// Fetch the records of `id`, one of `blocks`. With `all` they replace
+    /// those it had. It was `now` at `start`, when the first of the calls
+    /// this is one of was made.
+    fn read(
+        &mut self,
+        rex: &dyn Rex,
+        session: &str,
+        id: &str,
+        now: u64,
+        start: Instant,
+        all: bool,
+    ) {
+        let status = rex.block_call(session, id, "program_status");
+        let block = self.blocks.get_mut(id).expect("the caller has it");
+        // A block that closed since it was listed fails too, until its
+        // `block_closed` comes.
+        let Ok(status) = status else {
+            let failed = now + start.elapsed().as_secs();
+            block.fetched = false;
+            // Without any records it has none to go stale: those that events
+            // bring from here on are fresh.
+            block.stale |= all && !block.records.is_empty();
+            block.retry = Some(Retry::after(block.retry, failed));
+            return;
+        };
+        let replace = all || block.stale;
+        block.fetched = true;
+        block.stale = false;
+        block.retry = None;
+        block.load_records(status_records(&status), now, replace);
+    }
+
+    /// After calls made from `start`, when it was `now`: if they were slow,
+    /// put retries off for `times` as long as they took, up to
+    /// [`RETRY_MAX_SECS`].
+    fn rest(&mut self, start: Instant, now: u64, times: u32) {
+        let took = start.elapsed();
+        if took >= RETRY_PASS {
+            // `now` and the sum are cut to whole seconds, hence the 2.
+            let rest = (took * times).min(Duration::from_secs(RETRY_MAX_SECS));
+            let from = now + (took + rest).as_secs() + 2;
+            self.retry_from = self.retry_from.max(from);
+        }
+    }
+
+    /// Make the failed calls that are due again, the listing or blocks'
+    /// records: those not retried yet first, then the longest due. Those not
+    /// reached within [`RETRY_PASS`] wait for the next pass. Gives how the
+    /// listing went if it was made.
+    pub fn retry(&mut self, rex: &dyn Rex, session: &str, now: u64) -> Option<Result<()>> {
+        // A rest longer than any is one from before the clock was set back.
+        if self.retry_from > now + RETRY_MAX_SECS + 2 {
+            self.retry_from = 0;
+        }
+        if now < self.retry_from {
+            return None;
+        }
+        let start = Instant::now();
+        let blocks = self.blocks.iter().map(|(id, b)| (b.retry, Some(id)));
+        let mut due: Vec<(bool, u64, Option<String>)> = blocks
+            .chain([(self.relist, None)])
+            .filter_map(|(retry, id)| Some((retry.filter(|r| r.due(now))?, id)))
+            .map(|(r, id)| (r.retried(), r.at, id.cloned()))
+            .collect();
+        due.sort();
+        let mut listed = None;
+        for (_, _, id) in due {
+            if start.elapsed() >= RETRY_PASS {
+                break;
+            }
+            match id {
+                None => listed = Some(self.refresh(rex, session, now)),
+                // That listing may have dropped it.
+                Some(id) if self.blocks.contains_key(&id) => {
+                    self.read(rex, session, &id, now, start, false);
+                }
+                Some(_) => {}
+            }
+        }
+        self.note_workers();
+        self.rest(start, now, RETRY_REST);
+        listed
     }
 
     /// Bring `blocks` in line with a listing: drop those it doesn't name,
     /// add new ones, and update labels and placement. Returns the blocks
-    /// whose records to fetch: those not fetched yet whose retry is due, or
-    /// with `all` every one. Each is in `blocks` when this returns.
+    /// whose records to fetch: those never tried or whose retry is overdue,
+    /// or with `all` every one. Each is in `blocks` when this returns.
     fn take_listing(&mut self, list: Vec<rex::BlockInfo>, now: u64, all: bool) -> Vec<String> {
         let mut fresh = Vec::new();
-        self.blocks.retain(|id, _| list.iter().any(|b| &b.id == id));
+        if all {
+            // A new stream says nothing of what came before it.
+            self.dropped.clear();
+            self.closed.clear();
+        }
+        self.blocks.retain(|id, block| {
+            let keep = list.iter().any(|b| &b.id == id);
+            if !keep {
+                let label = std::mem::take(&mut block.label);
+                self.dropped.insert(id.clone(), label);
+            }
+            keep
+        });
+        self.closed.retain(|id| list.iter().any(|b| &b.id == id));
         for info in list {
-            if self.ignored(&info.id) {
+            if self.ignored(&info.id) || self.closed.contains(&info.id) {
                 continue;
             }
             let known = self.blocks.contains_key(&info.id);
@@ -411,7 +617,7 @@ impl Model {
             if !known && self.listed {
                 block.created.get_or_insert(now);
             }
-            if all || (!block.fetched && now >= block.refetch_at) {
+            if all || (!block.fetched && block.retry.is_none_or(|r| r.overdue(now))) {
                 fresh.push(info.id.clone());
             }
             block.label = info.label;
@@ -459,6 +665,7 @@ impl Model {
                     shown: b.placed,
                     state: b.state().unwrap_or("starting").to_owned(),
                     age: b.since.map(|s| now.saturating_sub(s)),
+                    changed: b.changed,
                     msg: {
                         let msg = root
                             .and_then(|r| r.msg.clone())
@@ -496,6 +703,12 @@ impl Model {
         self.blocks.get(block).is_some_and(|b| self.is_ours(b))
     }
 
+    /// The blocks that may be workers for all we know: see [`Block::unread`].
+    pub fn unread(&self) -> impl Iterator<Item = &str> {
+        let unread = self.blocks.iter().filter(|(_, b)| b.unread());
+        unread.map(|(id, _)| id.as_str())
+    }
+
     pub fn is_shown(&self, block: &str) -> bool {
         self.blocks.get(block).is_some_and(|b| b.placed)
     }
@@ -503,19 +716,22 @@ impl Model {
     /// The roster is done once it has had workers and has none left, or when
     /// it never got one within the startup grace. Either way, a block created
     /// within the grace that hasn't sent a meta record yet may be a worker
-    /// still starting, so it keeps the roster open.
+    /// still starting, so it keeps the roster open. So does a block whose
+    /// records can't be read, for a while: see [`Retry::holds`].
     pub fn should_exit(&self, now: u64) -> bool {
         let starting = self.blocks.values().any(|b| {
             b.meta().is_none()
                 && b.created
                     .is_some_and(|t| now.saturating_sub(t) < STARTUP_GRACE_SECS)
         });
+        let mut blocks = self.blocks.values();
+        let unread = blocks.any(|b| b.unread() && b.retry.is_some_and(|r| r.holds(now)));
         let done = if self.had_workers {
             self.workers().next().is_none()
         } else {
             now.saturating_sub(self.started) >= STARTUP_GRACE_SECS
         };
-        done && !starting
+        done && !starting && !unread
     }
 }
 
@@ -937,7 +1153,10 @@ mod tests {
     fn ignores_its_own_and_the_leads_events() {
         let me = "block:roster";
         let mut m = Model::new(LEAD.into(), Some(me.into()), 0);
-        assert_eq!(m.apply(Event::BlockCreated(me.into()), 0), Needs::default());
+        assert_eq!(
+            m.apply(Event::BlockCreated(me.into(), None), 0),
+            Needs::default()
+        );
         assert_eq!(
             m.apply(Event::BlockChanged(LEAD.into()), 0),
             Needs::default()
@@ -947,7 +1166,7 @@ mod tests {
         assert!(m.rows(0).is_empty());
         // Other blocks' structural events still ask for a refresh.
         assert_eq!(
-            m.apply(Event::BlockCreated("block:w".into()), 0),
+            m.apply(Event::BlockCreated("block:w".into(), None), 0),
             Needs {
                 blocks: true,
                 view: false
@@ -970,7 +1189,7 @@ mod tests {
             Needs::default()
         );
         assert_eq!(
-            m.apply(Event::BlockClosed("block:a".into()), 0),
+            m.apply(Event::BlockClosed("block:a".into(), None), 0),
             Needs::default()
         );
     }
@@ -988,9 +1207,9 @@ mod tests {
         let mut m = Model::new(LEAD.into(), None, 0);
         m.apply(meta("block:a", LEAD, None), 0);
         m.apply(meta("block:b", LEAD, None), 0);
-        m.apply(Event::BlockClosed("block:a".into()), 1);
+        m.apply(Event::BlockClosed("block:a".into(), None), 1);
         assert!(!m.should_exit(1));
-        m.apply(Event::BlockClosed("block:b".into()), 2);
+        m.apply(Event::BlockClosed("block:b".into(), None), 2);
         assert!(m.should_exit(2));
     }
 
@@ -1089,30 +1308,286 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_status_call_is_tried_again_after_a_while() {
+    fn a_failed_status_call_is_tried_again_by_retry_and_not_by_every_listing() {
         let rex = Fake::default();
         rex.on("session.list_blocks", listing(&["block:a"]));
         rex.fail("block:a program_status");
         let mut m = Model::new(LEAD.into(), None, 0);
         m.refresh(&rex, "s", 10).unwrap();
-        assert!(m.blocks["block:a"].records.is_empty());
         rex.heal();
         rex.on(
             "block:a program_status",
             json!({"records": [{"state": "working", "app": "claude-code"}]}),
         );
-        // Not straight away: a block that always fails mustn't cost a call
-        // on every refresh.
-        let calls = rex.methods().len();
-        m.refresh(&rex, "s", 10 + REFETCH_SECS - 1).unwrap();
-        assert_eq!(rex.methods().len(), calls + 1, "{:?}", rex.methods());
+        let asked = || rex.params("block:a program_status").len();
+        // A block that always fails mustn't cost a call on every listing.
+        m.refresh(&rex, "s", 10 + RETRY_MAX_SECS - 1).unwrap();
+        assert!(m.retry(&rex, "s", 10).is_none());
+        assert_eq!(asked(), 1);
         assert!(m.blocks["block:a"].records.is_empty());
-        m.refresh(&rex, "s", 10 + REFETCH_SECS).unwrap();
+        assert!(m.retry(&rex, "s", 11).is_none(), "no listing was due");
         assert_eq!(m.blocks["block:a"].records[""].state, "working");
         // Once read, it isn't fetched again.
-        let calls = rex.methods().len();
         m.refresh(&rex, "s", 100).unwrap();
+        m.retry(&rex, "s", 100);
+        assert_eq!(asked(), 2);
+    }
+
+    #[test]
+    fn a_listing_reads_a_block_that_nothing_retried() {
+        // The roster leaves another source's failed calls to its events.
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.fail("block:a program_status");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        let mut asked = |now| {
+            m.refresh(&rex, "s", now).unwrap();
+            rex.params("block:a program_status").len()
+        };
+        assert_eq!(asked(10 + RETRY_MAX_SECS), 2);
+        assert_eq!(asked(10 + 2 * RETRY_MAX_SECS - 1), 2);
+        assert_eq!(asked(10 + 2 * RETRY_MAX_SECS), 3);
+    }
+
+    #[test]
+    fn a_listing_that_still_has_a_closed_block_does_not_bring_it_back() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.apply(meta("block:a", LEAD, None), 0);
+        m.apply(Event::BlockClosed("block:a".into(), None), 100);
+        rex.fail("block:a program_status");
+        m.refresh(&rex, "s", 100).unwrap();
+        assert!(m.should_exit(100));
+        assert!(rex.params("block:a program_status").is_empty());
+        // Nor does an event that comes late.
+        m.apply(meta("block:a", LEAD, None), 101);
+        assert!(m.rows(101).is_empty());
+        // Once the listing drops it, it is forgotten.
+        rex.on("session.list_blocks", listing(&[]));
+        m.refresh(&rex, "s", 102).unwrap();
+        assert!(m.closed.is_empty());
+    }
+
+    #[test]
+    fn a_read_dates_a_state_only_by_its_record() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let meta = json!({"id": "meta", "state": "idle", "app": "rexlead", "msg": format!("{{\"lead\":\"{LEAD}\"}}")});
+        let changed = |root: &Value, at| {
+            let mut m = Model::new(LEAD.into(), None, 0);
+            rex.on("block:a program_status", json!({"records": [root, meta]}));
+            m.resync(&rex, "s", at).unwrap();
+            m.rows(at)[0].changed
+        };
+        let root = json!({"state": "done", "updated_at": "1970-01-01T00:00:05Z"});
+        assert_eq!(changed(&root, 20), Some(5));
+        assert_eq!(changed(&json!({"state": "done"}), 20), None);
+        // A subagent's record that a resync finds gone went at some time.
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.apply(status("block:a", "", "", "done", None), 6);
+        m.apply(status("block:a", "sub", "", "working", None), 7);
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"state": "done"}, meta]}),
+        );
+        m.resync(&rex, "s", 20).unwrap();
+        assert_eq!(m.rows(20)[0].changed, None);
+        // An event is news as it comes, a removal too.
+        m.apply(status("block:a", "sub", "", "working", None), 21);
+        assert_eq!(m.rows(21)[0].changed, Some(21));
+        m.apply(
+            Event::StatusRemoved {
+                block: "block:a".into(),
+                ids: vec!["sub".into()],
+            },
+            22,
+        );
+        assert_eq!(m.rows(22)[0].changed, Some(22));
+    }
+
+    #[test]
+    fn a_slow_listing_counts_from_its_end_and_is_followed_by_a_rest() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
+        for block in ["block:a", "block:b"] {
+            let status = format!("{block} program_status");
+            rex.fail(&status);
+            rex.on_call(&status, |_| {
+                std::thread::sleep(Duration::from_millis(600));
+            });
+        }
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.resync(&rex, "s", 10).unwrap();
+        // The second call failed 1.2 s in.
+        assert!(m.blocks["block:b"].retry.unwrap().since >= 11);
+        let calls = rex.methods().len();
+        assert!(m.retry(&rex, "s", 12).is_none());
+        assert_eq!(rex.methods().len(), calls);
+        m.retry(&rex, "s", 100);
         assert_eq!(rex.methods().len(), calls + 1);
+    }
+
+    #[test]
+    fn slow_retries_take_turns_and_leave_time_between_passes() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
+        rex.fail("block:a program_status");
+        rex.fail("block:b program_status");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        for block in ["block:a", "block:b"] {
+            rex.on_call(&format!("{block} program_status"), |_| {
+                std::thread::sleep(RETRY_PASS);
+            });
+        }
+        let mut asked = |now| {
+            let before = rex.methods().len();
+            m.retry(&rex, "s", now);
+            rex.methods().split_off(before)
+        };
+        // One slow call ends the pass; the next one waits its turn.
+        assert_eq!(asked(11), ["block:a program_status"]);
+        assert!(asked(12).is_empty());
+        assert!(asked(13).is_empty());
+        assert_eq!(asked(30), ["block:b program_status"]);
+        assert_eq!(asked(60), ["block:a program_status"]);
+    }
+
+    #[test]
+    fn a_rest_lasts_as_many_times_the_calls_as_asked() {
+        let Some(start) = Instant::now().checked_sub(Duration::from_secs(10)) else {
+            return; // A monotonic clock this young can't go back that far.
+        };
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        assert!(m.refresh(&rex, "s", 100).is_err());
+        m.rest(start, 100, 1);
+        assert!((122..=123).contains(&m.retry_from), "{}", m.retry_from);
+        m.rest(start, 100, 2);
+        assert!((132..=133).contains(&m.retry_from), "{}", m.retry_from);
+        // It is never longer than the longest wait for a retry.
+        m.rest(start, 100, 5);
+        assert!((142..=143).contains(&m.retry_from), "{}", m.retry_from);
+        // A shorter one doesn't cut it down.
+        let from = m.retry_from;
+        m.rest(start, 100, 1);
+        assert!(m.retry(&rex, "s", from - 1).is_none());
+        assert!(m.retry(&rex, "s", from).is_some());
+    }
+
+    #[test]
+    fn only_a_wait_too_long_to_be_one_means_the_clock_was_set_back() {
+        let mut retry = Retry::after(None, 100);
+        for _ in 0..10 {
+            retry = Retry::after(Some(retry), retry.at);
+        }
+        assert_eq!(retry.wait, RETRY_MAX_SECS);
+        let failed = retry.at - RETRY_MAX_SECS;
+        assert!(!retry.due(failed));
+        assert!(retry.due(failed - 1));
+        assert!(!retry.due(retry.at - 1));
+        assert!(retry.due(retry.at));
+        // The same for a rest, which adds 2 s for what rounding cuts off.
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        assert!(m.refresh(&rex, "s", 100).is_err());
+        m.retry_from = 200 + RETRY_MAX_SECS + 2;
+        assert!(m.retry(&rex, "s", 200).is_none());
+        assert!(m.retry(&rex, "s", 199).is_some());
+    }
+
+    #[test]
+    fn a_pass_makes_first_retries_first_and_none_for_a_dropped_block() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.fail("block:a program_status");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        m.retry(&rex, "s", 11);
+        rex.fail("session.list_blocks");
+        assert!(m.refresh(&rex, "s", 20).is_err());
+        rex.heal();
+        rex.on("session.list_blocks", listing(&[]));
+        let calls = rex.methods().len();
+        // block:a has been due for longer, but was retried once already.
+        assert!(m.retry(&rex, "s", 21).is_some());
+        assert_eq!(rex.methods()[calls..], ["session.list_blocks"]);
+    }
+
+    #[test]
+    fn a_retry_waits_from_the_end_of_the_call_that_failed() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let slow = |_: &Fake| std::thread::sleep(Duration::from_millis(1100));
+        rex.on_call("block:a program_status", slow);
+        rex.fail("block:a program_status");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        assert!(m.blocks["block:a"].retry.unwrap().at >= 12);
+        rex.on_call("session.list_blocks", slow);
+        rex.fail("session.list_blocks");
+        assert!(m.refresh(&rex, "s", 20).is_err());
+        assert!(m.relist.unwrap().at >= 22);
+    }
+
+    #[test]
+    fn a_block_that_cannot_be_read_holds_the_exit_only_while_it_may_be_a_worker() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.fail("block:a program_status");
+        let read = |now| {
+            let mut m = Model::new(LEAD.into(), None, 0);
+            m.refresh(&rex, "s", now).unwrap();
+            m
+        };
+        let mut m = read(100);
+        assert_eq!(m.unread().collect::<Vec<_>>(), ["block:a"]);
+        // Until it is retried it may only be waiting its turn.
+        assert!(!m.should_exit(100 + UNTRIED_GRACE_SECS - 1));
+        assert!(m.should_exit(100 + UNTRIED_GRACE_SECS));
+        m.retry(&rex, "s", 101);
+        assert!(!m.should_exit(100 + UNREAD_GRACE_SECS - 1));
+        assert!(m.should_exit(100 + UNREAD_GRACE_SECS));
+        // Another lead's worker is not ours, whatever else it holds.
+        m.apply(meta("block:a", "block:other", None), 101);
+        assert_eq!(m.unread().count(), 0);
+        assert!(m.should_exit(101));
+        // Nor is one that has gone.
+        let mut m = read(100);
+        m.apply(Event::BlockClosed("block:a".into(), None), 101);
+        assert!(m.should_exit(101));
+    }
+
+    #[test]
+    fn a_label_from_an_event_does_not_replace_a_listed_one() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        m.apply(
+            Event::BlockCreated("block:a".into(), Some("old".into())),
+            11,
+        );
+        assert_eq!(m.blocks["block:a"].label, "block:a");
+    }
+
+    #[test]
+    fn labels_of_dropped_blocks_go_with_the_block_or_the_next_resync() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        rex.on("session.list_blocks", listing(&[]));
+        m.refresh(&rex, "s", 11).unwrap();
+        assert_eq!(m.dropped.len(), 2);
+        m.apply(Event::BlockClosed("block:a".into(), None), 12);
+        assert_eq!(m.dropped.len(), 1);
+        m.resync(&rex, "s", 13).unwrap();
+        assert!(m.dropped.is_empty());
     }
 
     #[test]
@@ -1130,13 +1605,13 @@ mod tests {
         m.refresh(&rex, "s", 10).unwrap();
         rex.fail("block:a program_status");
         m.resync(&rex, "s", 20).unwrap();
-        // What it had may be stale now, so the next refresh replaces it.
+        // What it had may be stale now, so the retry replaces it.
         rex.heal();
         rex.on(
             "block:a program_status",
             json!({"records": [{"state": "idle", "app": "claude-code"}]}),
         );
-        m.refresh(&rex, "s", 20 + REFETCH_SECS).unwrap();
+        m.retry(&rex, "s", 20 + RETRY_FIRST_SECS);
         let ids: Vec<_> = m.blocks["block:a"].records.keys().cloned().collect();
         assert_eq!(ids, [""]);
         assert_eq!(m.blocks["block:a"].records[""].state, "idle");
@@ -1169,6 +1644,7 @@ mod tests {
                 shown: false,
                 state: "working".into(),
                 age: Some(10),
+                changed: Some(10),
                 msg: "Reading".into(),
                 task: Some("t".into()),
                 host: None,
@@ -1232,8 +1708,8 @@ mod tests {
         // returns null), A closes before B's meta lands.
         let mut m = Model::new(LEAD.into(), None, 0);
         m.apply(meta("block:a", LEAD, None), 0);
-        m.apply(Event::BlockCreated("block:b".into()), 10);
-        m.apply(Event::BlockClosed("block:a".into()), 11);
+        m.apply(Event::BlockCreated("block:b".into(), None), 10);
+        m.apply(Event::BlockClosed("block:a".into(), None), 11);
         assert!(!m.should_exit(11));
         m.apply(meta("block:b", LEAD, None), 12);
         assert_eq!(m.rows(12).len(), 1);
@@ -1243,8 +1719,8 @@ mod tests {
     fn an_untagged_new_block_holds_the_roster_only_for_the_grace() {
         let mut m = Model::new(LEAD.into(), None, 0);
         m.apply(meta("block:a", LEAD, None), 0);
-        m.apply(Event::BlockCreated("block:shell".into()), 10);
-        m.apply(Event::BlockClosed("block:a".into()), 11);
+        m.apply(Event::BlockCreated("block:shell".into(), None), 10);
+        m.apply(Event::BlockClosed("block:a".into(), None), 11);
         assert!(!m.should_exit(10 + STARTUP_GRACE_SECS - 1));
         assert!(m.should_exit(10 + STARTUP_GRACE_SECS));
     }

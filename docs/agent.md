@@ -178,8 +178,12 @@ working, so a long review is not a stop. With `--reports`, have each worker
 write its final report to `<dir>/<name>#<n>.md`, first line the verdict, and
 not send it as a message: the stop line then carries the verdict, and one
 turn wakes you once. Start it after your first `spawn`; it exits by itself,
-status 0, once you have no workers left. A line `rexroster events: the rex
-event stream ended` and status 1 means the Rex server went away. A stop line
+status 0, once you have no workers left. A block whose status Rex fails to
+give may be a worker: it is asked again, after a second and then ever less
+often, and holds that exit for up to a minute (five while slow calls to other
+blocks keep it from being asked again), or until it closes if it was a worker
+when last known. A line `rexroster events: the rex event stream ended`
+and status 1 means the Rex server went away. A stop line
 waits until the worker has stayed stopped for 10 s, so a subagent starting or
 finishing does not wake you. With `--reports`, it keeps what it knew in
 `<dir>/.rexroster-events.json`, so after a restart (say, a monitor timeout) it

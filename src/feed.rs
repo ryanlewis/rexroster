@@ -97,12 +97,19 @@ impl<'a> Feed<'a> {
             self.lost(now);
             return true;
         };
-        // A failed listing leaves the rows as they were; the next
-        // structural event tries again.
+        // A failed listing leaves the rows as they were; `retry` tries again.
         if self.model.apply(event, now).blocks {
             let _ = self.model.refresh(self.rex, &self.source.session, now);
         }
         false
+    }
+
+    /// Make the calls that failed again, once due: see [`Model::retry`]. A
+    /// lost feed waits for its reconnect, which reads everything afresh.
+    pub fn retry(&mut self, now: u64) {
+        if self.live {
+            let _ = self.model.retry(self.rex, &self.source.session, now);
+        }
     }
 
     /// Whether a reconnect is due.
@@ -207,7 +214,7 @@ mod tests {
         let mut feed = feed(&rex);
         assert_eq!(lists(&rex), 1);
         for event in [
-            Event::BlockCreated("block:w".into()),
+            Event::BlockCreated("block:w".into(), None),
             Event::BlockChanged("block:w".into()),
             Event::ViewChanged,
         ] {
@@ -217,9 +224,9 @@ mod tests {
         // Other events don't; nor do those of a stopped stream.
         tag(&mut feed, 0);
         assert!(feed.model.holds("block:w"));
-        assert!(!feed.take(0, Some(Event::BlockClosed("block:w".into())), 0));
+        assert!(!feed.take(0, Some(Event::BlockClosed("block:w".into(), None)), 0));
         assert!(feed.model.holds("block:w"));
-        assert!(!feed.take(1, Some(Event::BlockClosed("block:w".into())), 0));
+        assert!(!feed.take(1, Some(Event::BlockClosed("block:w".into(), None)), 0));
         assert!(!feed.model.holds("block:w"));
         assert_eq!(lists(&rex), 4);
     }
