@@ -66,9 +66,82 @@ pub fn script(notify: Notify) -> String {
     format!("NOTIFY = \"{notify}\"\n{SCRIPT}")
 }
 
-/// The watcher's lock file for the current Rex server.
-pub fn lock_path() -> PathBuf {
-    lock_path_in(&lock::dir(), &lock::server())
+/// The lock files of the watcher for one Rex server. Its other files are named
+/// after them.
+pub struct Locks {
+    /// The one it holds.
+    pub lock: PathBuf,
+    /// Those that a watcher of an older rexroster may hold for that server.
+    pub old: Vec<PathBuf>,
+}
+
+/// The locks for the Rex server that `rex` talks to. Every way to name a local
+/// server in `$REX_SERVER` gives the same: the server's own address counts, not
+/// the variable, unless the server doesn't say.
+pub fn locks(rex: &rex::Cli) -> Locks {
+    let (dir, name) = (lock::dir(), lock::server());
+    // The address of a remote one could be the address of a local one too.
+    let local = name.is_empty() || name.starts_with('/') || name.starts_with("unix://");
+    let Some(server) = local.then(|| rex.server(false)).flatten() else {
+        let lock = lock_path_in(&dir, &name);
+        return Locks { lock, old: vec![] };
+    };
+    let mut names = vec![name.as_str()];
+    let is_same = |other: rex::Server| other.instance == server.instance;
+    if !name.is_empty() && rex.server(true).is_some_and(is_same) {
+        names.push("");
+    }
+    names.retain(|name| *name != server.address);
+    Locks {
+        lock: lock_path_in(&dir, &server.address),
+        old: names.iter().map(|name| lock_path_in(&dir, name)).collect(),
+    }
+}
+
+impl Locks {
+    /// Whether a watcher holds one of them.
+    fn taken(&self) -> Result<bool> {
+        for lock in std::iter::once(&self.lock).chain(self.old_ones()) {
+            if Lock::try_acquire(lock)?.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The old locks that exist: a look at one would make it.
+    fn old_ones(&self) -> impl Iterator<Item = &PathBuf> {
+        self.old.iter().filter(|old| old.exists())
+    }
+
+    /// Once `lock` is held, go on from what the last watcher left under an old
+    /// name. False if one still runs. Each file is moved by itself, so after a
+    /// kill the next watcher moves the rest.
+    fn move_old_state(&self) -> Result<bool> {
+        for old in self.old_ones() {
+            // Held meanwhile, so that no old watcher starts to use the files.
+            let Some(_held) = Lock::acquire_within(old, LOOK)? else {
+                return Ok(false);
+            };
+            let (from, to) = (old.with_extension(""), self.lock.with_extension(""));
+            let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+            let dir = std::fs::read_dir(old.parent().unwrap_or(old));
+            for file in dir.into_iter().flatten().flatten().map(|e| e.path()) {
+                let name = file.to_string_lossy();
+                let Some(rest) = name.strip_prefix(&*from) else {
+                    continue;
+                };
+                let new = PathBuf::from(format!("{to}{rest}"));
+                if rest.ends_with(".json")
+                    && !new.exists()
+                    && let Err(err) = std::fs::rename(&file, &new)
+                {
+                    eprintln!("rexroster: can't move {name}: {err}");
+                }
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn lock_path_in(dir: &Path, server: &str) -> PathBuf {
@@ -108,9 +181,9 @@ fn args(notify: Notify) -> Vec<String> {
 /// another watcher holds the lock; otherwise returns only if exec fails.
 /// With `remotes` and `notify = "cases"`, it runs `rex do` as a child
 /// instead, and follows each remote source until that child ends.
-pub fn run(rex: Command, notify: Notify, remotes: &[Source], lock: &Path) -> Result<()> {
-    let path = lock.to_owned();
-    run_with(rex, notify, remotes, lock, move |source, streams| {
+pub fn run(rex: Command, notify: Notify, remotes: &[Source], locks: &Locks) -> Result<()> {
+    let path = locks.lock.clone();
+    run_with(rex, notify, remotes, locks, move |source, streams| {
         follow_remote(source, streams, state_path(&path, Some(source)));
     })
 }
@@ -120,16 +193,20 @@ fn run_with<F>(
     mut rex: Command,
     notify: Notify,
     remotes: &[Source],
-    lock: &Path,
+    locks: &Locks,
     follow: F,
 ) -> Result<()>
 where
     F: Fn(&Source, &Streams) + Clone + Send + 'static,
 {
     // A moment, as a `start` that looks whether it is free holds it briefly.
+    let lock = &locks.lock;
     let Some(held) = Lock::acquire_within(lock, LOOK)? else {
         return Ok(());
     };
+    if !locks.move_old_state()? {
+        return Ok(());
+    }
     // --all hears every session; drop the caller's session and block so
     // nothing narrows that.
     rex.args(args(notify))
@@ -654,6 +731,8 @@ pub struct Notifier<'a> {
     paused: Option<Instant>,
     /// Whether withdrawing goes first after the pause. The two take turns.
     withdraw_first: bool,
+    /// Whether a block may have another name than when it was listed.
+    old_names: bool,
 }
 
 impl<'a> Notifier<'a> {
@@ -675,6 +754,7 @@ impl<'a> Notifier<'a> {
             last_call: None,
             paused: None,
             withdraw_first: false,
+            old_names: false,
         }
     }
 
@@ -891,7 +971,16 @@ impl<'a> Notifier<'a> {
             Event::BlockClosed(block, _) => self.closed(block),
             Event::Status { block, id, record } => self.status(block, &id, record),
             Event::StatusRemoved { block, ids, why } => self.status_removed(&block, &ids, why),
-            Event::ViewChanged | Event::SessionLabel(_) => {}
+            // All that Rex sends when a block gets another name.
+            Event::ViewChanged => self.old_names = true,
+            Event::SessionLabel(_) => {}
+        }
+    }
+
+    /// List the blocks again if one may have another name since.
+    fn update_names(&mut self) {
+        if std::mem::take(&mut self.old_names) {
+            let _ = self.refresh(false);
         }
     }
 
@@ -925,6 +1014,9 @@ impl<'a> Notifier<'a> {
             if self.was_read(&block) {
                 return;
             }
+        }
+        if record.state == "blocked" {
+            self.update_names();
         }
         self.change(&block, |w| w.record(id, record));
         if !self.reread(&block) {
@@ -967,6 +1059,9 @@ impl<'a> Notifier<'a> {
         unopened.sort();
         if self.withdraw_first {
             self.withdraw_owed();
+        }
+        if !unopened.is_empty() {
+            self.update_names();
         }
         for (_, block) in unopened {
             self.settle(&block);
@@ -1180,21 +1275,18 @@ fn follow_remote_with(streams: &Streams, cli: &rex::Cli, mut notifier: Notifier,
 
 /// Start `<exe> watch [args…]` in its own session with no terminal, and wait
 /// until it runs. If it doesn't, the error says why. False if a watcher already
-/// holds `lock`, or took it first: that one may be up or not. The check is only
+/// holds one of `locks`, or took it first: that one may be up or not. The check is only
 /// there to save a process: the new watcher's own lock is what keeps it to one.
-pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<bool> {
-    let taken = || -> Result<bool> {
-        let free = Lock::try_acquire(lock).context(NOT_STARTED)?;
-        Ok(free.is_none())
-    };
-    if taken()? {
+pub fn start(exe: &Path, args: &[String], locks: &Locks) -> Result<bool> {
+    let lock = &locks.lock;
+    if locks.taken().context(NOT_STARTED)? {
         return Ok(false);
     }
     // One start at a time, so that none clears the log another one reads. Not
     // for ever, as the one that has it may be suspended.
     let starting = lock.with_extension("starting");
     let starting = Lock::acquire_within(&starting, STARTING * 2).context(NOT_STARTED)?;
-    if taken()? {
+    if locks.taken().context(NOT_STARTED)? {
         return Ok(false);
     }
     anyhow::ensure!(
@@ -1309,6 +1401,12 @@ mod tests {
     use super::*;
     use crate::events::{self, Event};
 
+    /// The locks when only `lock` counts.
+    fn only(lock: &Path) -> Locks {
+        let (lock, old) = (lock.to_owned(), vec![]);
+        Locks { lock, old }
+    }
+
     #[test]
     fn the_preamble_sets_notify() {
         let s = script(Notify::None);
@@ -1330,6 +1428,45 @@ mod tests {
         assert_eq!(lock_path_in(d, "a"), lock_path_in(d, "a"));
         assert_ne!(lock_path_in(d, "a"), lock_path_in(d, "b"));
         assert!(lock_path_in(d, "").starts_with("/run/x"));
+    }
+
+    #[test]
+    fn an_old_watcher_is_found_and_its_state_goes_to_the_new_name() {
+        let dir = lock::temp_dir("watch-old-names");
+        lock::make_dir(&dir).unwrap();
+        let file = |name: &str| dir.join(name);
+        let locks = Locks {
+            lock: file("watch-new.lock"),
+            old: vec![file("watch-old.lock"), file("watch-gone.lock")],
+        };
+        let start = || start(Path::new("/nonexistent/x"), &[], &locks);
+        let run = || run(Command::new("/nonexistent/rex"), Notify::None, &[], &locks);
+        let write = |name: &str| std::fs::write(file(name), name).unwrap();
+        let read = |name: &str| std::fs::read_to_string(file(name)).ok();
+        write("watch-old.json");
+        write("watch-old.src.json");
+        write("watch-old.log");
+        write("watch-other.json");
+        // As left by a watcher that was killed after it moved one file.
+        write("watch-new.src.json");
+
+        let held = Lock::acquire(&locks.old[0]).unwrap();
+        assert!(!start().unwrap());
+        run().unwrap();
+        assert_eq!(read("watch-new.json"), None);
+        drop(held);
+
+        start().unwrap_err();
+        // Nothing holds the locks once `rex do` failed to run.
+        run().unwrap_err();
+        assert_eq!(read("watch-new.json").as_deref(), Some("watch-old.json"));
+        assert_eq!(read("watch-old.json"), None);
+        let kept = read("watch-new.src.json");
+        assert_eq!(kept.as_deref(), Some("watch-new.src.json"));
+        for left in ["watch-old.src.json", "watch-old.log", "watch-other.json"] {
+            assert_eq!(read(left).as_deref(), Some(left));
+        }
+        assert!(!file("watch-gone.lock").exists(), "made by looking");
     }
 
     #[derive(Default)]
@@ -1444,14 +1581,14 @@ mod tests {
         let _held = Lock::try_acquire(&path).unwrap().unwrap();
         // The command would fail if it ran; it must not run.
         let rex = Command::new("/nonexistent/rex");
-        run(rex, Notify::None, &[], &path).unwrap();
+        run(rex, Notify::None, &[], &only(&path)).unwrap();
         // Nor does `start` try to, or clear the log of the one that runs.
         let log = path.with_extension("log");
         std::fs::write(&log, "warn: x\n").unwrap();
         // Not even when a suspended one holds the start lock.
         let _starting = Lock::try_acquire(&path.with_extension("starting")).unwrap();
         let began = Instant::now();
-        assert!(!start(Path::new("/nonexistent/rexroster"), &[], &path).unwrap());
+        assert!(!start(Path::new("/nonexistent/rexroster"), &[], &only(&path)).unwrap());
         assert!(began.elapsed() < Duration::from_secs(1), "waited");
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "warn: x\n");
     }
@@ -1788,7 +1925,7 @@ esac"#,
         let (tx, rx) = mpsc::channel();
         let remotes = [Source::parse("bert:session:away").unwrap()];
         let rex = Command::new("/nonexistent/rex");
-        let err = run_with(rex, Notify::Cases, &remotes, &path, reporter(tx)).unwrap_err();
+        let err = run_with(rex, Notify::Cases, &remotes, &only(&path), reporter(tx)).unwrap_err();
         assert!(
             format!("{err:#}").starts_with("running rex do: "),
             "{err:#}"
@@ -1806,7 +1943,7 @@ esac"#,
         let remotes = [Source::parse("bert:session:away").unwrap()];
         let mut rex = Command::new("sh");
         rex.args(["-c", "exit 3", "rex"]);
-        let err = run_with(rex, Notify::Cases, &remotes, &path, reporter(tx)).unwrap_err();
+        let err = run_with(rex, Notify::Cases, &remotes, &only(&path), reporter(tx)).unwrap_err();
         assert_eq!(format!("{err:#}"), "rex do ended: exit status: 3");
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(10)).unwrap(),
@@ -1851,7 +1988,7 @@ esac"#,
             let signal = stream.wait().unwrap().signal();
             let _ = tx.send((source.name().to_owned(), held, signal));
         };
-        run_with(rex, Notify::Cases, &remotes, &path, follow).unwrap();
+        run_with(rex, Notify::Cases, &remotes, &only(&path), follow).unwrap();
         let mut got: Vec<_> = (0..2)
             .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
             .collect();
@@ -1871,7 +2008,7 @@ esac"#,
     fn start_reports_an_exe_that_will_not_start() {
         let dir = lock::temp_dir("watch-start-fail");
         let path = dir.join("watch.lock");
-        let err = start(Path::new("/nonexistent/rexroster"), &[], &path).unwrap_err();
+        let err = start(Path::new("/nonexistent/rexroster"), &[], &only(&path)).unwrap_err();
         assert!(
             format!("{err:#}")
                 .starts_with("couldn't start the watcher: starting /nonexistent/rexroster watch: "),
@@ -1884,7 +2021,7 @@ esac"#,
         let dir = lock::temp_dir("watch-start-dies");
         lock::make_dir(&dir).unwrap();
         let (path, exe) = (dir.join("watch.lock"), dir.join("rexroster"));
-        let start = || start(&exe, &[], &path);
+        let start = || start(&exe, &[], &only(&path));
         for (says, why) in [
             ("warn: x\nError: no server\nTo run one, do y\n", "no server"),
             (
@@ -1918,7 +2055,7 @@ esac"#,
         lock::make_dir(&dir).unwrap();
         let (path, exe) = (dir.join("watch.lock"), dir.join("rexroster"));
         let log = path.with_extension("log");
-        let start = || start(&exe, &[], &path);
+        let start = || start(&exe, &[], &only(&path));
         // Cleared in between, as a later start does when this one is slow.
         let clears = format!(": > '{}'", log.display());
         sh_script(
@@ -1958,7 +2095,7 @@ esac"#,
         let dir = lock::temp_dir("watch-start-stuck");
         let path = dir.join("watch.lock");
         let _starting = Lock::acquire(&path.with_extension("starting")).unwrap();
-        let err = start(Path::new("/nonexistent/x"), &[], &path).unwrap_err();
+        let err = start(Path::new("/nonexistent/x"), &[], &only(&path)).unwrap_err();
         assert!(
             format!("{err:#}").contains("is still starting it"),
             "{err:#}"
@@ -1971,7 +2108,7 @@ esac"#,
         let path = dir.join("watch.lock");
         let starting = Lock::acquire(&path.with_extension("starting")).unwrap();
         std::thread::scope(|s| {
-            let waits = s.spawn(|| start(Path::new("/nonexistent/x"), &[], &path));
+            let waits = s.spawn(|| start(Path::new("/nonexistent/x"), &[], &only(&path)));
             std::thread::sleep(Duration::from_millis(200));
             let _watcher = Lock::acquire(&path).unwrap();
             drop(starting);
@@ -1990,7 +2127,7 @@ esac"#,
                 drop(held);
             });
             let rex = Command::new("/nonexistent/rex");
-            run(rex, Notify::None, &[], &path).unwrap_err();
+            run(rex, Notify::None, &[], &only(&path)).unwrap_err();
         });
     }
 
@@ -2003,7 +2140,7 @@ esac"#,
         let ran = dir.join("ran");
         let body = r#"echo x >> "$ran"; echo "Error: no $(wc -l < "$ran" | tr -d ' ')" >&2; sleep 0.4; exit 4"#;
         sh_script(&exe, &format!("ran='{}'; {body}", ran.display()));
-        let start = || format!("{:#}", start(&exe, &[], &path).unwrap_err());
+        let start = || format!("{:#}", start(&exe, &[], &only(&path)).unwrap_err());
         std::thread::scope(|s| {
             let first = s.spawn(start);
             for _ in 0..1000 {
@@ -2053,7 +2190,7 @@ esac"#,
             ),
         );
         let args = ["--source".to_owned(), "bert:session:away".to_owned()];
-        assert!(!start(&exe, &args, &path).unwrap());
+        assert!(!start(&exe, &args, &only(&path)).unwrap());
         // The probe is let go: the new watcher takes the lock itself.
         assert!(lock::freed(&path));
         let got = (0..1000)
@@ -2293,6 +2430,39 @@ exit {code}"#,
             ]
         );
         assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
+    }
+
+    #[test]
+    fn a_renamed_worker_has_its_new_name_in_the_next_case() {
+        use crate::rex::fake::Fake;
+        let rex = Fake::default();
+        worker(&rex, "docs", "working");
+        let cases = FakeCases::default();
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(false).unwrap();
+        // Rex tells of a new name only as a change of the view.
+        n.apply(Event::ViewChanged);
+        worker(&rex, "notes", "working");
+        let listed = || rex.params("session.list_blocks").len();
+        n.apply(root("block:w", "working"));
+        assert_eq!(listed(), 1);
+        *cases.open.borrow_mut() = Some(Opened::Failed);
+        n.apply(root("block:w", "blocked"));
+        n.apply(root("block:w", "blocked"));
+        assert_eq!(listed(), 2, "once for each change");
+        // It gets another name before the case can open.
+        n.apply(Event::ViewChanged);
+        worker(&rex, "draft", "blocked");
+        n.blocks.get_mut("block:w").unwrap().reopen_at = Some(Instant::now());
+        n.reread_due();
+        let log = cases.log.borrow();
+        assert_eq!(
+            [&log[0], &log[log.len() - 1]],
+            [
+                "open bert/notes: Allow push?",
+                "open bert/draft: Allow push?"
+            ]
+        );
     }
 
     #[test]

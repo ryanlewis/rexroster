@@ -164,7 +164,7 @@ fn run_watch(flagged: &[Source]) -> Result<()> {
         rex::Cli::new().command(),
         opts.notify,
         &remote,
-        &watch::lock_path(),
+        &watch::locks(&rex::Cli::new().no_autostart()),
     )
 }
 
@@ -298,7 +298,8 @@ fn start_watcher(exe: &Path, args: &[String], session: &str, lead: &str) {
     if !opts.watch {
         return;
     }
-    let started = watch::start(exe, args, &watch::lock_path());
+    let locks = watch::locks(&rex::Cli::new().no_autostart());
+    let started = watch::start(exe, args, &locks);
     watch::note(&pin::path(&lock::dir(), session, lead), &started);
     if let Err(err) = started {
         eprintln!("rexroster: {err:#}");

@@ -107,6 +107,14 @@ pub struct Cli {
     autostart: bool,
 }
 
+/// A running Rex server, as it describes itself.
+pub struct Server {
+    /// Another one each time the server starts.
+    pub instance: String,
+    /// Where it listens. Rex sets `$REX_SERVER` to this in its panes.
+    pub address: String,
+}
+
 impl Cli {
     /// `$REX_BIN_DIR/rex` when it exists (Rex sets it in every block), else `rex` on `PATH`.
     pub fn new() -> Self {
@@ -157,6 +165,24 @@ impl Cli {
             cmd.args(["-S", server, "--timeout", REMOTE_TIMEOUT]);
         }
         cmd
+    }
+
+    /// The server that `$REX_SERVER` leads to, or with `unset` the one that
+    /// none leads to. `None` if it doesn't say in time.
+    pub fn server(&self, unset: bool) -> Option<Server> {
+        let mut cmd = self.command();
+        if unset {
+            cmd.env_remove("REX_SERVER");
+        }
+        cmd.args(["api", "call", "server.status", "{}", "--timeout", "2s"]);
+        let out = cmd.stdin(Stdio::null()).output().ok()?;
+        let status: Value = serde_json::from_slice(&out.stdout).ok()?;
+        let listeners = status["listeners"].as_array()?;
+        let own = listeners.iter().find(|l| l["primary"] == true)?;
+        Some(Server {
+            instance: status["instance_id"].as_str()?.to_owned(),
+            address: own["endpoint"].as_str()?.to_owned(),
+        })
     }
 
     fn run(&self, args: &[&str]) -> Result<Value> {
