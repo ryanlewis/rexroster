@@ -24,3 +24,10 @@ unicode-width = "=0.2.3"
 [lints.clippy]
 # A list longer than a u16 must not wrap a screen coordinate.
 cast_possible_truncation = "warn"
+
+# Makes the installed binary smaller. Not `panic = "abort"`: rexroster unwinds
+# to put the terminal back and stop its children, also after a panic.
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
