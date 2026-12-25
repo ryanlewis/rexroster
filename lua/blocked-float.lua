@@ -42,7 +42,7 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 
 -- block_id -> { session = id, case = id, label = text, msg = text, asking = bool,
 --               moving = bool, ending = bool, unseen = bool, by_hand = bool,
---               check = bool, tried = n, told = bool }
+--               check = bool, tried = n, since = n, told = bool }
 -- `case` is nil until `cases` opened one, and false if it may have.
 -- `msg` is the prompt it was floated for, which tells it from a later one.
 -- `asking` is set from before `cases` is asked until it gives an id.
@@ -50,8 +50,8 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 -- `ending` is set once the block moved on, until it is out of view.
 -- `unseen` marks a block that couldn't be floated yet.
 -- `by_hand` marks one that was placed by hand meanwhile. It isn't ours to hide.
--- `tried` is the number of the last call that failed, for this block or, if
--- its case wasn't asked for yet, before the last retry. The lowest goes first.
+-- `tried` is the number of the last `cases open` that failed, and `since` is
+-- when the block began to wait for the next one.
 -- `told` is set once the log says that the session has no window.
 -- `check` marks a block the scan is to look at: one from the state file, or one
 -- a failed call left in doubt.
@@ -162,7 +162,7 @@ local failures, due, retrying = 0, 0, false
 local call_cases
 local function try_again(o)
   failures = failures + 1
-  o.tried = failures
+  o.tried, o.since = failures, rex.time.monotonic()
   if retrying then return end
   retrying = true
   rex.after(RESCAN_SECS, function()
@@ -206,7 +206,7 @@ local function open_missing_cases()
   repeat
     f = nil
     for _, g in pairs(floated) do
-      if g.case == nil and not g.check and is_due(g) and (not f or (g.tried or 0) < (f.tried or 0)) then f = g end
+      if g.case == nil and not g.check and is_due(g) and (not f or (g.since or 0) < (f.since or 0)) then f = g end
     end
     if f then open_case(f) end
   until slow or not f
@@ -285,7 +285,8 @@ local function float(session_id, block_id, msg)
     return
   end
   floated[block_id] = f
-  f.session, f.label, f.msg, f.tried = session_id, d.block.label or block_id, msg, f.tried or due
+  f.session, f.label, f.msg = session_id, d.block.label or block_id, msg
+  f.since = f.since or rex.time.monotonic()
   local a, _
   a, err = anchor(session_id)
   if a then
@@ -390,7 +391,7 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
     local f, msg = floated[ctx.block_id], ev.record.msg
     if f and not f.case and not f.check and (f.msg or "") ~= (msg or "") and is_on(ctx, msg) then
       -- The case that didn't open was for another prompt.
-      f.msg, f.case, f.tried = msg, nil, due
+      f.msg, f.case, f.tried = msg, nil, nil
     elseif not f and not waiting[ctx.block_id] and is_on(ctx, msg) then
       local err = float(ctx.session_id, ctx.block_id, msg)
       if err then look_again(err) end
