@@ -1955,7 +1955,7 @@ pub fn glyph(state: &str, elapsed: Duration) -> (&'static str, Style) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Row;
+    use crate::model::{Meta, Row};
     use crate::rex::fake::Fake;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1972,6 +1972,8 @@ mod tests {
             msg: "Running tests".into(),
             task: None,
             host: None,
+            meta: Meta::default(),
+            cleared: false,
         }
     }
 
@@ -2554,6 +2556,8 @@ mod tests {
             msg: msg.into(),
             task: None,
             host: None,
+            meta: Meta::default(),
+            cleared: false,
         }
     }
 
@@ -2655,6 +2659,31 @@ mod tests {
         assert_eq!(a.shown_error(), None);
         assert_eq!(a.remotes[0].generation, 2);
         a.on_feed((0, 2, Some(Event::BlockClosed("block:b".into(), None))));
+        assert!(a.done(now()));
+    }
+
+    #[test]
+    fn a_worker_that_clears_its_records_keeps_its_row_and_the_roster() {
+        let (local, bert) = (Fake::default(), Fake::default());
+        let mut a = with_remote(&local, &bert);
+        a.on_feed((0, 1, Some(Event::BlockClosed("block:b".into(), None))));
+        let line = json!({"type": "session_event", "payload": {"event": {
+            "type": "block_event", "payload": {
+                "block_id": "block:a", "name": "program_status_removed",
+                "payload": {"ids": ["", "meta"], "reason": "clear"}}}}});
+        let cleared = crate::events::parse(&line.to_string());
+        a.handle(Msg::Rex(cleared), &[], &mut Needs::default())
+            .unwrap();
+        assert!(!a.done(now()));
+        let rows = a.rows(now());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "starting");
+        assert_eq!(rows[0].task.as_deref(), Some("t"));
+        // It lists the block again, and closes with it.
+        a.model.refresh(&local, "s", now()).unwrap();
+        assert!(!a.done(now()));
+        local.on("session.list_blocks", json!({"blocks": []}));
+        a.model.refresh(&local, "s", now()).unwrap();
         assert!(a.done(now()));
     }
 

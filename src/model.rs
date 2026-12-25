@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::events::Event;
 use crate::rex::{self, Rex};
@@ -77,7 +77,10 @@ impl Meta {
         if r.app != "rexlead" {
             return None;
         }
-        let v: Value = serde_json::from_str(r.msg.as_deref()?).ok()?;
+        Self::from_json(&serde_json::from_str(r.msg.as_deref()?).ok()?)
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
         Some(Self {
             lead: v["lead"].as_str()?.to_owned(),
             task: v["task"]
@@ -89,6 +92,10 @@ impl Meta {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
         })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({"lead": self.lead, "task": self.task, "cwd": self.cwd})
     }
 }
 
@@ -206,6 +213,17 @@ struct Block {
     label: String,
     placed: bool,
     records: HashMap<String, Record>,
+    /// The last meta record that named a lead. It outlives the record: a
+    /// program may clear its records and run on, as Claude Code does when
+    /// the user trusts its folder.
+    meta: Option<Meta>,
+    /// What an earlier run knew as `meta`. It counts once the block turns
+    /// out to hold a record: a restarted Rex brings blocks back as plain
+    /// shells, which hold none.
+    recalled: Option<Meta>,
+    /// Whether the program cleared its root record, and nothing since says
+    /// whether it runs on.
+    cleared: bool,
     /// When the effective state last changed, in Unix seconds.
     since: Option<u64>,
     /// See [`Row::changed`].
@@ -222,14 +240,10 @@ struct Block {
 }
 
 impl Block {
-    fn meta(&self) -> Option<Meta> {
-        Meta::from_record(self.records.get("meta")?)
-    }
-
     /// Whether it may be a worker for all we know: its records couldn't be
-    /// read, and no event brought its meta record.
+    /// read, and no event showed whose it is.
     fn unread(&self) -> bool {
-        self.retry.is_some() && self.meta().is_none()
+        self.retry.is_some() && self.meta.is_none()
     }
 
     /// The root record's state, except that an idle or done root shows its
@@ -274,6 +288,10 @@ impl Block {
     }
 
     fn set_record(&mut self, id: String, record: Record, now: u64, changed: Option<u64>) {
+        let recalled = self.recalled.take();
+        let named = (id == "meta").then(|| Meta::from_record(&record)).flatten();
+        self.meta = named.or(self.meta.take()).or(recalled);
+        self.cleared &= !matches!(id.as_str(), "" | "meta");
         self.track(record.updated_at.unwrap_or(now), changed, |b| {
             b.records.insert(id, record);
         });
@@ -281,8 +299,9 @@ impl Block {
 
     /// Take `records` from a `program_status` answer. With `all` they
     /// replace the block's own: those missing are removed and changed ones
-    /// set. Without, only records the block hasn't got are set, as an event
-    /// may already have brought a newer one.
+    /// set, and a block left with none is nobody's worker. Without, only
+    /// records the block hasn't got are set, as an event may already have
+    /// brought a newer one.
     fn load_records(&mut self, records: Vec<(String, Record)>, now: u64, all: bool) {
         if all {
             let gone: Vec<String> = self
@@ -294,6 +313,9 @@ impl Block {
             for rid in gone {
                 self.remove_record(&rid, now, None);
             }
+            if records.is_empty() {
+                self.meta = None;
+            }
         }
         for (rid, record) in records {
             if (all && self.records.get(&rid) != Some(&record)) || !self.records.contains_key(&rid)
@@ -302,6 +324,7 @@ impl Block {
                 self.set_record(rid, record, now, at);
             }
         }
+        self.recalled = None;
     }
 }
 
@@ -337,6 +360,11 @@ pub struct Row {
     pub msg: String,
     /// The task from the meta record.
     pub task: Option<String>,
+    /// The meta record that made it our worker.
+    pub meta: Meta,
+    /// Whether it is `starting` because its program cleared its records,
+    /// which it does both when it ends and when it runs on.
+    pub cleared: bool,
     /// The source the worker runs in, for a worker outside the lead's own
     /// session: see [`crate::source::Source::name`].
     pub host: Option<String>,
@@ -396,6 +424,12 @@ impl Model {
             dropped: HashMap::new(),
             closed: HashSet::new(),
         }
+    }
+
+    /// Take `block` for the worker `meta` says it was in an earlier run, if
+    /// the first listing has it with a record.
+    pub fn recall(&mut self, block: String, meta: Meta) {
+        self.blocks.entry(block).or_default().recalled = Some(meta);
     }
 
     /// The block, added under the label it had if it isn't there.
@@ -459,9 +493,12 @@ impl Model {
                 self.entry(block).set_record(id, record, now, Some(now));
                 Needs::default()
             }
-            Event::StatusRemoved { block, ids } => {
+            Event::StatusRemoved { block, ids, clear } => {
                 if let Some(b) = self.blocks.get_mut(&block) {
                     for id in ids {
+                        if id.is_empty() {
+                            b.cleared = clear;
+                        }
                         b.remove_record(&id, now, Some(now));
                     }
                 }
@@ -632,10 +669,10 @@ impl Model {
         }
     }
 
-    /// Whether a block's meta record names our lead. The lead and the
+    /// Whether a block's last meta record names our lead. The lead and the
     /// roster are never in `blocks`, so this is all a worker needs.
     fn is_ours(&self, b: &Block) -> bool {
-        b.meta().is_some_and(|m| m.lead == self.lead)
+        b.meta.as_ref().is_some_and(|m| m.lead == self.lead)
     }
 
     /// Whether any of our workers is live.
@@ -651,11 +688,11 @@ impl Model {
         self.workers()
             .map(|(id, b)| {
                 let root = b.records.get("");
-                let meta = b.meta();
-                let cwd = meta.as_ref().and_then(|m| m.cwd.clone());
+                let meta = b.meta.clone().unwrap_or_default();
+                let cwd = meta.cwd.clone();
                 // The task gets the same rewrite as the message, so the
                 // expanded view still sees them as equal and shows one.
-                let task = meta.and_then(|m| m.task).map(|t| match &cwd {
+                let task = meta.task.clone().map(|t| match &cwd {
                     Some(cwd) => strip_cwd(&t, cwd),
                     None => t,
                 });
@@ -677,6 +714,8 @@ impl Model {
                         }
                     },
                     task,
+                    meta,
+                    cleared: b.cleared,
                     host: None,
                 }
             })
@@ -720,7 +759,7 @@ impl Model {
     /// records can't be read, for a while: see [`Retry::holds`].
     pub fn should_exit(&self, now: u64) -> bool {
         let starting = self.blocks.values().any(|b| {
-            b.meta().is_none()
+            b.meta.is_none()
                 && b.created
                     .is_some_and(|t| now.saturating_sub(t) < STARTUP_GRACE_SECS)
         });
@@ -824,7 +863,6 @@ mod tests {
     use super::*;
     use crate::events;
     use crate::rex::fake::Fake;
-    use serde_json::json;
 
     const LEAD: &str = "block:lead";
     /// When the worker's first record landed in the fixture.
@@ -1401,6 +1439,7 @@ mod tests {
             Event::StatusRemoved {
                 block: "block:a".into(),
                 ids: vec!["sub".into()],
+                clear: false,
             },
             22,
         );
@@ -1648,6 +1687,12 @@ mod tests {
                 msg: "Reading".into(),
                 task: Some("t".into()),
                 host: None,
+                meta: Meta {
+                    lead: LEAD.into(),
+                    task: Some("t".into()),
+                    cwd: None,
+                },
+                cleared: false,
             }]
         );
         // The lead is never asked for its status.
@@ -1756,6 +1801,7 @@ mod tests {
             Event::StatusRemoved {
                 block: "block:a".into(),
                 ids: vec![String::new()],
+                clear: false,
             },
             600,
         );
@@ -1768,6 +1814,7 @@ mod tests {
         Event::StatusRemoved {
             block: block.into(),
             ids: vec![id.into()],
+            clear: false,
         }
     }
 

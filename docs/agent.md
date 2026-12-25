@@ -203,6 +203,13 @@ prints the stops and closes it missed, once, and repeats no line it already
 printed, a worker still blocked included. Without `--reports`, a restart
 reports only the workers already blocked or in error.
 
+Claude Code clears a worker's status, the record that names you included, when
+its "trust this folder" prompt is answered and when it exits. A running
+`events` or roster still knows the worker is yours, and so does an `events`
+restarted with the same `--reports`. `<name> exited` can come 10 s late then,
+as the worker may run on. One started fresh after the prompt was answered
+can't tell and leaves the worker out, so start `events` before you answer it.
+
 ## The watcher
 
 `rexroster watch` runs in the background, one per user per Rex server; `spawn`
