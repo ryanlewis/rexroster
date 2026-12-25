@@ -183,7 +183,7 @@ rex do roster_show_worker block=fix-login   # a block id or label
 `rexroster watch` floats a detached worker into view when it is waiting on you, and puts it back when it moves on:
 
 - When a detached block's own status record turns `blocked` (for example a Claude Code permission prompt), the watcher moves it into its session's active window as a large floating pane.
-- When the record turns to any other state, or goes away, the watcher detaches the block again. A sub-task record going away (a Claude Code subagent finishing, say) changes nothing. If the block closed, there is nothing to do.
+- When the record turns to any other state, or goes away, the watcher detaches the block again. A sub-task record going away (a Claude Code subagent finishing, say) changes nothing. Rex keeps a limited number of records for each block, and drops the oldest when there are more. A record lost that way still counts: the block stays in view until its record is set again, Rex says that its program ended, or it closes. If the program ends and leaves only idle or done records, Rex says nothing, so hide the pane yourself then. If the block closed, there is nothing to do.
 - Blocks that are already in a window are left alone.
 - If the session has no window, or Rex can't move the block, the worker can't float yet. With `notify = "cases"` it gets its case all the same. With `notify = "none"` only a line in the watcher's log says so, so run `rexroster watch` in a terminal to see it. The worker floats once the session has a window.
 - When the watcher starts, it floats the detached blocks that are blocked already.

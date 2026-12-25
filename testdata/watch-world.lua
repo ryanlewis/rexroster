@@ -206,6 +206,16 @@ local function set(id, state, msg)
   local f = handlers["terminal.program_status_changed"]
   if f then run_handler(f, { session_id = blocks[id].session, block_id = id }, { record = blocks[id].records[1] }) end
 end
+-- Rex removes a block's records `ids`: its own, or a subagent's.
+local function remove(id, ids, reason)
+  local f = handlers["terminal.program_status_removed"]
+  if f then run_handler(f, { session_id = blocks[id].session, block_id = id }, { ids = ids, reason = reason }) end
+end
+-- Newer records push the block's own out.
+local function evict(id)
+  blocks[id].records = { { id = "sub", state = "working" } }
+  remove(id, { "" }, "evicted")
+end
 local function close(id)
   local old = blocks[id].session
   blocks[id] = nil

@@ -466,7 +466,7 @@ fn is_gone(rex: &dyn Rex, session: &str, block: &str, pid: Option<u64>) -> Optio
 
 /// The records in a `program_status` answer, with their ids. Entries
 /// without a state aren't records.
-fn status_records(status: &Value) -> Vec<(String, Record)> {
+pub fn status_records(status: &Value) -> Vec<(String, Record)> {
     status["records"]
         .as_array()
         .into_iter()
