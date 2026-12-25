@@ -185,32 +185,6 @@ pub struct BlockInfo {
     pub flavor: Option<String>,
 }
 
-/// Shells Rex may start in a pane, besides `$SHELL`.
-const SHELLS: [&str; 13] = [
-    "ash", "bash", "csh", "dash", "elvish", "fish", "ksh", "mksh", "nu", "pwsh", "sh", "tcsh",
-    "zsh",
-];
-
-pub fn is_shell(name: &str) -> bool {
-    let own = std::env::var_os("SHELL").map(PathBuf::from);
-    SHELLS.contains(&name) || own.is_some_and(|s| s.file_name() == Some(OsStr::new(name)))
-}
-
-/// Whether the program a pane started with is in front, by its `process`
-/// answer.
-pub fn child_in_front(process: &Value) -> bool {
-    process["child"]["pid"] == process["foreground"]["pid"]
-}
-
-/// Whether a pane is at the prompt of its own shell, by its `process` answer.
-/// Rex starts that as a login shell, named `-zsh` say; a script that a block
-/// was made to run is not one.
-pub fn at_prompt(process: &Value) -> bool {
-    let front = &process["foreground"];
-    let is = |key: &str, test: fn(&str) -> bool| front[key].as_str().is_some_and(test);
-    child_in_front(process) && is("name", is_shell) && is("argv0", |a| a.starts_with('-'))
-}
-
 /// The session holding `block`, as `target.resolve` finds it. The error is
 /// Rex's reason when the block is not found.
 pub fn session_of_block(rex: &dyn Rex, block: &str) -> Result<String> {
@@ -256,6 +230,32 @@ fn parse_blocks(v: &Value) -> Option<Vec<BlockInfo>> {
         })
         .collect();
     Some(blocks)
+}
+
+/// Shells Rex may start in a pane, besides `$SHELL`.
+const SHELLS: [&str; 13] = [
+    "ash", "bash", "csh", "dash", "elvish", "fish", "ksh", "mksh", "nu", "pwsh", "sh", "tcsh",
+    "zsh",
+];
+
+pub fn is_shell(name: &str) -> bool {
+    let own = std::env::var_os("SHELL").map(PathBuf::from);
+    SHELLS.contains(&name) || own.is_some_and(|s| s.file_name() == Some(OsStr::new(name)))
+}
+
+/// Whether the program a pane started with is in front, by its `process`
+/// answer.
+pub fn child_in_front(process: &Value) -> bool {
+    process["child"]["pid"] == process["foreground"]["pid"]
+}
+
+/// Whether a pane is at the prompt of its own shell, by its `process` answer.
+/// Rex starts that as a login shell, named `-zsh` say; a script that a block
+/// was made to run is not one.
+pub fn at_prompt(process: &Value) -> bool {
+    let front = &process["foreground"];
+    let is = |key: &str, test: fn(&str) -> bool| front[key].as_str().is_some_and(test);
+    child_in_front(process) && is("name", is_shell) && is("argv0", |a| a.starts_with('-'))
 }
 
 /// The window that holds a block, from a `session.view` snapshot.
