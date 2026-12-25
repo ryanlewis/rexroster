@@ -159,22 +159,6 @@ impl Cli {
         cmd
     }
 
-    /// The address of the server that `$REX_SERVER` leads to, or with `unset`
-    /// of the one that none leads to: where it listens, which is also what Rex
-    /// sets `$REX_SERVER` to in its panes. `None` if it doesn't say in time.
-    pub fn server_address(&self, unset: bool) -> Option<String> {
-        let mut cmd = self.command();
-        if unset {
-            cmd.env_remove("REX_SERVER");
-        }
-        cmd.args(["api", "call", "server.status", "{}", "--timeout", "2s"]);
-        let out = cmd.stdin(Stdio::null()).output().ok()?;
-        let status: Value = serde_json::from_slice(&out.stdout).ok()?;
-        let listeners = status["listeners"].as_array()?;
-        let own = listeners.iter().find(|l| l["primary"] == true)?;
-        own["endpoint"].as_str().map(str::to_owned)
-    }
-
     fn run(&self, args: &[&str]) -> Result<Value> {
         let out = self
             .command()

@@ -463,12 +463,12 @@ fn only_what_a_person_runs_may_start_a_rex_server() {
     without_session(&rig, &["open", LEAD]);
     rig.wait_for_the_watcher();
     let mut want = all(&["block", "session.list_blocks", "target.resolve"], "unset");
-    want.splice(1..1, all(&["do", "server.status"], "false"));
+    want.insert(1, "do false".into());
     assert_eq!(autostart(&rig), want);
 
     let rig = Rig::new("autostart-watch");
     rig.run(&["watch"]);
-    assert_eq!(autostart(&rig), ["do unset", "server.status false"]);
+    assert_eq!(autostart(&rig), ["do unset"]);
 }
 
 // --- watch -----------------------------------------------------------------
@@ -502,19 +502,18 @@ exit 9"#;
     let out = rig.run(&["watch", "--source", ":session:other"]);
     assert_eq!(out.code, Some(3));
     assert_eq!(out.stderr, "");
-    let status = "api  server.status {}";
-    let started = "do  --all REX_SESSION=unset";
-    assert_eq!(rig.log(), [status, started]);
+    assert_eq!(rig.log(), ["do  --all REX_SESSION=unset"]);
     // A second watcher, while the lock is held, exits quietly.
     let locks = rig.lock_files(|name| name.starts_with("watch-"));
-    assert_eq!(locks.len(), 1, "{locks:?}");
+    // The second is what an older rexroster would hold.
+    assert_eq!(locks.len(), 2, "{locks:?}");
     let held = std::fs::File::open(&locks[0]).unwrap();
     // Not `lock`: a holder leaked by the first run must fail the test, not hang it.
     held.try_lock().unwrap();
     let out = rig.run(&["watch"]);
     assert_eq!(out.code, Some(0));
     assert_eq!(out.stderr, "");
-    assert_eq!(rig.log(), [status, started, status]);
+    assert_eq!(rig.log().len(), 1);
 }
 
 #[test]
@@ -522,10 +521,10 @@ fn every_name_of_a_rex_server_gives_one_watcher() {
     let rig = Rig::new("watch-names");
     rig.config("");
     rig.roster_open();
-    // Two servers: one that is found with no `REX_SERVER` too, and one at /b.
-    let status = r#"case $REX_SERVER in */b) n=b ;; *) n=a ;; esac
-echo '{"listeners":[{"endpoint":"login-server:///x"},{"endpoint":"unix:///run/'$n'","primary":true}]}'"#;
-    std::fs::write(rig.root.join("fake/server.status.sh"), status).unwrap();
+    let run_dir = rig.root.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::os::unix::fs::symlink(&run_dir, rig.root.join("link")).unwrap();
+    let at = |dir: &str| format!("{}/{dir}/rex/server.sock", rig.root.display());
     let run_as = |server: Option<&str>, args: &[&str]| {
         let mut cmd = rig.cmd(args);
         if let Some(server) = server {
@@ -533,57 +532,38 @@ echo '{"listeners":[{"endpoint":"login-server:///x"},{"endpoint":"unix:///run/'$
         }
         assert_eq!(run(&mut cmd).code, Some(0));
     };
-    let locks = || rig.lock_files(|name| name.starts_with("watch-") && name.ends_with(".lock"));
     let started = || rig.log().iter().filter(|l| l.starts_with("do ")).count();
-    let of_a = [
-        None,
-        Some("/run/a"),
-        Some("unix:///run/a"),
-        Some("/link/to/a"),
-    ];
-    for server in of_a {
-        run_as(server, &["watch"]);
-        assert_eq!(locks().len(), 1, "{server:?}: {:?}", locks());
-    }
-    assert_eq!(started(), of_a.len());
-    let held = std::fs::File::open(&locks()[0]).unwrap();
-    held.try_lock().unwrap();
-    for server in of_a {
-        run_as(server, &["watch"]);
-        run_as(server, &["open", LEAD]);
-    }
-    assert_eq!(started(), of_a.len());
+    let (path, link) = (at("run"), format!("unix://{}", at("link")));
+    let same = [None, Some(&*path), Some(&*link)];
 
-    // Another server has its own, and so has one on another host, which may
-    // listen at the same address there.
-    run_as(Some("/run/b"), &["watch"]);
-    assert_eq!(locks().len(), 2);
-    run_as(Some("ssh://bert"), &["watch"]);
-    assert_eq!(locks().len(), 3);
-    assert_eq!(started(), of_a.len() + 2);
-
-    // A watcher of an older rexroster: named after `REX_SERVER`, here unset.
-    let old = rig.root.join("run/rexroster/watch-af63bd4c8601b7df.lock");
-    let old = std::fs::File::create_new(old).unwrap();
-    old.try_lock().unwrap();
-    drop(held);
-    for server in of_a {
-        run_as(server, &["watch"]);
-        run_as(server, &["open", LEAD]);
-    }
-    assert_eq!(started(), of_a.len() + 2);
-    run_as(Some("/run/b"), &["watch"]);
-    assert_eq!(started(), of_a.len() + 3);
-    drop(old);
-
-    // One that doesn't say gets the name it always had.
-    std::fs::write(rig.root.join("fake/server.status.sh"), "exit 1").unwrap();
+    // The first is the lock of a watcher of this build, the second that of an
+    // older rexroster with no `REX_SERVER`.
     run_as(None, &["watch"]);
-    assert_eq!(started(), of_a.len() + 4);
-    let calls = std::fs::read_to_string(rig.root.join("fake/autostart")).unwrap();
-    assert!(!calls.contains("server.status unset"), "{calls}");
-    let limits = std::fs::read_to_string(rig.root.join("fake/timeouts")).unwrap();
-    assert!(limits.lines().all(|l| l == "server.status 2s"), "{limits}");
+    assert_eq!(started(), 1);
+    let locks = rig.lock_files(|name| name.starts_with("watch-") && name.ends_with(".lock"));
+    assert_eq!(locks.len(), 2, "{locks:?}");
+    for lock in &locks {
+        let held = std::fs::File::open(lock).unwrap();
+        held.try_lock().unwrap();
+        for server in same {
+            run_as(server, &["watch"]);
+            run_as(server, &["open", LEAD]);
+        }
+        assert_eq!(started(), 1, "{lock:?}");
+    }
+
+    // Another server has its own, here and on another host.
+    let _held: Vec<_> = locks
+        .iter()
+        .map(|lock| {
+            let lock = std::fs::File::open(lock).unwrap();
+            lock.try_lock().unwrap();
+            lock
+        })
+        .collect();
+    run_as(Some(&at("other")), &["watch"]);
+    run_as(Some("ssh://bert"), &["watch"]);
+    assert_eq!(started(), 3);
 }
 
 #[test]
