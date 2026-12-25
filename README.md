@@ -64,13 +64,21 @@ Two `open` or `spawn` calls at the same time make only one roster: each holds a 
 
 ### The meta record
 
-`tag` writes this sequence to `/dev/tty` (to stdout if there is no terminal), then runs the command whether or not the write worked:
+`tag` clears the terminal's status records, so a failure left there by an earlier command doesn't show as this worker's. It then writes this sequence, and runs the command whether or not the write worked. Both go to `/dev/tty`, or to stdout if there is no terminal:
 
 ```text
 ESC ] 7501 ; state=idle:id=meta:app=rexlead:msg=<base64 of {"lead":…,"task":…,"cwd":…}> ESC \
 ```
 
 The roster lists a block only when this record names its own lead.
+
+Rex drops a record whose message, before base64, is over 2,048 bytes or holds a control character. So `tag` writes control characters as JSON escapes, and makes a longer record fit: it leaves out a `cwd` that would take more than half of it, then cuts the task and ends it with `…`. `<cmd>` still gets all of its arguments.
+
+If `<cmd>` can't be started, `tag` writes a second record, with the reason as its message, and exits with status 1. The roster then shows the worker as `✗` error, and `events` prints an `error:` line:
+
+```text
+ESC ] 7501 ; state=error:app=rexroster:msg=<base64 of the reason> ESC \
+```
 
 ## Remote sources
 
