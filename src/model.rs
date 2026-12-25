@@ -585,11 +585,13 @@ impl Model {
         listed
     }
 
-    /// Bring `blocks` in line with a listing: drop those it doesn't name,
+    /// Bring `blocks` in line with a listing, which only the terminals in it
+    /// count for: drop those it doesn't name,
     /// add new ones, and update labels and placement. Returns the blocks
     /// whose records to fetch: those never tried or whose retry is overdue,
     /// or with `all` every one. Each is in `blocks` when this returns.
-    fn take_listing(&mut self, list: Vec<rex::BlockInfo>, now: u64, all: bool) -> Vec<String> {
+    fn take_listing(&mut self, mut list: Vec<rex::BlockInfo>, now: u64, all: bool) -> Vec<String> {
+        list.retain(rex::BlockInfo::is_terminal);
         let mut fresh = Vec::new();
         if all {
             // A new stream says nothing of what came before it.
