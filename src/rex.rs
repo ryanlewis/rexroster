@@ -266,6 +266,26 @@ pub fn at_prompt(process: &Value) -> bool {
     child_in_front(process) && is("name", is_shell) && is("argv0", |a| a.starts_with('-'))
 }
 
+/// Whether nothing of the program `pid` is left in a pane, by its `process`
+/// answer. `pid` is what Rex called the foreground process as the program
+/// set a record: the program itself, or the shell script that runs it. One
+/// that is not known is gone when the pane is at its own prompt.
+pub fn is_gone(process: &Value, pid: Option<u64>) -> bool {
+    if process["child"].is_null() {
+        // A pane kept open after its command ended.
+        return !process["last_exit"].is_null();
+    }
+    let Some(pid) = pid else {
+        return at_prompt(process);
+    };
+    let front = &process["foreground"];
+    let started_by = process["ancestors"].as_array();
+    front["name"].as_str().is_some_and(is_shell)
+        && front["pid"].as_u64().is_some_and(|front| front != pid)
+        && (child_in_front(process)
+            || started_by.is_some_and(|a| a.iter().all(|p| p["pid"] != pid)))
+}
+
 /// The window that holds a block, from a `session.view` snapshot.
 pub fn window_of(view: &Value, block: &str) -> Option<String> {
     view["windows"].as_array()?.iter().find_map(|w| {

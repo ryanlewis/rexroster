@@ -46,6 +46,9 @@ pub const STARTUP_GRACE_SECS: u64 = 30;
 /// set one. After a restart, Rex brings blocks back as shells and resumes the
 /// program in them; Claude Code took up to 3 s.
 const HOLD_SECS: u64 = 10;
+/// How long Rex is asked that every [`HOLD_SECS`], and not every
+/// [`RETRY_MAX_SECS`].
+const ASK_OFTEN_SECS: u64 = 60;
 
 /// One program-status record.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,8 +86,8 @@ pub struct Meta {
     pub cwd: Option<String>,
     /// The app its last root record named. Not in the record: noted since.
     pub app: Option<String>,
-    /// The process that set that record: the same one when a suspended
-    /// program goes on.
+    /// The process that set its last record: the same one when a suspended
+    /// program goes on. Not saved, as a restarted Rex starts new ones.
     pub pid: Option<u64>,
 }
 
@@ -93,7 +96,8 @@ impl Meta {
         if r.app != "rexlead" {
             return None;
         }
-        Self::from_json(&serde_json::from_str(r.msg.as_deref()?).ok()?)
+        let meta = Self::from_json(&serde_json::from_str(r.msg.as_deref()?).ok()?)?;
+        Some(Self { pid: r.pid, ..meta })
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
@@ -231,6 +235,34 @@ impl Retry {
     }
 }
 
+/// When to ask Rex whether a worker's program is gone.
+#[derive(Debug, Clone, Copy)]
+struct Ask {
+    /// Since when it isn't known to run, in Unix seconds.
+    since: u64,
+    /// The next time.
+    at: u64,
+    /// Whether its records were removed, and not just never seen.
+    cleared: bool,
+}
+
+impl Ask {
+    fn from(since: u64, cleared: bool) -> Self {
+        let at = since + HOLD_SECS;
+        Self { since, at, cleared }
+    }
+
+    /// Asked at `now`, and it wasn't gone.
+    fn again(self, now: u64) -> Self {
+        let often = now.saturating_sub(self.since) < ASK_OFTEN_SECS;
+        let wait = if often { HOLD_SECS } else { RETRY_MAX_SECS };
+        Self {
+            at: now + wait,
+            ..self
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Block {
     label: String,
@@ -246,9 +278,9 @@ struct Block {
     /// brings blocks back as shells, which hold none unless it resumes their
     /// program.
     recalled: Option<Meta>,
-    /// When to ask Rex next whether its program is gone, in Unix seconds, as
-    /// it holds no root record to show that it runs.
-    ask: Option<u64>,
+    /// Set while nothing shows that its program runs, such as a new root
+    /// record.
+    ask: Option<Ask>,
     /// Set once its program ended: when it stops being a worker, in Unix
     /// seconds.
     forget: Option<u64>,
@@ -282,8 +314,10 @@ impl Block {
     /// Rex says its program is gone.
     fn gone(&mut self, now: u64) {
         self.ask = None;
-        // One without `meta` has shown no sign of the worker it was.
-        self.recalled = None;
+        // One whose process we know may only be suspended. One that an earlier
+        // run knew has shown no sign of the worker it was.
+        let recalled = self.recalled.take().filter(|m| m.pid.is_some());
+        self.meta = self.meta.take().or(recalled);
         if self.meta.is_some() {
             self.remove_record("", now, None);
             self.forget = Some(now);
@@ -302,7 +336,7 @@ impl Block {
             if main && self.meta.is_some() && self.forget.is_none() {
                 match why {
                     Removal::Ended => (self.ask, self.forget) = (None, Some(now + HOLD_SECS)),
-                    _ => self.ask = Some(now + HOLD_SECS),
+                    _ => self.ask = Some(Ask::from(now, true)),
                 }
             }
         }
@@ -377,7 +411,7 @@ impl Block {
         if let Some(root) = self.records.get("") {
             self.ask = None;
             if let Some(meta) = &mut self.meta {
-                (meta.app, meta.pid) = (Some(root.app.clone()), root.pid);
+                (meta.app, meta.pid) = (Some(root.app.clone()), root.pid.or(meta.pid));
             }
         }
     }
@@ -422,11 +456,12 @@ impl Block {
     }
 }
 
-/// Whether nothing of the worker's program is left in its pane. Without an
-/// answer it isn't gone: losing a worker is worse than listing one too many.
-fn is_gone(rex: &dyn Rex, session: &str, block: &str) -> bool {
-    let process = rex.block_call(session, block, "process");
-    process.is_ok_and(|p| rex::at_prompt(&p))
+/// Whether nothing of the worker's program, `pid` if known, is left in its
+/// pane. `None` without an answer, which doesn't make it gone: losing a worker
+/// is worse than listing one too many.
+fn is_gone(rex: &dyn Rex, session: &str, block: &str, pid: Option<u64>) -> Option<bool> {
+    let process = rex.block_call(session, block, "process").ok()?;
+    Some(rex::is_gone(&process, pid))
 }
 
 /// The records in a `program_status` answer, with their ids. Entries
@@ -635,7 +670,9 @@ impl Model {
         for id in self.take_listing(list, now, all) {
             self.read(rex, session, &id, now, start, all);
         }
-        self.ask(rex, session, now, start);
+        if now >= self.retry_from {
+            self.ask(rex, session, now, start);
+        }
         self.listed = true;
         self.note_workers(now);
         self.rest(start, now, 1);
@@ -674,27 +711,37 @@ impl Model {
         let records = status_records(&status);
         let get = |id: &str| records.iter().find(|(rid, _)| rid == id).map(|(_, r)| r);
         let (root, meta) = (get("").map(|r| r.app.clone()), get("meta").is_some());
-        // Events were missed, so its program may have ended unseen. A block
-        // with both records is a worker, whatever runs there.
-        let doubtful = (replace || block.recalled.is_some()) && !(meta && root.is_some());
+        // Events were missed, so its program may have ended unseen.
+        let missed = replace || block.recalled.is_some();
         let known = block.meta.as_ref().or(block.recalled.as_ref());
         let known = known.and_then(|m| m.app.clone());
         block.load_records(records, now, replace);
         if block.recalled.is_some() {
-            block.ask.get_or_insert(read + HOLD_SECS);
+            block.ask.get_or_insert(Ask::from(read, false));
         }
         let ours = block.meta.as_ref().is_some_and(|m| m.lead == self.lead);
+        // A block with both records is a worker, whatever runs there.
+        let rootless = !block.records.contains_key("");
+        let doubtful = rootless || (missed && !meta);
         if !doubtful || !ours || block.forget.is_some() {
             return;
         }
         let other = !meta && known.is_some() && root.is_some() && known != root;
-        if other || is_gone(rex, session, id) {
+        let pid = block.meta.as_ref().and_then(|m| m.pid);
+        let gone = if other {
+            Some(true)
+        } else {
+            is_gone(rex, session, id, pid)
+        };
+        if gone == Some(true) {
             block.gone(now);
+        } else if rootless || gone.is_none() {
+            block.ask.get_or_insert(Ask::from(read, false));
         }
     }
 
-    /// Ask whether the program is gone of each worker that has gone without a
-    /// root record for a while. It may wait in a dialog: Claude Code has more
+    /// Ask whether the program is gone of each worker that nothing has shown to
+    /// run for a while. It may wait in a dialog: Claude Code has more
     /// after its folder prompt, and sets no record for them. Those not reached
     /// within [`RETRY_PASS`] of `start`, when it was `now`, wait for the next
     /// pass.
@@ -702,7 +749,7 @@ impl Model {
         let blocks = self.blocks.iter();
         let mut due: Vec<(u64, String)> = blocks
             .filter(|(_, b)| self.is_awaited(b) || self.is_ours(b, now))
-            .filter_map(|(id, b)| Some((b.ask?, id.clone())))
+            .filter_map(|(id, b)| Some((b.ask?.at, id.clone())))
             .filter(|(at, _)| due(*at, now, RETRY_MAX_SECS))
             .collect();
         due.sort();
@@ -710,13 +757,14 @@ impl Model {
             if start.elapsed() >= RETRY_PASS {
                 break;
             }
-            let gone = is_gone(rex, session, &id);
-            let next = now + start.elapsed().as_secs() + RETRY_MAX_SECS;
             let block = self.blocks.get_mut(&id).expect("listed above");
-            if gone {
+            let known = block.meta.as_ref().or(block.recalled.as_ref());
+            let pid = known.and_then(|m| m.pid);
+            if is_gone(rex, session, &id, pid) == Some(true) {
                 block.gone(now);
             } else {
-                block.ask = Some(next);
+                let asked = now + start.elapsed().as_secs();
+                block.ask = block.ask.map(|a| a.again(asked));
             }
         }
     }
@@ -892,7 +940,10 @@ impl Model {
                     },
                     task,
                     meta,
-                    exited: b.forget.map(|_| true).or(b.ask.map(|_| false)),
+                    exited: b
+                        .forget
+                        .map(|_| true)
+                        .or(b.ask.filter(|a| a.cleared).map(|_| false)),
                     host: None,
                 }
             })
