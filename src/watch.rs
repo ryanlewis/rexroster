@@ -1964,6 +1964,20 @@ esac"#,
     }
 
     #[test]
+    fn start_looks_again_once_another_one_is_done() {
+        let dir = lock::temp_dir("watch-start-again");
+        let path = dir.join("watch.lock");
+        let starting = Lock::acquire(&path.with_extension("starting")).unwrap();
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| start(Path::new("/nonexistent/x"), &[], &path));
+            std::thread::sleep(Duration::from_millis(200));
+            let _watcher = Lock::acquire(&path).unwrap();
+            drop(starting);
+            assert!(!waits.join().unwrap().unwrap());
+        });
+    }
+
+    #[test]
     fn run_takes_a_lock_that_was_only_looked_at() {
         let dir = lock::temp_dir("watch-looked-at");
         let path = dir.join("watch.lock");
@@ -1990,7 +2004,10 @@ esac"#,
         let start = || format!("{:#}", start(&exe, &[], &path).unwrap_err());
         std::thread::scope(|s| {
             let first = s.spawn(start);
-            while !ran.exists() {
+            for _ in 0..1000 {
+                if ran.exists() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             let second = start();
