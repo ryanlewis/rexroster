@@ -3391,6 +3391,13 @@ end
              |floated b: q|open b: q|withdraw case-1|log: cases withdraw failed for case-1, trying again within 30 s: locked|withdraw case-1",
         ),
         (
+            "one that failed to withdraw is kept while another is withdrawn",
+            r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); start(); broken = { withdraw = { ok = false, code = 1, stderr = "locked" } }
+               set("a", "working"); broken = {}; set("b", "working"); tick()"#,
+            "floated a: p|floated b: q|open a: p|open b: q|sank a|withdraw case-1|log: cases withdraw failed for case-1, trying again within 30 s: locked\
+             |sank b|withdraw case-2|withdraw case-1",
+        ),
+        (
             "a case that is past withdrawing is let go",
             r#"block("a", "s1", "blocked", "p"); start(); broken = { withdraw = { ok = false, code = 3, stderr = "answered" } }
                set("a", "working"); tick(); start()"#,
@@ -3843,6 +3850,8 @@ local doing = {
   ["withdrawing again"] = { function()
     floated(); broken.withdraw = { ok = false, code = 1, stderr = "" }; set("a", "working"); broken = {}
   end, tick },
+  ["moving on after a slow open"] = { function() slow_cases = true; floated() end, function() set("a", "working") end },
+  ["withdrawing after the pause"] = { function() slow_cases = true; floated(); set("a", "working") end, tick },
   ["starting on another prompt"] = { function() floated("m"); kill(); set("a", "blocked", "o") end, start },
   ["starting on another prompt, hidden"] = { function()
     floated("m"); kill(); set("a", "blocked", "o"); blocks.a.placement, blocks.a.layer = "detached", nil
@@ -3887,7 +3896,7 @@ for name, d in pairs(doing) do
       die_in = nil
       if not done and err ~= "killed" then error(err) end
       kill()
-      broken = {}
+      broken, slow_cases = {}, false
       if blocks.a then block_now(want and "blocked" or "working", want or nil) end
       start()
       window("s1", true)
