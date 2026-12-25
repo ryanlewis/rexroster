@@ -99,6 +99,8 @@ pub trait Rex {
 pub struct Cli {
     bin: PathBuf,
     server: Option<String>,
+    /// Whether a command may start a Rex server when none runs.
+    autostart: bool,
 }
 
 impl Cli {
@@ -108,13 +110,21 @@ impl Cli {
             .map(|dir| PathBuf::from(dir).join("rex"))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("rex"));
-        Self { bin, server: None }
+        Self {
+            bin,
+            server: None,
+            autostart: true,
+        }
     }
 
     /// A CLI that runs `bin` in place of `rex`, for tests.
     #[cfg(test)]
     pub fn with_bin(bin: PathBuf) -> Self {
-        Self { bin, server: None }
+        Self {
+            bin,
+            server: None,
+            autostart: true,
+        }
     }
 
     /// The same CLI on `server`, a host's label or a server address; `None`
@@ -123,8 +133,21 @@ impl Cli {
         Self { server, ..self }
     }
 
+    /// The same CLI for a process that keeps running. It must not bring back a
+    /// server that someone stopped, so its commands fail when none runs.
+    pub fn no_autostart(self) -> Self {
+        Self {
+            autostart: false,
+            ..self
+        }
+    }
+
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.bin);
+        if !self.autostart {
+            // Not the flag: a `rex` that doesn't know it would fail.
+            cmd.env("REX_AUTOSTART", "false");
+        }
         if let Some(server) = &self.server {
             cmd.args(["-S", server, "--timeout", REMOTE_TIMEOUT]);
         }
