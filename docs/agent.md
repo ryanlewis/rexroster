@@ -145,8 +145,10 @@ rexroster pin "$REX_BLOCK" '<new name>'   # pin it and rename the session
 rexroster pin "$REX_BLOCK"                # keep the session's current name
 ```
 
-Without `pin`, a rename during a run is reverted. After 5 reverts in a minute
-the roster stops reverting for a while and shows why.
+Without `pin`, a rename during a run is reverted. One made while the roster was
+closed isn't kept either: with workers still running, a new roster goes by the
+old pin. After 5 reverts in a minute the roster stops reverting for a while and
+shows why.
 
 The user may have rexroster's palette actions loaded (`rexroster lua` prints
 them; `rexroster lua --loader` prints what Rex's init.lua loads them with): "Roster: Rename session…" renames through the pin,
@@ -273,8 +275,13 @@ rexroster events "$REX_BLOCK" --reports <dir> --source <host>:<session id>
 
 - Closing a shown worker's pane ends the worker. Hide it with
   `session.detach_block`, or let the watcher do it.
-- Detached blocks live only in the Rex server's memory. A server restart loses
-  every worker, and the roster with them.
+- A Rex server restart ends every worker, and the roster with them. Rex brings
+  their blocks back with the same ids and labels, but each runs a plain shell
+  and has no status records, so `events` and the roster no longer list them. A
+  server that was killed may not bring back the newest ones. Close each block
+  (see [Close a worker](#close-a-worker)) and spawn the work again; `spawn` or
+  `open` opens a new roster. The old roster's pane stays open, as a shell
+  labelled `shell`.
 - A pane has no real size until a client draws it. A detached block's `size`
   reports 80×24 with an empty `desired` list; don't trust it.
 - `session.float_block` and `session.focus_block` fail on a detached block.

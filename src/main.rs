@@ -192,15 +192,19 @@ fn run_roster(
     )
 }
 
-/// `rexroster open`: prints the new roster's layer id, if it opened one.
+/// `rexroster open`: prints the new roster's layer id, if it opened one, and
+/// warns on stderr when it couldn't pin the session name.
 fn run_open(session: &str, lead: &str, display: Display, flagged: Vec<Source>) -> Result<()> {
     let exe = std::env::current_exe().context("finding rexroster's own path")?;
     let mut flags = display.to_args();
     let source_flags = cli::Sources { list: flagged }.to_args();
     flags.extend(source_flags.iter().cloned());
-    let layer = launch::open(&rex::Cli::new(), session, lead, &exe, &flags, &lock::dir())?;
-    if let Some(layer) = layer {
+    let out = launch::open(&rex::Cli::new(), session, lead, &exe, &flags, &lock::dir())?;
+    if let Some(layer) = out.layer {
         println!("{layer}");
+    }
+    if let Some(err) = out.pin_error {
+        eprintln!("rexroster: the roster opened, but the session name isn't pinned: {err}");
     }
     start_watcher(&exe, &source_flags);
     Ok(())

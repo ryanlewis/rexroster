@@ -1,14 +1,14 @@
 //! `rexroster open` and `rexroster spawn`.
 
-use std::ffi::OsString;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::lock::Lock;
 use crate::pin;
-use crate::rex::{self, Rex, SHELL_FLAVOR};
+use crate::rex::{self, BlockInfo, Rex, SHELL_FLAVOR};
 use crate::size;
 
 /// Where the roster opens when the lead isn't a tiled pane: top right of the
@@ -20,6 +20,18 @@ pub const ROSTER_BOUNDS: [f64; 4] = [0.84, 0.02, 0.15, 0.12];
 /// The roster's block label once it is leaving, so `open` and `spawn` no
 /// longer take it for a live roster while its block closes.
 pub const LEAVING_LABEL: &str = "roster (closing)";
+
+/// The label Rex gives a plain shell's block, for a pane that was a roster's.
+const PLAIN_LABEL: &str = "shell";
+
+/// What macOS starts every terminal's program under.
+const LOGIN: &str = "login";
+
+/// Shells Rex may start in a pane it brings back, besides `$SHELL`.
+const SHELLS: [&str; 13] = [
+    "ash", "bash", "csh", "dash", "elvish", "fish", "ksh", "mksh", "nu", "pwsh", "sh", "tcsh",
+    "zsh",
+];
 
 /// The roster's block label: `roster-` and the last 6 characters of the lead's id.
 pub fn roster_label(lead: &str) -> String {
@@ -44,7 +56,105 @@ pub fn open_lock(pin: &Path) -> std::path::PathBuf {
     pin.with_extension("lock")
 }
 
-/// Open the lead's roster unless one is already open. Returns the new layer's id.
+/// Whether the pane of `block`, labelled as a roster, runs something else.
+/// After a restart the Rex server brings a roster's pane back with its label
+/// but running a shell, by then perhaps with another program in front.
+///
+/// Only something else seen there counts. A new roster has its label before
+/// its process is up, and a second roster is worse than a late one, so no
+/// process yet, or no readable answer, is not a dead roster. Nor is a roster
+/// that someone started from the shell. macOS runs every program under
+/// `login`, and a live roster there shows only that, so `login` in front says
+/// nothing.
+fn is_dead(rex: &dyn Rex, session: &str, block: &str, exe: &Path) -> bool {
+    let Ok(process) = rex.block_call(session, block, "process") else {
+        return false;
+    };
+    let (top, front) = (&process["child"], &process["foreground"]);
+    let (Some(top), Some(name)) = (top["name"].as_str(), front["name"].as_str()) else {
+        return false;
+    };
+    let roster = name == "rexroster" || front["path"].as_str().is_some_and(|p| Path::new(p) == exe);
+    // `open` or `spawn` run from the pane is in front of its shell.
+    let us = front["pid"] == std::process::id();
+    (top == LOGIN || is_shell(top)) && name != LOGIN && (us || !roster)
+}
+
+fn is_shell(name: &str) -> bool {
+    let own = std::env::var_os("SHELL").map(PathBuf::from);
+    SHELLS.contains(&name) || own.is_some_and(|s| s.file_name() == Some(OsStr::new(name)))
+}
+
+/// What a session's listing says about the lead's roster. Read once, with
+/// the open lock held, so pinning and opening go by the same answer.
+struct Listing {
+    blocks: Vec<BlockInfo>,
+    /// The lead's roster is open.
+    open: bool,
+    /// Some lead's roster is leaving.
+    leaving: bool,
+}
+
+/// Read the session's [`Listing`]. A dead roster's pane loses its label, so
+/// nothing takes it for a roster again; it stays open, as someone may be
+/// using its shell.
+fn listing(rex: &dyn Rex, session: &str, lead: &str, exe: &Path) -> Result<Listing> {
+    let label = roster_label(lead);
+    let blocks = rex::list_blocks(rex, session)?;
+    let (mut open, mut leaving) = (false, false);
+    for block in &blocks {
+        let live = match &block.label {
+            l if *l == label => &mut open,
+            l if l == LEAVING_LABEL => &mut leaving,
+            _ => continue,
+        };
+        if is_dead(rex, session, &block.id, exe) {
+            // If this fails the pane is found dead again next time.
+            let _ = rex.call(
+                "session.set_block_label",
+                json!({ "session_id": session, "block_id": block.id, "label": PLAIN_LABEL }),
+            );
+        } else {
+            *live = true;
+        }
+    }
+    Ok(Listing {
+        blocks,
+        open,
+        leaving,
+    })
+}
+
+/// Whether any of `blocks` is the lead's worker, by its meta record, or
+/// can't be read.
+fn may_have_workers(rex: &dyn Rex, session: &str, lead: &str, blocks: &[BlockInfo]) -> bool {
+    let is_ours = |status: &Value| {
+        let records = status["records"].as_array().into_iter().flatten();
+        records
+            .filter(|r| r["id"] == "meta" && r["app"] == "rexlead")
+            .filter_map(|r| serde_json::from_str::<Value>(r["msg"].as_str()?).ok())
+            .any(|meta| meta["lead"] == lead)
+    };
+    blocks.iter().filter(|b| b.id != lead).any(|b| {
+        rex.block_call(session, &b.id, "program_status")
+            .map_or(true, |status| is_ours(&status))
+    })
+}
+
+/// What [`open`] did.
+#[derive(Debug)]
+pub struct Opened {
+    /// The new roster's layer, or `None` when one is already open.
+    pub layer: Option<String>,
+    /// Why the session's label couldn't be pinned. The roster is open
+    /// regardless.
+    pub pin_error: Option<String>,
+}
+
+/// Open the lead's roster unless one is already open. A roster it creates
+/// keeps the name the session has now, unless a pin is already held (see
+/// [`pin_label`]).
+///
 /// `flags` are passed on to the roster's command line after `--lead <lead>`
 /// and `--pin-file <path>`. A lock in `lock_dir` keeps two opens at once from
 /// both creating a roster. The pin file's path goes on the command line
@@ -57,13 +167,27 @@ pub fn open(
     exe: &Path,
     flags: &[String],
     lock_dir: &Path,
-) -> Result<Option<String>> {
+) -> Result<Opened> {
     let _lock = Lock::acquire(&open_lock(&pin::path(lock_dir, session, lead)))?;
-    open_locked(rex, session, lead, exe, flags, lock_dir)
+    let listing = listing(rex, session, lead, exe)?;
+    if listing.open {
+        return Ok(Opened {
+            layer: None,
+            pin_error: None,
+        });
+    }
+    let pin_error = pin_label(rex, session, lead, lock_dir, &listing)
+        .err()
+        .map(|err| format!("{err:#}"));
+    Ok(Opened {
+        layer: create(rex, session, lead, exe, flags, lock_dir)?,
+        pin_error,
+    })
 }
 
-/// [`open`], with the open lock already held.
-fn open_locked(
+/// Create the lead's roster, with the open lock held and none open. Returns
+/// the new layer's id.
+fn create(
     rex: &dyn Rex,
     session: &str,
     lead: &str,
@@ -72,12 +196,6 @@ fn open_locked(
     lock_dir: &Path,
 ) -> Result<Option<String>> {
     let label = roster_label(lead);
-    if rex::list_blocks(rex, session)?
-        .iter()
-        .any(|b| b.label == label)
-    {
-        return Ok(None);
-    }
     let view = rex.call("session.view", json!({ "session_id": session }))?;
     let window = rex::window_of(&view, lead)
         .with_context(|| format!("lead {lead} is not in a window of this session"))?;
@@ -162,17 +280,24 @@ pub struct Spawned {
 }
 
 /// Pin the session's label for the lead, unless a pin is already held: a pin
-/// file and a roster to keep it, or a roster that gave up its label without
-/// getting going (a roster that left normally dropped its pin). A pin with
-/// no roster is left from an earlier run, so it is replaced. This runs
-/// before the worker starts, so the label is still the lead's.
-pub fn pin_label(rex: &dyn Rex, session: &str, lead: &str, lock_dir: &Path) -> Result<()> {
+/// file, and a live roster to keep it, a roster that gave up its label
+/// without getting going (a roster that left normally dropped its pin), or a
+/// live worker, which may have renamed the session since. Any other pin is
+/// left from an earlier run, so it is replaced. `spawn` runs this before the
+/// worker starts, so the label is still the lead's.
+fn pin_label(
+    rex: &dyn Rex,
+    session: &str,
+    lead: &str,
+    lock_dir: &Path,
+    listing: &Listing,
+) -> Result<()> {
     let path = pin::path(lock_dir, session, lead);
-    let label = roster_label(lead);
-    let held = rex::list_blocks(rex, session)?
-        .iter()
-        .any(|b| b.label == label || b.label == LEAVING_LABEL);
-    if held && pin::read(&path).is_some() {
+    if pin::read(&path).is_some()
+        && (listing.open
+            || listing.leaving
+            || may_have_workers(rex, session, lead, &listing.blocks))
+    {
         return Ok(());
     }
     match pin::session_label(rex, session)? {
@@ -201,12 +326,16 @@ pub fn spawn(
     lock_dir: &Path,
 ) -> Result<Spawned> {
     let cwd = spec.cwd.map(worker_cwd).transpose()?;
-    // Without the lock (say the lock directory is unusable) the worker still
-    // starts, and pinning and `open` report what is wrong.
-    let held = Lock::acquire(&open_lock(&pin::path(lock_dir, session, spec.lead))).ok();
-    let pin_error = pin_label(rex, session, spec.lead, lock_dir)
-        .err()
-        .map(|err| format!("{err:#}"));
+    // Without the lock (say the lock directory is unusable) or the listing
+    // the worker still starts, unpinned and with no roster opened for it.
+    let listed = Lock::acquire(&open_lock(&pin::path(lock_dir, session, spec.lead)))
+        .and_then(|lock| Ok((lock, listing(rex, session, spec.lead, exe)?)));
+    let pin_error = match &listed {
+        Ok((_, listing)) => pin_label(rex, session, spec.lead, lock_dir, listing)
+            .err()
+            .map(|err| format!("{err:#}")),
+        Err(err) => Some(format!("{err:#}")),
+    };
     let mut options = json!({
         // No shell: it would print a prompt, and Rex drops idle records at a
         // new prompt, which would lose the meta record.
@@ -238,11 +367,10 @@ pub fn spawn(
         .as_str()
         .context("session.new_block returned no block id")?;
     // The block exists now, so its id must reach the caller even if open fails.
-    let opened = if held.is_some() {
-        open_locked(rex, session, spec.lead, exe, &[], lock_dir)
-    } else {
-        open(rex, session, spec.lead, exe, &[], lock_dir)
-    };
+    let opened = listed.and_then(|(_lock, listing)| match listing.open {
+        true => Ok(None),
+        false => create(rex, session, spec.lead, exe, &[], lock_dir),
+    });
     let (layer, open_error) = match opened {
         Ok(layer) => (layer, None),
         Err(err) => (None, Some(format!("{err:#}"))),
@@ -345,7 +473,9 @@ mod tests {
         rex.on("session.list_blocks", json!({"blocks": []}));
         rex.on("session.view", view());
         rex.on("session.new_layer", json!({"layer_id": "layer:new"}));
-        let id = open(&rex, "s", LEAD, Path::new("/bin/rexroster"), &[], &dir).unwrap();
+        let id = open(&rex, "s", LEAD, Path::new("/bin/rexroster"), &[], &dir)
+            .unwrap()
+            .layer;
         assert_eq!(id.as_deref(), Some("layer:new"));
         let p = &rex.params("session.new_layer")[0];
         assert_eq!(p["window_id"], "window:w");
@@ -373,10 +503,314 @@ mod tests {
             json!({"blocks": [{"block_id": "block:r", "label": "roster-a1b2c3", "placement": "placed"}]}),
         );
         assert_eq!(
-            open(&rex, "s", LEAD, Path::new("/x"), &[], &locks()).unwrap(),
+            open(&rex, "s", LEAD, Path::new("/x"), &[], &locks())
+                .unwrap()
+                .layer,
             None
         );
-        assert_eq!(rex.methods(), ["session.list_blocks"]);
+        assert_eq!(rex.methods(), ["session.list_blocks", "block:r process"]);
+    }
+
+    /// A session listing the lead's roster block, with `process` answering
+    /// `child` for it, and a view that names the session `lead name`.
+    fn with_roster(label: &str, process: Value) -> Fake {
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:r", "label": label}]}),
+        );
+        rex.on("block:r process", process);
+        rex.on(
+            "session.view",
+            json!({"label": "lead name", "windows": view()["windows"]}),
+        );
+        rex.on("session.new_block", json!({"block_id": "block:w"}));
+        rex.on("session.new_layer", json!({"layer_id": "layer:new"}));
+        rex.on_call("session.set_block_label", |rex| {
+            if rex.failing.borrow().is_empty() {
+                let label = rex.params("session.set_block_label")[0]["label"].clone();
+                let blocks = json!([{"block_id": "block:r", "label": label}]);
+                rex.on("session.list_blocks", json!({ "blocks": blocks }));
+            }
+        });
+        rex
+    }
+
+    /// What Rex says of a pane it brought back after a restart.
+    fn a_shell() -> Value {
+        let zsh = json!({"pid": 7, "name": "zsh", "path": "/usr/bin/zsh", "argv0": "-zsh"});
+        json!({"last_exit": null, "child": zsh, "foreground": zsh})
+    }
+
+    /// The status of a block that `tag` marked as a worker of `lead`.
+    fn tagged(lead: &str) -> Value {
+        let msg = json!({"lead": lead, "task": null}).to_string();
+        json!({"records": [
+            {"state": "working", "app": "claude-code"},
+            {"id": "meta", "state": "idle", "app": "rexlead", "msg": msg}
+        ]})
+    }
+
+    /// No roster is listed, the pin says `pinned`, a worker has renamed the
+    /// session, and the lead's own block and `block:w1` have `status`.
+    fn reopening(dir: &Path, status: Value) -> Fake {
+        pin::write(&pin::path(dir, "s", LEAD), "pinned").unwrap();
+        let rex = with_roster("", Value::Null);
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [
+                {"block_id": LEAD, "label": "shell"},
+                {"block_id": "block:w1", "label": "w1", "placement": "detached"}
+            ]}),
+        );
+        rex.on(&format!("{LEAD} program_status"), tagged(LEAD));
+        rex.on("block:w1 program_status", status);
+        rex.on(
+            "session.view",
+            json!({"label": "worker title", "windows": view()["windows"]}),
+        );
+        rex
+    }
+
+    /// The pin after `open`, and after `spawn`, on the session that
+    /// `session` makes. Both open a roster.
+    fn pins_after(session: impl Fn(&Path) -> Fake) -> [String; 2] {
+        let cmd = ["true".into()];
+        [false, true].map(|spawning| {
+            let dir = locks();
+            let rex = session(&dir);
+            if spawning {
+                spawn(&rex, "s", &worker(&cmd), Path::new("/x"), None, &dir).unwrap();
+            } else {
+                open(&rex, "s", LEAD, Path::new("/x"), &[], &dir).unwrap();
+            }
+            assert_eq!(rex.params("session.new_layer").len(), 1);
+            pin::read(&pin::path(&dir, "s", LEAD)).unwrap()
+        })
+    }
+
+    #[test]
+    fn a_pin_stays_while_the_lead_has_live_workers() {
+        let live = |dir: &Path| reopening(dir, tagged(LEAD));
+        assert_eq!(pins_after(live), ["pinned", "pinned"]);
+        // Nobody can tell whether this one is the lead's.
+        let unknown = |dir: &Path| {
+            let rex = reopening(dir, Value::Null);
+            rex.fail("block:w1 program_status");
+            rex
+        };
+        assert_eq!(pins_after(unknown), ["pinned", "pinned"]);
+    }
+
+    #[test]
+    fn a_pin_is_replaced_when_the_lead_has_no_live_workers() {
+        // A worker brought back as a shell has no records.
+        let restored = |dir: &Path| reopening(dir, json!({"records": []}));
+        assert_eq!(pins_after(restored), ["worker title", "worker title"]);
+        // The lead's id in another program's record means nothing.
+        let mut other_app = tagged(LEAD);
+        other_app["records"][1]["app"] = "other".into();
+        let other_program = |dir: &Path| reopening(dir, other_app.clone());
+        assert_eq!(pins_after(other_program), ["worker title", "worker title"]);
+        let another_leads = |dir: &Path| reopening(dir, tagged("block:other"));
+        assert_eq!(pins_after(another_leads), ["worker title", "worker title"]);
+    }
+
+    #[test]
+    fn a_pane_whose_shell_came_back_is_a_dead_roster() {
+        let zsh = &a_shell()["child"];
+        let login = json!({"pid": 6, "name": "login", "path": "/usr/bin/login"});
+        let me = json!({"pid": std::process::id(), "name": "rexroster", "path": "/x"});
+        for process in [
+            a_shell(),
+            json!({"child": zsh, "foreground": {"pid": 9, "name": "vim"}}),
+            // macOS starts the shell under login.
+            json!({"child": login, "foreground": zsh, "ancestors": [login]}),
+            // This very command, run from that pane.
+            json!({"child": zsh, "foreground": me}),
+        ] {
+            let rex = with_roster("roster-a1b2c3", process.clone());
+            open(&rex, "s", LEAD, Path::new("/x"), &[], &locks()).unwrap();
+            assert_eq!(rex.params("session.new_layer").len(), 1, "{process}");
+            assert_eq!(rex.params("session.set_block_label").len(), 1, "{process}");
+        }
+    }
+
+    #[test]
+    fn spawn_decides_once_whether_a_roster_is_open() {
+        let dir = locks();
+        let pin = pin::path(&dir, "s", LEAD);
+        pin::write(&pin, "pinned").unwrap();
+        // The pane's shell is still starting, and is up a moment later.
+        let rex = with_roster("roster-a1b2c3", json!({"child": null}));
+        rex.on_call("session.new_block", |rex| {
+            rex.on("block:r process", a_shell());
+        });
+        let cmd = ["true".into()];
+        let out = spawn(&rex, "s", &worker(&cmd), Path::new("/x"), None, &dir).unwrap();
+        // Taken for live, so the pin is kept and no roster enforces it.
+        assert_eq!(out.json["roster_layer_id"], Value::Null);
+        assert!(rex.params("session.new_layer").is_empty());
+        assert_eq!(pin::read(&pin).as_deref(), Some("pinned"));
+    }
+
+    fn worker(cmd: &[OsString]) -> Spawn<'_> {
+        Spawn {
+            lead: LEAD,
+            name: "w",
+            task: None,
+            cwd: None,
+            cmd,
+        }
+    }
+
+    #[test]
+    fn open_replaces_a_roster_pane_that_is_now_a_shell() {
+        let rex = with_roster("roster-a1b2c3", a_shell());
+        let id = open(&rex, "s", LEAD, Path::new("/x"), &[], &locks())
+            .unwrap()
+            .layer;
+        assert_eq!(id.as_deref(), Some("layer:new"));
+        // The pane loses the label, and nothing else happens to it.
+        assert_eq!(
+            rex.params("session.set_block_label"),
+            [json!({"session_id": "s", "block_id": "block:r", "label": "shell"})]
+        );
+        assert!(!rex.methods().iter().any(|m| m == "block.close"));
+    }
+
+    #[test]
+    fn open_replaces_a_dead_roster_whose_label_stays() {
+        let rex = with_roster("roster-a1b2c3", a_shell());
+        rex.fail("session.set_block_label");
+        let id = open(&rex, "s", LEAD, Path::new("/x"), &[], &locks())
+            .unwrap()
+            .layer;
+        assert_eq!(id.as_deref(), Some("layer:new"));
+    }
+
+    #[test]
+    fn a_roster_is_live_unless_a_shell_is_seen_in_its_pane() {
+        for process in [
+            json!({"child": {"name": "rexroster", "argv0": "-rexroster"}}),
+            // A binary by another name, and one Rex hasn't exec'd yet.
+            json!({"child": {"name": "rr-dev", "argv0": "-rr-dev"}}),
+            json!({"child": {"name": "rex"}}),
+            json!({"child": null, "last_exit": null}),
+            json!({"child": {"name": 3}}),
+            json!({"foreground": {"name": "zsh"}}),
+            // A roster someone started from the pane's shell.
+            json!({"child": {"name": "zsh"}, "foreground": {"pid": 1, "name": "rexroster"}}),
+            json!({"child": {"name": "zsh"}, "foreground": {"name": "rr-dev", "path": "/x"}}),
+            // On macOS a live roster has login in front, as it runs under it
+            // without a shell.
+            json!({"child": {"name": "login"}, "foreground": {"name": "login"}}),
+            json!({"child": {"name": "login"}, "foreground": null}),
+            json!({"child": {"name": "zsh"}}),
+            json!({"child": {"name": "zsh"}, "foreground": {"pid": 9}}),
+            // Rex brings a pane back as a shell, so this is something else.
+            json!({"child": {"name": "rr-dev"}, "foreground": {"name": "rr-helper"}}),
+            Value::Null,
+        ] {
+            let rex = with_roster("roster-a1b2c3", process.clone());
+            let id = open(&rex, "s", LEAD, Path::new("/x"), &[], &locks())
+                .unwrap()
+                .layer;
+            assert_eq!(id, None, "{process}");
+            assert!(
+                rex.params("session.set_block_label").is_empty(),
+                "{process}"
+            );
+        }
+        let rex = with_roster("roster-a1b2c3", a_shell());
+        rex.fail("block:r process");
+        let id = open(&rex, "s", LEAD, Path::new("/x"), &[], &locks())
+            .unwrap()
+            .layer;
+        assert_eq!(id, None);
+    }
+
+    #[test]
+    fn a_live_roster_counts_beside_a_dead_one() {
+        for order in [["block:r", "block:live"], ["block:live", "block:r"]] {
+            let rex = with_roster("", a_shell());
+            rex.on(
+                "session.list_blocks",
+                json!({"blocks": order.map(|id| json!({"block_id": id, "label": "roster-a1b2c3"}))}),
+            );
+            let id = open(&rex, "s", LEAD, Path::new("/x"), &[], &locks())
+                .unwrap()
+                .layer;
+            assert_eq!(id, None);
+            let relabelled = rex.params("session.set_block_label");
+            assert_eq!(relabelled.len(), 1);
+            assert_eq!(relabelled[0]["block_id"], "block:r");
+        }
+    }
+
+    #[test]
+    fn spawn_replaces_a_dead_roster_and_its_pin() {
+        // Dead as a roster, and dead while it was leaving.
+        for label in ["roster-a1b2c3", LEAVING_LABEL] {
+            let dir = locks();
+            let pin = pin::path(&dir, "s", LEAD);
+            pin::write(&pin, "old name").unwrap();
+            let rex = with_roster(label, a_shell());
+            let cmd = ["true".into()];
+            let out = spawn(&rex, "s", &worker(&cmd), Path::new("/x"), None, &dir).unwrap();
+            assert_eq!(out.json["roster_layer_id"], "layer:new", "{label}");
+            assert_eq!(pin::read(&pin).as_deref(), Some("lead name"), "{label}");
+            assert_eq!(
+                rex.params("session.set_block_label")[0]["label"],
+                "shell",
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_pins_the_current_name_for_the_roster_it_creates() {
+        let dir = locks();
+        let pin = pin::path(&dir, "s", LEAD);
+        pin::write(&pin, "old name").unwrap();
+        let rex = with_roster("other", Value::Null);
+        open(&rex, "s", LEAD, Path::new("/x"), &[], &dir).unwrap();
+        assert_eq!(pin::read(&pin).as_deref(), Some("lead name"));
+    }
+
+    #[test]
+    fn open_leaves_the_pin_of_a_roster_that_holds_it() {
+        // One that is open, and one that is leaving and kept its pin.
+        for label in ["roster-a1b2c3", LEAVING_LABEL] {
+            let dir = locks();
+            let pin = pin::path(&dir, "s", LEAD);
+            pin::write(&pin, "first").unwrap();
+            let rex = with_roster(label, json!({"child": {"name": "rexroster"}}));
+            open(&rex, "s", LEAD, Path::new("/x"), &[], &dir).unwrap();
+            assert_eq!(pin::read(&pin).as_deref(), Some("first"), "{label}");
+        }
+        // Nor does it pin for an open roster that has none.
+        let dir = locks();
+        let rex = with_roster("roster-a1b2c3", Value::Null);
+        open(&rex, "s", LEAD, Path::new("/x"), &[], &dir).unwrap();
+        assert_eq!(pin::read(&pin::path(&dir, "s", LEAD)), None);
+    }
+
+    #[test]
+    fn spawn_keeps_the_name_from_before_the_worker_started() {
+        let dir = locks();
+        let rex = with_roster("other", Value::Null);
+        rex.on_call("session.new_block", |rex| {
+            rex.on(
+                "session.view",
+                json!({"label": "worker title", "windows": view()["windows"]}),
+            );
+        });
+        let cmd = ["true".into()];
+        spawn(&rex, "s", &worker(&cmd), Path::new("/x"), None, &dir).unwrap();
+        assert_eq!(rex.params("session.new_layer").len(), 1);
+        let pin = pin::path(&dir, "s", LEAD);
+        assert_eq!(pin::read(&pin).as_deref(), Some("lead name"));
     }
 
     #[test]
@@ -555,16 +989,20 @@ mod tests {
         pin::write(&pin, "first").unwrap();
         let rex = Fake::default();
         rex.on("session.view", json!({"label": "worker took it"}));
+        let pin_now = || {
+            let listing = listing(&rex, "s", LEAD, Path::new("/x")).unwrap();
+            pin_label(&rex, "s", LEAD, &dir, &listing).unwrap();
+        };
         // A roster is open: the pin is held, so a later spawn keeps it.
         rex.on(
             "session.list_blocks",
             json!({"blocks": [{"block_id": "block:r", "label": "roster-a1b2c3"}]}),
         );
-        pin_label(&rex, "s", LEAD, &dir).unwrap();
+        pin_now();
         assert_eq!(pin::read(&pin).as_deref(), Some("first"));
         // No roster: the pin is left over, so the current label replaces it.
         rex.on("session.list_blocks", json!({"blocks": []}));
-        pin_label(&rex, "s", LEAD, &dir).unwrap();
+        pin_now();
         assert_eq!(pin::read(&pin).as_deref(), Some("worker took it"));
     }
 
@@ -618,10 +1056,18 @@ mod tests {
     }
 
     /// A server whose blocks are shared state, slow to list, so two opens
-    /// at once both see "no roster" unless something orders them.
+    /// at once both see "no roster" unless something orders them. The block
+    /// `block:dead` runs a shell; what others run isn't known yet.
     #[derive(Default)]
     struct Slow {
-        labels: std::sync::Mutex<Vec<String>>,
+        blocks: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl Slow {
+        fn labels(&self) -> Vec<String> {
+            let blocks = self.blocks.lock().unwrap();
+            blocks.iter().map(|(_, l)| l.clone()).collect()
+        }
     }
 
     impl Rex for Slow {
@@ -629,11 +1075,11 @@ mod tests {
             Ok(match method {
                 "session.list_blocks" => {
                     let blocks: Vec<Value> = self
-                        .labels
+                        .blocks
                         .lock()
                         .unwrap()
                         .iter()
-                        .map(|l| json!({"block_id": "block:r", "label": l}))
+                        .map(|(id, l)| json!({"block_id": id, "label": l}))
                         .collect();
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     json!({ "blocks": blocks })
@@ -641,28 +1087,63 @@ mod tests {
                 "session.view" => view(),
                 "session.new_layer" => {
                     let label = params["layout"]["block"]["label"].as_str().unwrap();
-                    self.labels.lock().unwrap().push(label.to_owned());
+                    let new = ("block:r".to_owned(), label.to_owned());
+                    self.blocks.lock().unwrap().push(new);
                     json!({"layer_id": "layer:new"})
+                }
+                "session.set_block_label" => {
+                    for (id, label) in self.blocks.lock().unwrap().iter_mut() {
+                        if params["block_id"] == **id {
+                            *label = params["label"].as_str().unwrap().to_owned();
+                        }
+                    }
+                    Value::Null
                 }
                 other => panic!("unexpected {other}"),
             })
         }
 
-        fn block_call(&self, _: &str, _: &str, _: &str) -> Result<Value> {
-            unreachable!()
+        fn block_call(&self, _: &str, block: &str, method: &str) -> Result<Value> {
+            assert_eq!(method, "process");
+            Ok(match block {
+                "block:dead" => a_shell(),
+                _ => json!({"child": null}),
+            })
         }
+    }
+
+    /// How many of two opens at once on `rex` made a roster.
+    fn two_opens(rex: &Slow) -> usize {
+        let dir = locks();
+        let opened: Vec<Option<String>> = std::thread::scope(|s| {
+            let a = s.spawn(|| {
+                open(rex, "s", LEAD, Path::new("/x"), &[], &dir)
+                    .unwrap()
+                    .layer
+            });
+            let b = s.spawn(|| {
+                open(rex, "s", LEAD, Path::new("/x"), &[], &dir)
+                    .unwrap()
+                    .layer
+            });
+            vec![a.join().unwrap(), b.join().unwrap()]
+        });
+        opened.iter().filter(|o| o.is_some()).count()
     }
 
     #[test]
     fn two_opens_at_once_make_one_roster() {
-        let dir = locks();
         let rex = Slow::default();
-        let opened: Vec<Option<String>> = std::thread::scope(|s| {
-            let a = s.spawn(|| open(&rex, "s", LEAD, Path::new("/x"), &[], &dir).unwrap());
-            let b = s.spawn(|| open(&rex, "s", LEAD, Path::new("/x"), &[], &dir).unwrap());
-            vec![a.join().unwrap(), b.join().unwrap()]
-        });
-        assert_eq!(*rex.labels.lock().unwrap(), ["roster-a1b2c3"]);
-        assert_eq!(opened.iter().filter(|o| o.is_some()).count(), 1);
+        assert_eq!(two_opens(&rex), 1);
+        assert_eq!(rex.labels(), ["roster-a1b2c3"]);
+    }
+
+    #[test]
+    fn two_opens_at_once_replace_a_dead_roster_once() {
+        let rex = Slow::default();
+        let dead = ("block:dead".to_owned(), "roster-a1b2c3".to_owned());
+        rex.blocks.lock().unwrap().push(dead);
+        assert_eq!(two_opens(&rex), 1);
+        assert_eq!(rex.labels(), ["shell", "roster-a1b2c3"]);
     }
 }
