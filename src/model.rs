@@ -55,7 +55,7 @@ const STUCK_SECS: u64 = 20;
 /// How long after that look another one makes sure. Once a dialog is answered,
 /// there is a moment in which it still seems to be there: its text is, and
 /// Claude Code takes pastes again but hasn't set its title yet (0.4 s, slowed
-/// to 1% of a CPU). Before that moment it loads, for longer than this wait,
+/// to 1% of a CPU). Before that moment it loads, for 3 s or more at that speed,
 /// so the look before it found no dialog.
 const SURE_SECS: u64 = 2;
 /// How long a worker without a status is looked at for a dialog each time Rex
