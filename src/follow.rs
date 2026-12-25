@@ -499,6 +499,21 @@ impl<'a> Follow<'a> {
         self.tracker.seen.is_empty() && self.feeds.iter().all(|f| f.done(now))
     }
 
+    /// Done, and every source that is up could list its blocks when last
+    /// asked: one that couldn't may have a worker we don't know of.
+    fn surely_done(&self, now: u64) -> bool {
+        self.done(now) && !self.feeds.iter().any(|f| f.live && f.model.blind())
+    }
+
+    /// List the blocks of every source that is up, and give the lines.
+    fn relist(&mut self, now: u64) -> Vec<String> {
+        for feed in self.feeds.iter_mut().filter(|f| f.live) {
+            // One that fails is made again by `tick`.
+            let _ = feed.model.refresh(feed.rex, &feed.source.session, now);
+        }
+        self.diff(now)
+    }
+
     fn diff(&mut self, now: u64) -> Vec<String> {
         // A source never listed (down since the start) says nothing about
         // the workers a restored tracker knew there, nor does a block whose
@@ -590,16 +605,19 @@ pub fn run(
     let lines = follow.start(&mut connect, now())?;
     print(lines, &follow.tracker)?;
     loop {
-        if follow.done(now()) {
-            return Ok(());
-        }
-        let lines = match rx.recv_timeout(Duration::from_secs(1)) {
+        // Before it ends, take what is queued and list once more: the next
+        // worker may be there already.
+        let ending = follow.surely_done(now());
+        let wait = if ending { 0 } else { 1 };
+        let lines = match rx.recv_timeout(Duration::from_secs(wait)) {
             Ok(message) => match follow.message(message, now()) {
                 // What is due gets done even while events keep coming.
                 Ok(mut lines) => {
                     lines.extend(follow.tick(&mut connect, now()));
                     lines
                 }
+                // Its session went with its last worker.
+                Err(_) if follow.done(now()) => return Ok(()),
                 Err(err) => {
                     print(vec![ENDED.to_owned()], &follow.tracker)?;
                     return Err(err);
@@ -608,6 +626,13 @@ pub fn run(
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 print(vec![ENDED.to_owned()], &follow.tracker)?;
                 anyhow::bail!("the rex event stream ended");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if ending => {
+                let lines = follow.relist(now());
+                if follow.surely_done(now()) {
+                    return Ok(());
+                }
+                lines
             }
             // A quiet second still lets a held stop settle.
             Err(mpsc::RecvTimeoutError::Timeout) => follow.tick(&mut connect, now()),
