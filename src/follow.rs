@@ -1724,12 +1724,13 @@ mod tests {
                 assert!(f.tick(&mut ok, now).is_empty(), "{now}");
                 assert!(!f.done(now));
             }
-            // Every 10 s up to 170, then every 30 s.
-            assert_eq!(rex.params(PROCESS).len(), 6);
+            // Every 10 s up to 170, then every 30 s; twice at first, to learn
+            // that it is Claude Code.
+            assert_eq!(rex.params(PROCESS).len(), 7);
             f.message(root("idle", None), 200).unwrap();
             assert_eq!(f.tick(&mut ok, 210), ["fix ready"]);
             f.tick(&mut ok, 300);
-            assert_eq!(rex.params(PROCESS).len(), 6);
+            assert_eq!(rex.params(PROCESS).len(), 7);
             // One that ends in the dialog is noticed, though nothing says so,
             // and a call that fails is no end.
             f.message(removed(&[""], "clear"), 300).unwrap();
@@ -1743,13 +1744,14 @@ mod tests {
 
         const MODES: &str = "block:a modes";
         const TITLE: &str = "block:a title";
+        const SCREEN: &str = "block:a format";
         const DIALOG: &str = "❯ Continue without it\n\nenter to confirm · esc to reject\n";
         const MAIN: &str =
             "enter to confirm\n────\n❯ Try \"fix lint errors\"\n────\n manual mode on\n";
 
         /// What Rex answers for the text on any block's screen.
         fn screen(rex: &Fake, text: &str) {
-            rex.on("block.method", json!({ "content": text }));
+            rex.on(SCREEN, json!({ "content": text }));
         }
         const STUCK: &str = "fix blocked: no status yet, read its screen";
 
@@ -1797,13 +1799,13 @@ mod tests {
                     }
                     _ => {}
                 }
-                assert_eq!(ticks(&mut f, 100..400), [(130, STUCK.into())], "{start}");
+                assert_eq!(ticks(&mut f, 100..400), [(132, STUCK.into())], "{start}");
                 // Answered.
                 f.message(root("idle", None), 400).unwrap();
                 assert_eq!(f.tick(&mut ok, 410), ["fix ready"]);
                 // The next wait is another one.
                 f.message(removed(ALL, "clear"), 500).unwrap();
-                assert_eq!(ticks(&mut f, 500..700), [(530, STUCK.into())]);
+                assert_eq!(ticks(&mut f, 500..700), [(532, STUCK.into())]);
             }
         }
 
@@ -1862,7 +1864,7 @@ mod tests {
             dialog(&rex, false);
             assert!(ticks(&mut f, 161..200).is_empty());
             dialog(&rex, true);
-            assert_eq!(ticks(&mut f, 200..400), [(250, STUCK.into())]);
+            assert_eq!(ticks(&mut f, 200..400), [(254, STUCK.into())]);
         }
 
         #[test]
@@ -1883,16 +1885,16 @@ mod tests {
                 records_by(&rex, 8, true, None);
                 let mut f = alone(&rex);
                 f.start(&mut ok, 100).unwrap();
-                assert_eq!(ticks(&mut f, 100..150), [(130, STUCK.into())]);
+                assert_eq!(ticks(&mut f, 100..150), [(132, STUCK.into())]);
                 if exits {
                     at_prompt(&rex);
                     let lines = ticks(&mut f, 150..165);
-                    assert_eq!(lines, [(150, "fix exited".into())]);
+                    assert_eq!(lines, [(152, "fix exited".into())]);
                     claude_in_front(&rex);
                 }
                 f.message(removed(ALL, "clear"), 165).unwrap();
                 f.message(tagged(pid), 165).unwrap();
-                let want = Vec::from_iter(again.then(|| (195, STUCK.to_owned())));
+                let want = Vec::from_iter(again.then(|| (197, STUCK.to_owned())));
                 assert_eq!(ticks(&mut f, 165..300), want, "{exits} {pid}");
             }
         }
@@ -1916,8 +1918,52 @@ mod tests {
                 rex.on(TITLE, json!({"title": title, "owner": owner}));
                 let mut f = alone(&rex);
                 f.start(&mut ok, 100).unwrap();
-                let want = Vec::from_iter(stuck.then(|| (130, STUCK.to_owned())));
+                let want = Vec::from_iter(stuck.then(|| (132, STUCK.to_owned())));
                 assert_eq!(ticks(&mut f, 100..200), want, "{title} {pid}");
+            }
+        }
+
+        #[test]
+        fn an_answered_dialog_is_not_reported_whenever_that_was() {
+            // Its text stays until the main screen is drawn. Pastes are off
+            // while Claude Code loads, and come back just before the title.
+            // A session's own title tells once a look has seen the dialog's.
+            for (title, from) in [("Claude Code", 101), ("sailing trip", 111)] {
+                for answered in from..132 {
+                    let rex = server("block:a", "fix");
+                    records_by(&rex, 8, true, None);
+                    claude_in_front(&rex);
+                    dialog(&rex, true);
+                    let mut f = alone(&rex);
+                    f.start(&mut ok, 100).unwrap();
+                    let mut lines = ticks(&mut f, 100..answered);
+                    rex.on(MODES, json!({"modes": []}));
+                    lines.extend(ticks(&mut f, answered..answered + 4));
+                    let paste = json!({"name": "bracketed_paste", "number": 2004, "set": true});
+                    rex.on(MODES, json!({ "modes": [paste] }));
+                    lines.extend(ticks(&mut f, answered + 4..answered + 5));
+                    rex.on(TITLE, json!({"title": title, "owner": {"pid": 8}}));
+                    lines.extend(ticks(&mut f, answered + 5..answered + 90));
+                    assert_eq!(lines, [], "{title} {answered}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_worker_killed_in_a_dialog_only_exited() {
+            for killed in 101..132 {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert!(ticks(&mut f, 100..killed).is_empty());
+                // The shell takes pastes, too, and the text stays.
+                at_prompt(&rex);
+                let lines = ticks(&mut f, killed..killed + 60);
+                let lines: Vec<&str> = lines.iter().map(|l| &*l.1).collect();
+                assert_eq!(lines, ["fix exited"], "{killed}");
             }
         }
 
@@ -1933,36 +1979,34 @@ mod tests {
             rex.fail(MODES);
             assert!(ticks(&mut f, 115..400).is_empty());
             rex.heal();
-            let lines = ticks(&mut f, 400..431);
-            assert_eq!(lines.len(), 1, "{lines:?}");
+            let looks = rex.params(MODES).len();
+            let mut now = 400;
+            while rex.params(MODES).len() == looks {
+                assert!(f.tick(&mut ok, now).is_empty());
+                now += 1;
+                assert!(now < 500);
+            }
+            // The first good look was at now - 1, and the next one is sure.
+            assert_eq!(ticks(&mut f, now..now + 90), [(now + 1, STUCK.into())]);
         }
 
         #[test]
-        fn a_slow_look_makes_one_call_a_pass_and_still_finds_the_dialog() {
+        fn a_slow_rex_still_finds_the_dialog() {
             let rex = server("block:a", "fix");
             records_by(&rex, 8, true, None);
             claude_in_front(&rex);
             dialog(&rex, true);
             let mut f = alone(&rex);
             f.start(&mut ok, 100).unwrap();
-            let steps = [PROCESS, MODES, TITLE, "block.method"];
-            for step in steps {
-                rex.on_call(step, |_| std::thread::sleep(Duration::from_millis(500)));
-            }
+            rex.on_call(PROCESS, |_| std::thread::sleep(Duration::from_millis(500)));
             let from = rex.methods().len();
-            let mut now = 101;
-            while rex.methods().len() < from + steps.len() {
-                let before = rex.methods().len();
-                assert!(f.tick(&mut ok, now).is_empty());
-                assert!(rex.methods().len() <= before + 1, "{now}");
-                now += 1;
-                assert!(now < 200);
-            }
-            assert_eq!(rex.methods()[from..], steps);
-            for step in steps {
-                rex.on_call(step, |_| {});
-            }
-            assert_eq!(ticks(&mut f, now..now + 60).len(), 1);
+            // The first pass only learns that it is Claude Code.
+            assert!(ticks(&mut f, 101..111).is_empty());
+            assert_eq!(rex.methods()[from..], [PROCESS]);
+            // After a rest, the look asks everything at once.
+            assert!(ticks(&mut f, 111..120).is_empty());
+            assert_eq!(rex.methods()[from + 1..], [PROCESS, MODES, TITLE, SCREEN]);
+            assert_eq!(ticks(&mut f, 120..170).len(), 1);
         }
 
         #[test]
@@ -2026,7 +2070,7 @@ mod tests {
             assert_eq!(lines, ["fix exited"]);
             claude_in_front(&rex);
             next.message((0, 1, meta_record("block:a")), 225).unwrap();
-            assert_eq!(ticks(&mut next, 225..300), [(255, STUCK.into())]);
+            assert_eq!(ticks(&mut next, 225..300), [(257, STUCK.into())]);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -2039,7 +2083,7 @@ mod tests {
             let mut f = alone(&rex);
             f.start(&mut ok, 5000).unwrap();
             assert!(ticks(&mut f, 5000..5015).is_empty());
-            assert_eq!(ticks(&mut f, 1400..1500), [(1420, STUCK.into())]);
+            assert_eq!(ticks(&mut f, 1400..1500), [(1422, STUCK.into())]);
         }
 
         #[test]
@@ -2147,7 +2191,7 @@ mod tests {
                     let want: &[_] = if reported {
                         &[]
                     } else {
-                        &[(180, STUCK.to_owned())]
+                        &[(182, STUCK.to_owned())]
                     };
                     assert_eq!(ticks(&mut next, 150..300), want, "{meta} {reported}");
                     next.message(root("idle", None), 300).unwrap();
