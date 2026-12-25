@@ -319,6 +319,7 @@ fn pin_label(
 /// key: Rex answers a repeat with the block it already made. Once only, as
 /// the open lock may be held meanwhile.
 fn new_block(rex: &dyn Rex, session: &str, name: &str, options: &Value) -> Result<Value> {
+    let method = "session.new_block";
     let params = json!({
         "session_id": session,
         "flavor": SHELL_FLAVOR,
@@ -326,15 +327,16 @@ fn new_block(rex: &dyn Rex, session: &str, name: &str, options: &Value) -> Resul
         "options": options,
         "idempotency_key": unique_key(),
     });
-    match rex.call("session.new_block", params.clone()) {
-        Err(err) if !rex::did_nothing(&err) => {
-            rex.call("session.new_block", params).with_context(|| {
+    match rex.call(method, params.clone()) {
+        Err(err) if !rex::did_nothing(&err) => rex
+            .repeat(method, params)
+            .unwrap_or(Err(err))
+            .with_context(|| {
                 format!(
                     "the worker may have started: look for a new block labelled {name:?} in \
-                     `rex block ls -s {session}` before you spawn it again"
+                     `rex block ls -s {session} --short=false` before you spawn it again"
                 )
-            })
-        }
+            }),
         done => done,
     }
 }

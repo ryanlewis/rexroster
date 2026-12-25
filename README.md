@@ -54,7 +54,7 @@ Every command except `watch`, `skill` and `lua` reads the session from `$REX_SES
 
 Two `open` or `spawn` calls at the same time make only one roster: each holds a lock file while it checks for the roster and creates it. `spawn` holds it from pinning until the roster is open, and the roster holds it while it decides to exit and leaves, so a worker spawned as the last one closes either keeps the roster or gets a new one. `rexroster pin` holds it while it changes the pin and renames the session, so no other writer changes the pin in between. A leaving roster relabels its block `roster (closing)` until the block is gone.
 
-Rex can start the worker and its reply still get lost, to a timeout or a dropped connection. `spawn` then asks once more with the same `idempotency_key`, and Rex answers with the block it already made. If that gets no answer either, `spawn` fails and says the worker may have started. A Rex from before December 2026 doesn't know the key, so there the second request can start a second worker.
+Rex can start the worker and its reply still get lost, to a timeout or a dropped connection. If the server takes an `idempotency_key` (Rex Server 1.0.0 and later do), `spawn` then asks once more with the same key, and Rex answers with the block it already made. If that gets no answer, or the server doesn't take the key, `spawn` fails and says the worker may have started.
 
 ### Running the worker's command
 

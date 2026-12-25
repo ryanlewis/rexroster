@@ -88,7 +88,8 @@ end
 
 local function pin(ctx, lead, name)
   local r, err = rex.exec({ REXROSTER, "pin", lead, name }, {
-    timeout = 20,
+    -- A spawn can hold the lock `pin` waits for well over a minute.
+    timeout = 120,
     env = { REX_SESSION = ctx.session_id, REX_BLOCK = false, REX_SERVER = server() or false },
   })
   if not r then error("rexroster pin: " .. tostring(err), 0) end
