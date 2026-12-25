@@ -89,6 +89,8 @@ pub struct Meta {
     /// The process that set its last record: the same one when a suspended
     /// program goes on. Not saved, as a restarted Rex starts new ones.
     pub pid: Option<u64>,
+    /// When the worker was tagged, in Unix seconds. Not saved either.
+    pub at: Option<u64>,
 }
 
 impl Meta {
@@ -97,7 +99,8 @@ impl Meta {
             return None;
         }
         let meta = Self::from_json(&serde_json::from_str(r.msg.as_deref()?).ok()?)?;
-        Some(Self { pid: r.pid, ..meta })
+        let (pid, at) = (r.pid, r.updated_at);
+        Some(Self { pid, at, ..meta })
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
@@ -113,6 +116,7 @@ impl Meta {
                 .map(str::to_owned),
             app: v["app"].as_str().map(str::to_owned),
             pid: None,
+            at: None,
         })
     }
 
@@ -492,6 +496,9 @@ pub struct Row {
     /// When that state is known to have begun, in Unix seconds: when an
     /// event brought it, or the time in the record if a call did.
     pub changed: Option<u64>,
+    /// When the program last set its root record, in Unix seconds, by its
+    /// server's clock.
+    pub at: Option<u64>,
     /// The root record's message, falling back to the task.
     pub msg: String,
     /// The task from the meta record.
@@ -934,6 +941,7 @@ impl Model {
                     state: b.state().unwrap_or("starting").to_owned(),
                     age: b.since.map(|s| now.saturating_sub(s)),
                     changed: b.changed,
+                    at: root.and_then(|r| r.updated_at),
                     msg: {
                         let msg = root
                             .and_then(|r| r.msg.clone())
@@ -1933,6 +1941,7 @@ mod tests {
                 state: "working".into(),
                 age: Some(10),
                 changed: Some(10),
+                at: Some(10),
                 msg: "Reading".into(),
                 task: Some("t".into()),
                 host: None,
@@ -1942,6 +1951,7 @@ mod tests {
                     cwd: None,
                     app: Some("claude-code".into()),
                     pid: None,
+                    at: None,
                 },
                 exited: None,
             }]
