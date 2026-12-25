@@ -34,7 +34,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::config::Notify;
-use crate::events::{self, Event};
+use crate::events::{self, Event, Removal};
 use crate::feed::RETRY_SECS;
 use crate::lock::{self, Lock};
 use crate::model::Record;
@@ -175,9 +175,24 @@ fn saved(path: &Path) -> Result<Saved> {
             if let (None, Some(name)) = (case, b["asking"].as_str()) {
                 eprintln!("rexroster: a case opened earlier for {name} may still be open");
             }
+            let msg = b["msg"].as_str().map(str::to_owned);
+            let evicted = b["evicted"].as_array().into_iter().flatten();
             let w = Watched {
                 case: Some(case?.to_owned()),
-                msg: b["msg"].as_str().map(str::to_owned),
+                evicted: evicted
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .collect(),
+                // It had a case, so that is what its record said.
+                root: Some(Record {
+                    app: String::new(),
+                    state: "blocked".into(),
+                    msg: msg.clone(),
+                    updated_at: None,
+                    pid: None,
+                }),
+                msg,
+                // Only a worker gets a case.
+                worker: true,
                 restored: true,
                 ..Watched::default()
             };
@@ -448,6 +463,8 @@ struct Watched {
     worker: bool,
     /// Its root record's state and message, as last seen.
     root: Option<Record>,
+    /// Which of these two, by id, Rex dropped to make room for newer records.
+    evicted: Vec<String>,
     /// The case opened while it is blocked.
     case: Option<String>,
     /// The prompt that case is for.
@@ -466,6 +483,7 @@ struct Watched {
 impl Watched {
     /// Take in a record: the meta record marks a worker; the root is kept.
     fn record(&mut self, id: &str, record: Record) {
+        self.evicted.retain(|e| e != id);
         if id == "meta" {
             self.worker = record.app == "rexlead";
         } else if id.is_empty() {
@@ -559,7 +577,9 @@ impl<'a> Notifier<'a> {
                     Some(case) => ("case", case),
                     None => ("asking", w.asking.as_ref()?),
                 };
-                let saved = json!({ "session": self.source.session, "msg": w.msg, key: value });
+                let saved = json!({
+                    "session": self.source.session, "msg": w.msg, "evicted": w.evicted, key: value,
+                });
                 Some((id.clone(), saved))
             })
             .collect();
@@ -652,9 +672,23 @@ impl<'a> Notifier<'a> {
             return false;
         };
         w.retry_after = None;
-        w.worker = false;
-        w.root = None;
-        for r in status["records"].as_array().into_iter().flatten() {
+        let records = status["records"].as_array().map_or(&[][..], Vec::as_slice);
+        // What Rex dropped to make room still holds, as the block has told of
+        // no other state, unless its program ended: then only records that
+        // are done or failed are left.
+        if !records
+            .iter()
+            .any(|r| !matches!(r["state"].as_str(), Some("done" | "error")))
+        {
+            w.evicted.clear();
+        }
+        if !w.evicted.iter().any(|id| id == "meta") {
+            w.worker = false;
+        }
+        if !w.evicted.iter().any(String::is_empty) {
+            w.root = None;
+        }
+        for r in records {
             if let Some(record) = Record::from_json(r) {
                 w.record(r["id"].as_str().unwrap_or_default(), record);
             }
@@ -680,6 +714,11 @@ impl<'a> Notifier<'a> {
             }
             Event::BlockClosed(block, _) => self.closed(block),
             Event::Status { block, id, record } => self.status(block, &id, record),
+            Event::StatusRemoved {
+                block,
+                ids,
+                why: Removal::Evicted,
+            } => self.evicted(&block, ids),
             Event::StatusRemoved { block, ids, .. } => self.status_removed(&block, &ids),
             Event::ViewChanged | Event::SessionLabel(_) => {}
         }
@@ -725,9 +764,26 @@ impl<'a> Notifier<'a> {
         self.settle(&block);
     }
 
+    /// Rex dropped `ids` of `block` to make room for newer records: they were
+    /// not taken back.
+    fn evicted(&mut self, block: &str, ids: Vec<String>) {
+        let Some(w) = self.blocks.get_mut(block) else {
+            return;
+        };
+        let known = ids.into_iter().filter(|id| id.is_empty() || id == "meta");
+        w.evicted.extend(known);
+        self.save();
+    }
+
     /// Record `ids` removed from `block`: the root unsets its state, the
     /// meta record its worker mark.
     fn status_removed(&mut self, block: &str, ids: &[String]) {
+        // An evicted record is in no list, so see whether this was its end.
+        if let Some(w) = self.blocks.get_mut(block)
+            && !w.evicted.is_empty()
+        {
+            w.read = false;
+        }
         if self.reread(block) {
             return;
         }
@@ -2171,6 +2227,74 @@ exit {code}"#,
     }
 
     #[test]
+    fn a_record_that_made_room_for_others_was_not_taken_back() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        let dir = lock::temp_dir("watch-evicted");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        let subs = |state: &str| -> Value {
+            let sub = |i| json!({"id": format!("sub{i}"), "app": "claude-code", "state": state});
+            json!({"records": (0..64).map(sub).collect::<Vec<_>>()})
+        };
+        let evicted = |id: &str| Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: vec![id.into()],
+            why: Removal::Evicted,
+        };
+        // The worker's mark is the oldest, so it goes first.
+        n.apply(evicted("meta"));
+        let prompt = json!({"app": "claude-code", "state": "blocked", "msg": "Allow push?"});
+        rex.on("block:w program_status", json!({"records": [prompt]}));
+        n.refresh(true).unwrap();
+        assert_eq!(cases.log.borrow().len(), 1);
+        n.apply(evicted(""));
+        rex.on("block:w program_status", subs("working"));
+        n.refresh(true).unwrap();
+        // One that went for good leaves the others as they were.
+        let ended = |id: &str| Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: vec![id.into()],
+            why: Removal::Ended,
+        };
+        n.apply(ended("sub0"));
+        // Nor does the next watcher take it for one that moved on.
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        assert_eq!(cases.log.borrow().len(), 1);
+        // Its program ends: that names only what Rex still had of it, and
+        // leaves what was done.
+        rex.on("block:w program_status", subs("done"));
+        n.apply(ended("sub1"));
+        assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
+    }
+
+    #[test]
+    fn a_record_that_is_set_again_was_not_dropped_for_long() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: vec![String::new()],
+            why: Removal::Evicted,
+        });
+        n.refresh(true).unwrap();
+        // The fake has it all along, so it is no longer an evicted one.
+        let meta = json!({"id": "meta", "app": "rexlead", "state": "idle", "msg": "{}"});
+        rex.on("block:w program_status", json!({"records": [meta]}));
+        n.refresh(true).unwrap();
+        assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
+    }
+
+    #[test]
     fn a_case_is_kept_across_a_restart_while_the_worker_is_blocked() {
         use crate::rex::fake::Fake;
         let dir = lock::temp_dir("watch-state-kept");
@@ -2413,11 +2537,11 @@ exit {code}"#,
         let saved = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
         let (rex, cases) = (Fake::default(), SeesState(&path, Default::default()));
         blocked_worker(&rex, "docs");
-        let asking = json!({"blocks": {"block:w": {"session": "session:away", "msg": "Allow push?", "asking": "bert/docs"}}, "withdraw": []});
+        let asking = json!({"blocks": {"block:w": {"session": "session:away", "msg": "Allow push?", "evicted": [], "asking": "bert/docs"}}, "withdraw": []});
         // The first open gives no id, so the mark stays; the second does.
         for want in [
             &asking,
-            &json!({"blocks": {"block:w": {"session": "session:away", "msg": "Allow push?", "case": "case-2"}}, "withdraw": []}),
+            &json!({"blocks": {"block:w": {"session": "session:away", "msg": "Allow push?", "evicted": [], "case": "case-2"}}, "withdraw": []}),
         ] {
             let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
             n.refresh(true).unwrap();
@@ -2669,6 +2793,21 @@ exit {code}"#,
                 status("program_status_removed", r#"{"ids":["a",null]}"#),
                 "ignore",
             ),
+            // One that made room for newer records was not taken back.
+            (
+                status(
+                    "program_status_removed",
+                    r#"{"ids":[""],"reason":"evicted"}"#,
+                ),
+                "ignore",
+            ),
+            (
+                status(
+                    "program_status_changed",
+                    r#"{"record":null,"reason":"evicted"}"#,
+                ),
+                "ignore",
+            ),
             // A null id is the root; ids that aren't strings name nothing.
             (
                 status(
@@ -2719,6 +2858,10 @@ exit {code}"#,
                     "sink"
                 }
             }
+            Some(Event::StatusRemoved {
+                why: Removal::Evicted,
+                ..
+            }) => "ignore",
             Some(Event::StatusRemoved { ids, .. }) if ids.iter().any(String::is_empty) => "sink",
             Some(Event::BlockClosed(..)) => "sink",
             _ => "ignore",
@@ -2877,6 +3020,129 @@ end
             "floated a: |open a: Blocked with no message.",
         ),
         (
+            "no window to float in, then one",
+            r#"block("a", "s1", "working"); window("s1", false); start(); set("a", "blocked", "p"); window("s2", true); where("a")
+               window("s1", true); where("a"); set("a", "working"); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|a is detached\
+             |floated a: p|a is placed|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "no window to float in, over a restart",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); start(); no_window.s1 = nil; start(); where("a"); start()"#,
+            "log: a is blocked, and floats once its session has a window\
+             |log: a is blocked, and floats once its session has a window|open a: p|floated a: p|a is placed",
+        ),
+        (
+            "moved on before there was a window",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); set("a", "working"); window("s1", true); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|withdraw case-1|a is detached",
+        ),
+        (
+            "placed by hand once there was a window, so not hidden",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); no_window.s1 = nil; blocks.a.placement = "placed"
+               window("s1", true); start(); set("a", "working"); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|withdraw case-1|a is placed",
+        ),
+        (
+            "a window comes, but the pane can't be moved into it at once",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); broken = { ["move a"] = true }; window("s1", true)
+               broken = {}; tick(); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|log: looking again in 30 s: move a broke|floated a: p|a is placed",
+        ),
+        (
+            "one that couldn't be moved and was then placed by hand stays as it was placed",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["move a"] = true }; start(); kill(); broken = {}
+               blocks.a.placement, blocks.a.layer = "placed", "tiled"; start(); note(blocks.a.layer)"#,
+            "log: looking again in 30 s: move a broke|open a: p|tiled",
+        ),
+        (
+            "a window comes before it is known whether the worker moved on",
+            r#"block("a", "s1", "working"); write_state('{"run":"run-1","blocks":{"a":{"session":"s1","msg":"p","unseen":true}}}')
+               broken = { ["target.resolve"] = true }; start(); window("s1", true); broken = {}; tick(); where("a")"#,
+            "log: looking again in 30 s: target.resolve broke|a is detached",
+        ),
+        (
+            "moved, but Rex didn't say so in time",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["reply to move a"] = true, after_move = true }; start(); broken = {}; tick()
+               note(blocks.a.layer); set("a", "working"); where("a")"#,
+            "log: looking again in 30 s: reply to move a broke|open a: p|floating|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "a record that made room for others was not taken back",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); where("a"); start(); tick(); where("a"); set("a", "working"); where("a")"#,
+            "floated a: p|open a: p|a is placed|a is placed|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "its program ends after its record made room for others",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); drop("a", 63, "working"); where("a"); drop("a", 0); where("a")"#,
+            "floated a: p|open a: p|a is placed|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "it ends while no watcher runs, and leaves what was done",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); kill(); drop("a", 64, "done"); start(); where("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "Rex can't say at once whether it ended",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); broken = { ["status a"] = true }; drop("a", 0); where("a")
+               broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: status a broke|a is placed|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "its record comes back, and goes while no watcher runs",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); set("a", "blocked", "p"); kill()
+               evict("a"); start(); where("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "a subagent's record made room, and its own goes while no watcher runs",
+            r#"block("a", "s1", "blocked", "p"); start()
+               run_handler(handlers["terminal.program_status_removed"], { session_id = "s1", block_id = "a" }, { ids = { "x" }, reason = "evicted" })
+               kill(); evict("a"); start(); where("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "its record made room before the watcher took over",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["server.status"] = true }; start(); evict("a"); broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|a is placed",
+        ),
+        (
+            "it ended but couldn't be hidden, and another program runs there now",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); broken = { ["detach a"] = true }; drop("a", 0)
+               blocks.a.records = { { id = "sub", state = "working" } }; broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|withdraw case-1|log: looking again in 30 s: detach a broke|sank a|a is detached",
+        ),
+        (
+            "a failed move is made again though its record made room for others",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["move a"] = true }; start(); evict("a"); broken = {}; tick(); where("a")"#,
+            "log: looking again in 30 s: move a broke|open a: p|floated a: p|a is placed",
+        ),
+        (
+            "placed by hand while no watcher ran, then hidden by hand",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); kill(); blocks.a.placement = "placed"; no_window.s1 = nil
+               start(); blocks.a.placement = "detached"; window("s1", true); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|a is detached",
+        ),
+        (
+            "placed and hidden by hand, then on another prompt while no watcher ran",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); blocks.a.placement = "placed"; window("s1", true)
+               kill(); blocks.a.placement = "detached"; start(); where("a"); kill(); set("a", "blocked", "q"); start(); set("a", "working"); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|a is detached\
+             |withdraw case-1|floated a: q|open a: q|sank a|withdraw case-2|a is detached",
+        ),
+        (
+            "placed by hand before it could float, then hidden by hand",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); blocks.a.placement = "placed"; window("s1", true)
+               start(); blocks.a.placement = "detached"; window("s1", true); start(); where("a"); blocks.a.placement = "placed"
+               set("a", "working"); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|a is detached|withdraw case-1|a is placed",
+        ),
+        (
+            "one that couldn't be hidden is hidden later all the same",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["detach a"] = true }; set("a", "working"); evict("a"); broken = {}; tick()"#,
+            "floated a: p|open a: p|withdraw case-1|log: looking again in 30 s: detach a broke|sank a",
+        ),
+        (
             "closed while the watcher runs",
             r#"block("a", "s1", "blocked", "p"); start(); close("a")"#,
             "floated a: p|open a: p|sank a|withdraw case-1",
@@ -2895,16 +3161,16 @@ end
         ),
         (
             "a pane that couldn't be moved and was then placed by hand is left there",
-            r#"block("a", "s1", "blocked", "p"); broken = { ["move a"] = true }; start(); kill(); broken = {}
+            r#"block("a", "s1", "blocked", "p"); broken = { ["move a"] = true }; start(); tick(); kill(); broken = {}
                blocks.a.placement = "placed"; set("a", "working"); start(); where("a")"#,
-            "log: looking again in 30 s: move a broke|a is placed",
+            "log: looking again in 30 s: move a broke|log: looking again in 30 s: move a broke|open a: p|withdraw case-1|a is placed",
         ),
         (
             "nor is one that was being moved, and then couldn't be read",
             r#"block("a", "s1", "blocked", "p"); write_state('{"run":"run-1","blocks":{"a":{"msg":"p","moving":true}}}')
                broken = { ["describe a"] = true }; start(); kill(); broken = {}
                blocks.a.placement = "placed"; set("a", "working"); start(); where("a")"#,
-            "log: looking again in 30 s: describe a broke|a is placed",
+            "log: looking again in 30 s: describe a broke|open a: p|withdraw case-1|a is placed",
         ),
         (
             "a worker that couldn't be hidden and blocked again gets one new case",
@@ -3052,10 +3318,14 @@ end
                 "fresh() write_state('{{\"run\":\"run-1\",\"blocks\":{{}}}}')\n{steps}\nout[#out + 1] = table.concat(log, '|')"
             );
         }
+        let mut wrong = String::new();
         for ((name, _, want), got) in RESTARTS.iter().zip(in_world(&body)) {
             // Each table's blocks come in any order, so its cases do too.
-            assert_eq!(sorted(&got), sorted(want), "{name}");
+            if sorted(&got) != sorted(want) {
+                let _ = writeln!(wrong, "{name}\n   got {got}\n  want {want}");
+            }
         }
+        assert!(wrong.is_empty(), "{wrong}");
     }
 
     #[test]
@@ -3108,6 +3378,10 @@ local doing = {
   ["hiding"] = { floated, function() set("a", "working") end },
   ["closing"] = { floated, function() close("a") end },
   ["starting on one that moved on"] = { function() floated(); kill(); set("a", "working") end, start },
+  ["blocking with no window"] = { function() block("a", "s1", "working"); no_window.s1 = true; start() end,
+    function() set("a", "blocked", "p") end },
+  ["getting a window"] = { function() no_window.s1 = true; floated() end, function() window("s1", true) end },
+  ["moving on with no window"] = { function() no_window.s1 = true; floated() end, function() set("a", "working") end },
   ["starting on another prompt"] = { function() floated("m"); kill(); set("a", "blocked", "o") end, start },
   ["starting on another prompt, hidden"] = { function()
     floated("m"); kill(); set("a", "blocked", "o"); blocks.a.placement, blocks.a.layer = "detached", nil
@@ -3154,6 +3428,7 @@ for name, d in pairs(doing) do
       kill()
       if blocks.a then block_now(want and "blocked" or "working", want or nil) end
       start()
+      window("s1", true)
       if blocks.a or not want then
         runs = runs + 1
         check(name .. ", killed at step " .. n .. ", then " .. (want or "working"), want)

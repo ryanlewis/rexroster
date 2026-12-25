@@ -13,6 +13,8 @@ local open_cases, running = {}, 0
 -- The watcher is killed at this many steps from now: before or after a thing
 -- it does to Rex, `cases` or its state file.
 local die_in
+-- session id -> true while it has no window.
+local no_window = {}
 
 local function note(s) log[#log + 1] = s end
 local function reply(call, v)
@@ -115,7 +117,8 @@ rex = {
       if not b then return nil, err end
       return reply("describe " .. a.block_id, { block = { placement = b.placement, label = a.block_id } })
     end,
-    view = function()
+    view = function(a)
+      if no_window[a.session_id] then return reply("view", {}) end
       return reply("view", { active_window_id = "w", windows = { { window_id = "w",
         layers = { { kind = "tiled", blocks = { { block_id = "anchor" } } } } } } })
     end,
@@ -125,6 +128,7 @@ rex = {
       local b = in_session(a)
       b.placement, b.layer = "placed", "tiled"
       step()
+      if broken.after_move then broken["describe " .. a.block_id] = true end
       return reply("reply to move " .. a.block_id, {})
     end,
     float_block = function(a)
@@ -157,6 +161,31 @@ local function block(id, session, state, msg)
     records = { { id = "sub", state = "blocked", msg = "not mine" }, { state = state, msg = msg } },
   }
 end
+-- The session loses its windows, or gets one.
+local function window(session, there)
+  no_window[session] = not there or nil
+  if handlers.session_view_changed then
+    run_handler(handlers.session_view_changed, { session_id = session }, { revision = 1 })
+  end
+end
+-- Rex makes room for newer records: the oldest of 64 goes.
+local function evict(id)
+  local records = {}
+  for i = 1, 64 do records[i] = { id = "sub" .. i, state = "working" } end
+  blocks[id].records = records
+  local f = handlers["terminal.program_status_removed"]
+  if f then run_handler(f, { session_id = blocks[id].session, block_id = id }, { ids = { "" }, reason = "evicted" }) end
+end
+-- All of its records but the last `left` go, which are `state` by now.
+local function drop(id, left, state)
+  local old, ids, records = blocks[id].records, {}, {}
+  for i, r in ipairs(old) do
+    if i <= #old - left then ids[#ids + 1] = r.id else records[#records + 1] = { id = r.id, state = state } end
+  end
+  blocks[id].records = records
+  local f = handlers["terminal.program_status_removed"]
+  if f then run_handler(f, { session_id = blocks[id].session, block_id = id }, { ids = ids, reason = "foreground" }) end
+end
 -- A block's own record changes; a running watcher hears of it.
 local function set(id, state, msg)
   blocks[id].records = { { state = state, msg = msg } }
@@ -188,7 +217,7 @@ end
 local function fresh()
   kill()
   blocks, broken, run, cases, log = {}, {}, "run-1", 0, {}
-  open_cases, die_in = {}, nil
+  open_cases, die_in, no_window = {}, nil, {}
   os.remove(STATE)
 end
 

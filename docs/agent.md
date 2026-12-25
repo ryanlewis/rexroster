@@ -229,7 +229,8 @@ and `open` start it unless the config sets `watch = false`. When a detached work
 worker into the session's active tab so the user sees the prompt. When the
 worker moves to any other state, it detaches it again. If you answer a prompt
 yourself, the watcher hides the worker; don't detach it yourself. Workers that
-are already shown are left alone. A watcher that starts later floats the workers
+are already shown are left alone. One in a session without a window floats once
+the session has one. A watcher that starts later floats the workers
 that are blocked by then, and hides those that an earlier watcher floated and
 that have moved on since. After a Rex server restart it leaves the floated panes
 where they are.
