@@ -535,6 +535,9 @@ pub struct Model {
     listed: bool,
     /// Set while the last listing failed.
     relist: Option<Retry>,
+    /// Whether it failed though the session may be there: it may have blocks
+    /// we don't know of.
+    blind: bool,
     /// When the next pass of retries may start, in Unix seconds.
     retry_from: u64,
     /// The labels of blocks a listing no longer had. Events from before it
@@ -558,6 +561,7 @@ impl Model {
             had_workers: false,
             listed: false,
             relist: None,
+            blind: false,
             retry_from: 0,
             dropped: HashMap::new(),
             closed: HashSet::new(),
@@ -662,11 +666,12 @@ impl Model {
 
     fn list(&mut self, rex: &dyn Rex, session: &str, now: u64, all: bool) -> Result<()> {
         let start = Instant::now();
-        let list = rex::list_blocks(rex, session).inspect_err(|_| {
+        let list = rex::list_blocks(rex, session).inspect_err(|err| {
+            self.blind = !rex::session_gone(err);
             let failed = now + start.elapsed().as_secs();
             self.relist = Some(Retry::after(self.relist, failed));
         })?;
-        self.relist = None;
+        (self.relist, self.blind) = (None, false);
         for id in self.take_listing(list, now, all) {
             self.read(rex, session, &id, now, start, all);
         }
@@ -856,8 +861,9 @@ impl Model {
             let block = self.blocks.entry(info.id.clone()).or_default();
             // A block made since the last listing may be a worker whose
             // `block_created` event hasn't arrived yet: one spawned while the
-            // roster was deciding to exit. It gets the same grace.
-            if !known && self.listed {
+            // roster was deciding to exit. It gets the same grace, and so does
+            // one there from the start that no window shows, as workers are.
+            if !known && (self.listed || !info.placed) {
                 block.created.get_or_insert(now);
             }
             if all || (!block.fetched && block.retry.is_none_or(|r| r.overdue(now))) {
@@ -965,6 +971,11 @@ impl Model {
         self.listed
     }
 
+    /// Whether there may be blocks that the last listing failed to tell of.
+    pub fn blind(&self) -> bool {
+        self.blind
+    }
+
     /// Whether `block` is one of our workers.
     pub fn holds(&self, block: &str, now: u64) -> bool {
         let block = self.blocks.get(block);
@@ -993,7 +1004,8 @@ impl Model {
         let starting = self.blocks.values().any(|b| {
             b.meta.is_none()
                 && b.created
-                    .is_some_and(|t| now.saturating_sub(t) < STARTUP_GRACE_SECS)
+                    // One created later than now: the clock was set back.
+                    .is_some_and(|t| now.abs_diff(t) < STARTUP_GRACE_SECS)
         });
         let mut blocks = self.blocks.values();
         let unread = blocks.any(|b| b.unread() && b.retry.is_some_and(|r| r.holds(now)));
@@ -1497,10 +1509,13 @@ mod tests {
     #[test]
     fn only_blocks_new_since_an_earlier_listing_get_the_startup_grace() {
         let rex = Fake::default();
-        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:a", "label": "a", "placement": "placed"}]}),
+        );
         let mut m = Model::new(LEAD.into(), None, 0);
         m.refresh(&rex, "s", 10).unwrap();
-        // The first listing finds blocks that were already there.
+        // The first listing finds blocks that were already there, in windows.
         assert_eq!(m.blocks["block:a"].created, None);
         rex.on("session.list_blocks", listing(&["block:a", "block:b"]));
         m.refresh(&rex, "s", 20).unwrap();
@@ -2026,6 +2041,24 @@ mod tests {
         m.refresh(&rex, "s", STARTUP_GRACE_SECS).unwrap();
         assert!(!m.should_exit(2 * STARTUP_GRACE_SECS - 1));
         assert!(m.should_exit(2 * STARTUP_GRACE_SECS));
+    }
+
+    #[test]
+    fn a_detached_block_in_the_first_listing_holds_the_exit_until_it_can_be_tagged() {
+        let rex = Fake::default();
+        let list = |blocks: Value| rex.on("session.list_blocks", json!({ "blocks": blocks }));
+        let new = json!({"block_id": "block:b", "label": "b", "placement": "detached"});
+        list(json!([new]));
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.apply(meta("block:a", LEAD, None), 0);
+        m.apply(Event::BlockClosed("block:a".into(), None), 0);
+        m.refresh(&rex, "s", 0).unwrap();
+        assert!(!m.should_exit(STARTUP_GRACE_SECS - 1));
+        // One that never is, such as a shell of the user's own, not for longer.
+        assert!(m.should_exit(STARTUP_GRACE_SECS));
+        // Nor one known to be another lead's.
+        m.apply(meta("block:b", "block:other", None), 1);
+        assert!(m.should_exit(1));
     }
 
     #[test]

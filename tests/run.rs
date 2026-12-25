@@ -1056,6 +1056,147 @@ fn events_fails_when_the_event_stream_ends() {
     assert_eq!(out.stderr, "rexroster: the rex event stream ended\n");
 }
 
+/// A session whose only worker, `a`, closes. Its event stream then goes on with
+/// the shell commands `then`, and Rex lists no blocks any more. On another
+/// source, `c` closes, and the first stream ends then if there is a file `drop`.
+fn rig_whose_last_worker_closes(name: &str, then: &str) -> Rig {
+    let rig = Rig::new(name);
+    rig.reply("session.list_blocks.0", &blocks(&["a"]));
+    rig.reply("session.list_blocks", &blocks(&[]));
+    let meta = json!({ "lead": LEAD }).to_string();
+    rig.reply(
+        "block",
+        &json!({"records": [
+            {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+            {"app": "claude-code", "state": "blocked", "msg": "Allow?"},
+        ]}),
+    );
+    let event = json!({"type": "session_event",
+        "payload": {"event": {"type": "$1", "payload": {"block_id": "block:$2"}}}});
+    let script = format!(
+        "event() {{ echo '{event}' | sed \"s/[$]1/$1/; s/[$]2/$2/\"; }}
+        until [ -f \"$dir/block.n\" ]; do sleep 0.05; done; sleep 0.3
+        if [ \"$server\" ]; then
+          event block_closed c
+          if [ -f \"$dir/drop\" ]; then rm \"$dir/drop\"; exit 0; fi
+          exec sleep 30
+        fi
+        while [ -f \"$dir/drop\" ]; do sleep 0.05; done; sleep 0.3
+        event block_closed a; {then}"
+    );
+    std::fs::write(rig.root.join("fake/events.sh"), script).unwrap();
+    rig
+}
+
+fn blocks(names: &[&str]) -> Value {
+    let block = |b: &&str| json!({"block_id": format!("block:{b}"), "label": b});
+    json!({"blocks": names.iter().map(block).collect::<Vec<_>>()})
+}
+
+const B_FOLLOWED: &str = "a blocked: Allow?\na closed\nb blocked: Allow?\n\
+    rexroster events: the rex event stream ended\n";
+
+#[test]
+fn events_goes_on_for_a_worker_that_exists_when_the_last_one_closes() {
+    for (name, then, failures) in [
+        ("events-next-queued", "event block_created b; sleep 1", 0),
+        // Its event hasn't arrived.
+        ("events-next-listed", "sleep 1", 0),
+        // A listing that fails doesn't say that there is none.
+        ("events-next-unlisted", "sleep 5", 2),
+    ] {
+        let rig = rig_whose_last_worker_closes(name, then);
+        rig.reply("session.list_blocks", &blocks(&["b"]));
+        for n in 1..=failures {
+            rig.fail(&format!("session.list_blocks.{n}"), "boom");
+        }
+        let out = rig.run(&["events", LEAD]);
+        assert_eq!((out.stdout.as_str(), out.code), (B_FOLLOWED, Some(1)));
+    }
+}
+
+#[test]
+fn events_goes_on_for_a_worker_made_while_it_lists_another_source() {
+    let then = r#"until [ -f "$dir/slow" ]; do sleep 0.05; done; event block_created b; sleep 3"#;
+    let rig = rig_whose_last_worker_closes("events-next-slow", then);
+    // Each source is listed at the start and again before the end.
+    rig.reply("session.list_blocks.1", &blocks(&["c"]));
+    rig.reply("session.list_blocks.2", &blocks(&[]));
+    let slow = format!("touch \"$dir/slow\"; sleep 1; echo '{}'", blocks(&[]));
+    std::fs::write(rig.root.join("fake/session.list_blocks.3.sh"), slow).unwrap();
+    rig.reply("session.list_blocks", &blocks(&["b"]));
+    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
+    assert!(
+        out.stdout.contains("\nb blocked: Allow?\n"),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(out.code, Some(1));
+}
+
+#[test]
+fn events_ends_quietly_once_nothing_is_left() {
+    let gone = "failed: session gone (status=404 code=session_not_found)";
+    for (name, then, listing) in [
+        ("events-none-left", "exec sleep 30", None),
+        // The session went with the worker. The stream may stay open.
+        ("events-session-gone", "exec sleep 30", Some(gone)),
+        // The stream ended at once, before any listing failed.
+        ("events-rex-gone", "", None),
+    ] {
+        let rig = rig_whose_last_worker_closes(name, then);
+        if let Some(err) = listing {
+            rig.fail("session.list_blocks", err);
+        }
+        let start = Instant::now();
+        let out = rig.run(&["events", LEAD]);
+        assert!(start.elapsed() < Duration::from_secs(15), "{name}");
+        assert_eq!(out.stdout, "a blocked: Allow?\na closed\n", "{name}");
+        assert_eq!((out.code, out.stderr.as_str()), (Some(0), ""), "{name}");
+    }
+}
+
+#[test]
+fn events_says_that_rex_went_away_before_it_could_list_the_blocks() {
+    let rig = rig_whose_last_worker_closes("events-rex-unsure", "sleep 2");
+    rig.fail("session.list_blocks", "boom");
+    let out = rig.run(&["events", LEAD]);
+    assert_eq!(
+        out.stdout,
+        "a blocked: Allow?\na closed\nrexroster events: the rex event stream ended\n"
+    );
+    assert_eq!(out.code, Some(1));
+}
+
+#[test]
+fn events_says_that_rex_went_away_while_another_source_cannot_list() {
+    let rig = rig_whose_last_worker_closes("events-other-unsure", "sleep 3");
+    rig.reply("session.list_blocks.1", &blocks(&["c"]));
+    rig.reply("session.list_blocks.2", &blocks(&[]));
+    rig.fail("session.list_blocks", "boom");
+    std::fs::remove_file(rig.root.join("fake/session.list_blocks.json")).unwrap();
+    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
+    let end = "\nrexroster events: the rex event stream ended\n";
+    assert!(out.stdout.ends_with(end), "{}", out.stdout);
+    assert_eq!(out.code, Some(1));
+}
+
+#[test]
+fn events_waits_for_a_source_that_is_down_when_the_last_worker_closes() {
+    let rig = rig_whose_last_worker_closes("events-other-down", "sleep 8");
+    rig.reply("session.list_blocks.1", &blocks(&["c"]));
+    // From then on only the other source has one.
+    std::fs::remove_file(rig.root.join("fake/session.list_blocks.json")).unwrap();
+    let (none, b) = (blocks(&[]), blocks(&["b"]));
+    let list = format!("if [ \"$server\" ]; then echo '{b}'; else echo '{none}'; fi");
+    std::fs::write(rig.root.join("fake/session.list_blocks.sh"), list).unwrap();
+    std::fs::write(rig.root.join("fake/drop"), "").unwrap();
+    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
+    let back = "\nrexroster events: bert: reconnected\nbert/b blocked: Allow?\n";
+    assert!(out.stdout.contains(back), "{}", out.stdout);
+    assert_eq!(out.code, Some(1));
+}
+
 // --- tag -------------------------------------------------------------------
 
 /// The meta record `tag` wrote after its clear, decoded, and the output after

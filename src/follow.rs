@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -32,6 +32,10 @@ use crate::source::{self, Source};
 /// worker's root record goes idle for a moment while its subagents start and
 /// finish, and each of those would otherwise wake the lead.
 const SETTLE: u64 = 10;
+
+/// How long `events` goes on with nothing left that it knows of while a source
+/// is down or can't list its blocks: like a block whose records can't be read.
+const UNLISTED: Duration = Duration::from_secs(60);
 
 /// The file in the reports dir that keeps the tracker's state across
 /// restarts of `rexroster events`.
@@ -499,6 +503,23 @@ impl<'a> Follow<'a> {
         self.tracker.seen.is_empty() && self.feeds.iter().all(|f| f.done(now))
     }
 
+    /// Whether a source is down or couldn't list its blocks when last asked:
+    /// it may have a worker we don't know of. The lead's own is down only as
+    /// `events` ends, and then says all it knew.
+    fn blind(&self) -> bool {
+        let mut feeds = self.feeds.iter().enumerate();
+        feeds.any(|(i, f)| (i > 0 && !f.live) || f.model.blind())
+    }
+
+    /// List the blocks of every source, and give the lines.
+    fn relist(&mut self, now: u64) -> Vec<String> {
+        for feed in &mut self.feeds {
+            // One that fails is made again by `tick`.
+            let _ = feed.model.refresh(feed.rex, &feed.source.session, now);
+        }
+        self.diff(now)
+    }
+
     fn diff(&mut self, now: u64) -> Vec<String> {
         // A source never listed (down since the start) says nothing about
         // the workers a restored tracker knew there, nor does a block whose
@@ -589,17 +610,27 @@ pub fn run(
     };
     let lines = follow.start(&mut connect, now())?;
     print(lines, &follow.tracker)?;
+    // Since when nothing is left, and whether every source was listed since.
+    let mut left: Option<(Instant, bool)> = None;
     loop {
-        if follow.done(now()) {
+        // Before it ends, take what is queued, list once more and take what
+        // came meanwhile: the next worker may be there already.
+        let since = left.unwrap_or((Instant::now(), false));
+        left = follow.done(now()).then_some(since);
+        if left.is_some_and(|(at, _)| at.elapsed() >= UNLISTED) {
             return Ok(());
         }
-        let lines = match rx.recv_timeout(Duration::from_secs(1)) {
+        let ending = left.is_some() && !follow.blind();
+        let wait = if ending { 0 } else { 1 };
+        let lines = match rx.recv_timeout(Duration::from_secs(wait)) {
             Ok(message) => match follow.message(message, now()) {
                 // What is due gets done even while events keep coming.
                 Ok(mut lines) => {
                     lines.extend(follow.tick(&mut connect, now()));
                     lines
                 }
+                // Its session went with its last worker.
+                Err(_) if follow.done(now()) && !follow.blind() => return Ok(()),
                 Err(err) => {
                     print(vec![ENDED.to_owned()], &follow.tracker)?;
                     return Err(err);
@@ -608,6 +639,14 @@ pub fn run(
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 print(vec![ENDED.to_owned()], &follow.tracker)?;
                 anyhow::bail!("the rex event stream ended");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if ending => {
+                if since.1 {
+                    return Ok(());
+                }
+                let lines = follow.relist(now());
+                left = Some((since.0, !follow.blind()));
+                lines
             }
             // A quiet second still lets a held stop settle.
             Err(mpsc::RecvTimeoutError::Timeout) => follow.tick(&mut connect, now()),
