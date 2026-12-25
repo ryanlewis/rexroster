@@ -82,18 +82,17 @@ pub fn locks(rex: &rex::Cli) -> Locks {
     let (dir, name) = (lock::dir(), lock::server());
     // The address of a remote one could be the address of a local one too.
     let local = name.is_empty() || name.starts_with('/') || name.starts_with("unix://");
-    let Some(server) = local.then(|| rex.server(false)).flatten() else {
+    let Some(address) = local.then(|| rex.server_address(false)).flatten() else {
         let lock = lock_path_in(&dir, &name);
         return Locks { lock, old: vec![] };
     };
     let mut names = vec![name.as_str()];
-    let is_same = |other: rex::Server| other.instance == server.instance;
-    if !name.is_empty() && rex.server(true).is_some_and(is_same) {
+    if !name.is_empty() && rex.server_address(true).as_ref() == Some(&address) {
         names.push("");
     }
-    names.retain(|name| *name != server.address);
+    names.retain(|name| *name != address);
     Locks {
-        lock: lock_path_in(&dir, &server.address),
+        lock: lock_path_in(&dir, &address),
         old: names.iter().map(|name| lock_path_in(&dir, name)).collect(),
     }
 }
@@ -731,8 +730,6 @@ pub struct Notifier<'a> {
     paused: Option<Instant>,
     /// Whether withdrawing goes first after the pause. The two take turns.
     withdraw_first: bool,
-    /// Whether a block may have another name than when it was listed.
-    old_names: bool,
 }
 
 impl<'a> Notifier<'a> {
@@ -754,7 +751,6 @@ impl<'a> Notifier<'a> {
             last_call: None,
             paused: None,
             withdraw_first: false,
-            old_names: false,
         }
     }
 
@@ -971,16 +967,7 @@ impl<'a> Notifier<'a> {
             Event::BlockClosed(block, _) => self.closed(block),
             Event::Status { block, id, record } => self.status(block, &id, record),
             Event::StatusRemoved { block, ids, why } => self.status_removed(&block, &ids, why),
-            // All that Rex sends when a block gets another name.
-            Event::ViewChanged => self.old_names = true,
-            Event::SessionLabel(_) => {}
-        }
-    }
-
-    /// List the blocks again if one may have another name since.
-    fn update_names(&mut self) {
-        if std::mem::take(&mut self.old_names) {
-            let _ = self.refresh(false);
+            Event::ViewChanged | Event::SessionLabel(_) => {}
         }
     }
 
@@ -1015,8 +1002,13 @@ impl<'a> Notifier<'a> {
                 return;
             }
         }
-        if record.state == "blocked" {
-            self.update_names();
+        let may_open = |w: &Watched| w.read && w.case.is_none();
+        if id.is_empty()
+            && record.state == "blocked"
+            && self.blocks.get(&block).is_some_and(may_open)
+        {
+            // For its name: Rex doesn't tell when a detached block gets another.
+            let _ = self.refresh(false);
         }
         self.change(&block, |w| w.record(id, record));
         if !self.reread(&block) {
@@ -1061,7 +1053,7 @@ impl<'a> Notifier<'a> {
             self.withdraw_owed();
         }
         if !unopened.is_empty() {
-            self.update_names();
+            let _ = self.refresh(false);
         }
         for (_, block) in unopened {
             self.settle(&block);
@@ -2440,18 +2432,12 @@ exit {code}"#,
         let cases = FakeCases::default();
         let mut n = Notifier::new(away(), &rex, &cases);
         n.refresh(false).unwrap();
-        // Rex tells of a new name only as a change of the view.
-        n.apply(Event::ViewChanged);
         worker(&rex, "notes", "working");
-        let listed = || rex.params("session.list_blocks").len();
         n.apply(root("block:w", "working"));
-        assert_eq!(listed(), 1);
+        assert_eq!(rex.params("session.list_blocks").len(), 1);
         *cases.open.borrow_mut() = Some(Opened::Failed);
         n.apply(root("block:w", "blocked"));
-        n.apply(root("block:w", "blocked"));
-        assert_eq!(listed(), 2, "once for each change");
         // It gets another name before the case can open.
-        n.apply(Event::ViewChanged);
         worker(&rex, "draft", "blocked");
         n.blocks.get_mut("block:w").unwrap().reopen_at = Some(Instant::now());
         n.reread_due();

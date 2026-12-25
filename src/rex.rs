@@ -107,14 +107,6 @@ pub struct Cli {
     autostart: bool,
 }
 
-/// A running Rex server, as it describes itself.
-pub struct Server {
-    /// Another one each time the server starts.
-    pub instance: String,
-    /// Where it listens. Rex sets `$REX_SERVER` to this in its panes.
-    pub address: String,
-}
-
 impl Cli {
     /// `$REX_BIN_DIR/rex` when it exists (Rex sets it in every block), else `rex` on `PATH`.
     pub fn new() -> Self {
@@ -167,9 +159,10 @@ impl Cli {
         cmd
     }
 
-    /// The server that `$REX_SERVER` leads to, or with `unset` the one that
-    /// none leads to. `None` if it doesn't say in time.
-    pub fn server(&self, unset: bool) -> Option<Server> {
+    /// The address of the server that `$REX_SERVER` leads to, or with `unset`
+    /// of the one that none leads to: where it listens, which is also what Rex
+    /// sets `$REX_SERVER` to in its panes. `None` if it doesn't say in time.
+    pub fn server_address(&self, unset: bool) -> Option<String> {
         let mut cmd = self.command();
         if unset {
             cmd.env_remove("REX_SERVER");
@@ -179,10 +172,7 @@ impl Cli {
         let status: Value = serde_json::from_slice(&out.stdout).ok()?;
         let listeners = status["listeners"].as_array()?;
         let own = listeners.iter().find(|l| l["primary"] == true)?;
-        Some(Server {
-            instance: status["instance_id"].as_str()?.to_owned(),
-            address: own["endpoint"].as_str()?.to_owned(),
-        })
+        own["endpoint"].as_str().map(str::to_owned)
     }
 
     fn run(&self, args: &[&str]) -> Result<Value> {

@@ -524,7 +524,7 @@ fn every_name_of_a_rex_server_gives_one_watcher() {
     rig.roster_open();
     // Two servers: one that is found with no `REX_SERVER` too, and one at /b.
     let status = r#"case $REX_SERVER in */b) n=b ;; *) n=a ;; esac
-echo '{"instance_id":"'$n'","listeners":[{"endpoint":"login-server:///x"},{"endpoint":"unix:///run/'$n'","primary":true}]}'"#;
+echo '{"listeners":[{"endpoint":"login-server:///x"},{"endpoint":"unix:///run/'$n'","primary":true}]}'"#;
     std::fs::write(rig.root.join("fake/server.status.sh"), status).unwrap();
     let run_as = |server: Option<&str>, args: &[&str]| {
         let mut cmd = rig.cmd(args);
