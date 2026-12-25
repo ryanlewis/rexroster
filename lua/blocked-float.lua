@@ -28,6 +28,8 @@ local TERMINAL = "com.superlogical.terminal"
 local RESCAN_SECS = 30
 -- How often a case is tried to be withdrawn, like WITHDRAW_TRIES there.
 local WITHDRAW_TRIES = 20
+-- How many records Rex keeps for a block (not documented, but measured).
+local RECORDS = 64
 -- Once calls to `cases` took this long, leave it alone for a while, so that
 -- events come through.
 local SLOW_SECS, PAUSE_SECS = 1, 2
@@ -42,7 +44,8 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 
 -- block_id -> { session = id, case = id, label = text, msg = text, asking = bool,
 --               moving = bool, ending = bool, unseen = bool, by_hand = bool,
---               check = bool, tried = n, since = n, told = bool }
+--               check = bool, tried = n, since = n, told = bool,
+--               evicted = bool }
 -- `case` is nil until `cases` opened one, and false if it may have.
 -- `msg` is the prompt it was floated for, which tells it from a later one.
 -- `asking` is set from before `cases` is asked until it gives an id.
@@ -50,6 +53,7 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 -- `ending` is set once the block moved on, until it is out of view.
 -- `unseen` marks a block that couldn't be floated yet.
 -- `by_hand` marks one that was placed by hand meanwhile. It isn't ours to hide.
+-- `evicted` is set while Rex has dropped its record to make room for newer ones.
 -- `tried` is the number of the last `cases open` that failed, and `since` is
 -- when the block began to wait for the next one.
 -- `told` is set once the log says that the session has no window.
@@ -88,6 +92,7 @@ local function save()
     blocks[id] = {
       session = f.session, case = f.case or nil, msg = f.msg, asking = f.asking and f.label or nil,
       moving = f.moving, ending = f.ending, unseen = f.unseen, by_hand = f.by_hand,
+      evicted = f.evicted,
     }
   end
   local withdraw = {}
@@ -350,14 +355,29 @@ local function find(block_id)
   return hit.status == "resolved" and hit.target or false
 end
 
--- A block's own record, {} if it has none, or nil and an error.
+-- Set or clear whether Rex evicted a block's own record.
+local function set_evicted(block_id, evicted)
+  local f = floated[block_id] or waiting[block_id]
+  if not f or f.evicted == evicted then return end
+  f.evicted = evicted
+  save()
+end
+
+-- A block's own record, {} if it has none, or nil and an error. One that Rex
+-- evicted still holds: a new one comes with an event.
 local function root_record(session_id, block_id)
   local st, err = rex.block.call(TERMINAL, "program_status", { session_id = session_id, block_id = block_id })
   if not st then return nil, err end
   for _, r in ipairs(st.records or {}) do
-    if r.id == nil or r.id == "" then return r end
+    if r.id == nil or r.id == "" then
+      set_evicted(block_id, nil)
+      return r
+    end
   end
-  return {}
+  -- With this many left, it was evicted too, and the event was missed.
+  if #(st.records or {}) >= RECORDS then set_evicted(block_id, true) end
+  local f = floated[block_id]
+  return f and f.evicted and { state = "blocked", msg = f.msg } or {}
 end
 
 -- Whether a block is blocked on `msg` now. An event can't say so, as it may have
@@ -384,6 +404,7 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
   -- record, set or removed, never moves the block. An id that isn't a
   -- string names no record, as in src/events.rs, so it is ignored too.
   if ev.id ~= nil and ev.id ~= "" then return end
+  set_evicted(ctx.block_id, nil)
   -- A null record, or one without a state, is a removal, as in
   -- src/events.rs, so it sinks the block like any state but blocked.
   local state = type(ev.record) == "table" and ev.record.state
@@ -416,7 +437,11 @@ local function removes_root(ev)
 end
 
 local function removed(ctx, ev)
-  if not removes_root(ev) then return end
+  local f = floated[ctx.block_id] or waiting[ctx.block_id]
+  -- No list names an evicted record, but its program can end all the same.
+  local ended = f and f.evicted and (ev.reason == "foreground" or ev.reason == "child_exited")
+  if not (removes_root(ev) or ended) then return end
+  set_evicted(ctx.block_id, ev.reason == "evicted" or nil)
   moved_on(ctx)
   call_cases()
 end
@@ -472,7 +497,7 @@ local function load()
     if type(f) == "table" then
       waiting[id] = {
         session = f.session, case = case, msg = f.msg, moving = f.moving, ending = f.ending, unseen = f.unseen,
-        by_hand = f.by_hand, check = true,
+        by_hand = f.by_hand, evicted = f.evicted, check = true,
       }
       if not case and type(f.asking) == "string" then
         rex.log("warn", "a case opened earlier for " .. f.asking .. " may still be open")

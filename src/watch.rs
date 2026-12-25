@@ -34,10 +34,10 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::config::Notify;
-use crate::events::{self, Event};
+use crate::events::{self, Event, Removal};
 use crate::feed::RETRY_SECS;
 use crate::lock::{self, Lock};
-use crate::model::Record;
+use crate::model::{self, Record};
 use crate::rex::{self, Rex};
 use crate::source::Source;
 
@@ -50,6 +50,9 @@ const REREAD_SECS: u64 = 30;
 /// How often a case is tried to be withdrawn before the watcher gives up, so
 /// that one `cases` no longer takes doesn't go round for ever.
 const WITHDRAW_TRIES: u32 = 20;
+
+/// How many records Rex keeps for a block (not documented, but measured).
+const RECORDS: usize = 64;
 
 /// No event is handled during a `cases` call. So once calls took this long,
 /// `cases` is left alone for [`PAUSE`].
@@ -161,15 +164,14 @@ where
 
 /// What the last watcher of a remote source left in its state file.
 struct Saved {
-    /// The blocks with an open case.
+    /// The blocks with an open case, and the workers with an evicted record.
     blocks: Vec<(String, Watched)>,
     /// The cases it had still to withdraw.
     owed: Vec<String>,
 }
 
-/// Read the state file at `path`. An entry without a case id is skipped, with
-/// a warning if one was being opened: the last watcher may have ended before
-/// it learnt the id.
+/// Read the state file at `path`. It warns of a case that was being opened: the
+/// last watcher may have ended before it learnt the id.
 fn saved(path: &Path) -> Result<Saved> {
     let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let state: Value =
@@ -184,8 +186,24 @@ fn saved(path: &Path) -> Result<Saved> {
             if let (None, Some(name)) = (case, b["asking"].as_str()) {
                 eprintln!("rexroster: a case opened earlier for {name} may still be open");
             }
+            let ids = b["evicted"].as_array().into_iter().flatten();
+            let evicted: Vec<_> = ids.filter_map(|i| i.as_str().map(str::to_owned)).collect();
+            if case.is_none() && evicted.is_empty() {
+                return None;
+            }
+            // A worker with a case was blocked on that prompt.
+            let prompt = json!({ "state": "blocked", "msg": b["msg"] });
+            let root = if case.is_some() && b["root"].is_null() {
+                &prompt
+            } else {
+                &b["root"]
+            };
             let w = Watched {
-                case: Some(case?.to_owned()),
+                worker: true,
+                root: Record::from_json(root),
+                pid: b["pid"].as_u64(),
+                evicted,
+                case: case.map(str::to_owned),
                 msg: b["msg"].as_str().map(str::to_owned),
                 restored: true,
                 ..Watched::default()
@@ -491,6 +509,12 @@ struct Watched {
     worker: bool,
     /// Its root record's state and message, as last seen.
     root: Option<Record>,
+    /// The program that set it. Once the meta record is evicted, a root record
+    /// of another program is not the worker's.
+    pid: Option<u64>,
+    /// Which of these two records, by id, Rex dropped to make room for newer
+    /// ones. What was known of them holds.
+    evicted: Vec<String>,
     /// The case opened while it is blocked.
     case: Option<String>,
     /// The prompt that case is for.
@@ -512,11 +536,52 @@ struct Watched {
 impl Watched {
     /// Take in a record: the meta record marks a worker; the root is kept.
     fn record(&mut self, id: &str, record: Record) {
+        self.evicted.retain(|e| e != id);
         if id == "meta" {
             self.worker = record.app == "rexlead";
         } else if id.is_empty() {
+            if self.is_evicted("meta") && self.pid.is_some() && record.pid.is_some() {
+                self.worker = self.pid == record.pid;
+            } else {
+                self.pid = record.pid;
+            }
             self.root = Some(record);
         }
+    }
+
+    /// Rex removed the record `id`.
+    fn remove(&mut self, id: &str, why: Removal) {
+        let ended = why == Removal::Ended && self.is_evicted("");
+        if why == Removal::Evicted {
+            if matches!(id, "" | "meta") {
+                self.evict(id);
+            }
+        } else if id == "meta" {
+            self.worker = false;
+        } else if id.is_empty() || ended {
+            // No list names an evicted root, but its program can end all the same.
+            self.evicted.retain(|e| !e.is_empty());
+            self.root = None;
+        }
+    }
+
+    fn evict(&mut self, id: &str) {
+        // One that is no worker has no mark to lose.
+        if !self.is_evicted(id) && (id.is_empty() || self.worker) {
+            self.evicted.push(id.into());
+        }
+    }
+
+    fn is_evicted(&self, id: &str) -> bool {
+        self.evicted.iter().any(|e| e == id)
+    }
+
+    /// What the next watcher can't read from Rex: the worker's evicted records.
+    fn held(&self) -> Option<Value> {
+        let root = self.root.as_ref();
+        let root = root.map(|r| json!({ "state": r.state, "msg": r.msg }));
+        (self.worker && !self.evicted.is_empty())
+            .then(|| json!({ "evicted": self.evicted, "root": root, "pid": self.pid }))
     }
 }
 
@@ -635,11 +700,18 @@ impl<'a> Notifier<'a> {
             .blocks
             .iter()
             .filter_map(|(id, w)| {
-                let (key, value) = match &w.case {
-                    Some(case) => ("case", case),
-                    None => ("asking", w.asking.as_ref()?),
-                };
-                let saved = json!({ "session": self.source.session, "msg": w.msg, key: value });
+                let held = w.held();
+                if w.case.is_none() && w.asking.is_none() && held.is_none() {
+                    return None;
+                }
+                let mut saved = held.unwrap_or_else(|| json!({}));
+                saved["session"] = json!(self.source.session);
+                saved["msg"] = json!(w.msg);
+                if let Some(case) = &w.case {
+                    saved["case"] = json!(case);
+                } else if let Some(name) = &w.asking {
+                    saved["asking"] = json!(name);
+                }
                 Some((id.clone(), saved))
             })
             .collect();
@@ -758,14 +830,34 @@ impl<'a> Notifier<'a> {
             return false;
         };
         w.retry_after = None;
-        w.worker = false;
-        w.root = None;
-        for r in status["records"].as_array().into_iter().flatten() {
-            if let Some(record) = Record::from_json(r) {
-                w.record(r["id"].as_str().unwrap_or_default(), record);
+        let records = model::status_records(&status);
+        self.change(block, |w| {
+            // With this many left, one that is gone was evicted too, and the
+            // event was missed.
+            if records.len() >= RECORDS {
+                w.evict("");
+                w.evict("meta");
             }
-        }
+            w.root = w.root.take().filter(|_| w.is_evicted(""));
+            w.worker &= w.is_evicted("meta");
+            for (id, record) in records {
+                w.record(&id, record);
+            }
+        });
         true
+    }
+
+    /// Change what is known of `block`'s records, and save what the next
+    /// watcher can't read from Rex.
+    fn change(&mut self, block: &str, change: impl FnOnce(&mut Watched)) {
+        let Some(w) = self.blocks.get_mut(block) else {
+            return;
+        };
+        let before = w.held();
+        change(w);
+        if w.held() != before {
+            self.save();
+        }
     }
 
     /// Read and settle a listed block whose records haven't been read, if
@@ -786,7 +878,7 @@ impl<'a> Notifier<'a> {
             }
             Event::BlockClosed(block, _) => self.closed(block),
             Event::Status { block, id, record } => self.status(block, &id, record),
-            Event::StatusRemoved { block, ids, .. } => self.status_removed(&block, &ids),
+            Event::StatusRemoved { block, ids, why } => self.status_removed(&block, &ids, why),
             Event::ViewChanged | Event::SessionLabel(_) => {}
         }
     }
@@ -822,30 +914,19 @@ impl<'a> Notifier<'a> {
                 return;
             }
         }
-        if self.reread(&block) {
-            return;
+        self.change(&block, |w| w.record(id, record));
+        if !self.reread(&block) {
+            self.settle(&block);
         }
-        if let Some(w) = self.blocks.get_mut(&block) {
-            w.record(id, record);
-        }
-        self.settle(&block);
     }
 
     /// Record `ids` removed from `block`: the root unsets its state, the
-    /// meta record its worker mark.
-    fn status_removed(&mut self, block: &str, ids: &[String]) {
-        if self.reread(block) {
-            return;
+    /// meta record its worker mark. One that Rex evicted unsets nothing.
+    fn status_removed(&mut self, block: &str, ids: &[String], why: Removal) {
+        self.change(block, |w| ids.iter().for_each(|id| w.remove(id, why)));
+        if !self.reread(block) {
+            self.settle(block);
         }
-        if let Some(w) = self.blocks.get_mut(block) {
-            if ids.iter().any(String::is_empty) {
-                w.root = None;
-            }
-            if ids.iter().any(|id| id == "meta") {
-                w.worker = false;
-            }
-        }
-        self.settle(block);
     }
 
     /// List the blocks again if the wait after a failed listing is over, and
@@ -2418,6 +2499,300 @@ exit {code}"#,
         assert_eq!(opens(), 6);
     }
 
+    /// Rex removes `ids` of `block:w`.
+    fn removed(ids: &[&str], why: Removal) -> Event {
+        Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: ids.iter().map(|id| (*id).into()).collect(),
+            why,
+        }
+    }
+
+    /// `block:w` has these records, by id and state, and no other.
+    fn records(rex: &crate::rex::fake::Fake, records: &[(&str, &str)]) {
+        let record = |(id, state): &(&str, &str)| {
+            let app = if *id == "meta" {
+                "rexlead"
+            } else {
+                "claude-code"
+            };
+            json!({"id": id, "app": app, "state": state, "msg": "Allow push?"})
+        };
+        let records: Vec<_> = records.iter().map(record).collect();
+        rex.on("block:w program_status", json!({"records": records}));
+    }
+
+    /// `block:w` has as many records as Rex keeps, none of them its own.
+    fn full(rex: &crate::rex::fake::Fake) {
+        let ids: Vec<_> = (0..RECORDS).map(|i| format!("s{i}")).collect();
+        let subs: Vec<_> = ids.iter().map(|id| (id.as_str(), "working")).collect();
+        records(rex, &subs);
+    }
+
+    const OPENED: &str = "open bert/docs: Allow push?";
+
+    #[test]
+    fn an_evicted_record_holds_until_the_program_ends() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta"], Removal::Evicted));
+        // Read before the watcher hears that the next one went too.
+        full(&rex);
+        n.refresh(true).unwrap();
+        n.apply(removed(&[""], Removal::Evicted));
+        records(&rex, &[]);
+        n.apply(removed(&["sub"], Removal::Cleared));
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED]);
+        n.apply(removed(&["sub"], Removal::Ended));
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
+    #[test]
+    fn an_evicted_record_holds_only_for_its_own_prompt() {
+        use crate::rex::fake::Fake;
+        for event in [root("block:w", "working"), removed(&[""], Removal::Cleared)] {
+            let (rex, cases) = (Fake::default(), FakeCases::default());
+            blocked_worker(&rex, "docs");
+            let mut n = Notifier::new(away(), &rex, &cases);
+            n.refresh(true).unwrap();
+            n.apply(removed(&["meta", ""], Removal::Evicted));
+            records(&rex, &[("sub", "working")]);
+            n.apply(event);
+            assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+        }
+    }
+
+    #[test]
+    fn a_worker_whose_mark_was_evicted_stays_one() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-mark");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        worker(&rex, "docs", "working");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta"], Removal::Evicted));
+        n.apply(root("block:w", "done"));
+        n.apply(removed(&[""], Removal::Evicted));
+        records(&rex, &[("sub", "done")]);
+        n.refresh(true).unwrap();
+        // Also for the next watcher.
+        drop(n);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        assert!(cases.log.borrow().is_empty());
+        n.apply(root("block:w", "blocked"));
+        assert_eq!(*cases.log.borrow(), [OPENED]);
+    }
+
+    /// `block:w` blocks on a prompt of the program `pid`.
+    fn prompt_of(pid: u64) -> Event {
+        let mut event = root("block:w", "blocked");
+        if let Event::Status { record, .. } = &mut event {
+            record.pid = Some(pid);
+        }
+        event
+    }
+
+    #[test]
+    fn another_program_is_no_worker_once_the_mark_was_evicted() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-other");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        worker(&rex, "docs", "working");
+        let start = || {
+            let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+            n.refresh(true).unwrap();
+            n
+        };
+        let mut n = start();
+        n.apply(prompt_of(2));
+        n.apply(removed(&["meta"], Removal::Evicted));
+        n.apply(removed(&[""], Removal::Ended));
+        let both = [OPENED, "withdraw case-1"];
+        assert_eq!(*cases.log.borrow(), both);
+        records(&rex, &[]);
+        // Also for the next watcher.
+        drop(n);
+        let mut n = start();
+        n.apply(prompt_of(9));
+        assert_eq!(*cases.log.borrow(), both);
+        // The worker was only suspended.
+        n.apply(prompt_of(2));
+        assert_eq!(cases.log.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_block_with_many_records_is_not_a_worker_for_that() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        worker(&rex, "docs", "working");
+        full(&rex);
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(prompt_of(2));
+        n.apply(prompt_of(2));
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_mark_that_was_taken_back_stays_so_for_the_next_watcher() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-untagged");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&[""], Removal::Evicted));
+        n.apply(removed(&["meta"], Removal::Cleared));
+        drop(n);
+        records(&rex, &[("", "blocked")]);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
+    #[test]
+    fn a_mark_that_was_evicted_does_not_hold_a_prompt() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        // Evicted and set again, the root counts like any other.
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        n.apply(root("block:w", "blocked"));
+        // It is taken back while the stream is down.
+        records(&rex, &[("sub", "working")]);
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
+    #[test]
+    fn a_full_set_of_records_shows_an_eviction_that_was_not_heard() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        full(&rex);
+        n.refresh(true).unwrap();
+        records(&rex, &[]);
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED]);
+    }
+
+    #[test]
+    fn an_evicted_prompt_whose_case_did_not_open_gets_one_from_the_next_watcher() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-unopened");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        *cases.open.borrow_mut() = Some(Opened::Failed);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        drop(n);
+        records(&rex, &[("sub", "working")]);
+        *cases.open.borrow_mut() = None;
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED, OPENED]);
+    }
+
+    #[test]
+    fn a_case_taken_over_holds_when_its_record_goes_before_the_first_read() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-unread");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        Notifier::new(away(), &rex, &cases)
+            .with_state(path.clone())
+            .refresh(true)
+            .unwrap();
+        rex.fail("block:w program_status");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        rex.heal();
+        records(&rex, &[("sub", "working")]);
+        n.blocks.get_mut("block:w").unwrap().retry_after = None;
+        n.reread_due();
+        assert_eq!(*cases.log.borrow(), [OPENED]);
+    }
+
+    #[test]
+    fn a_pane_that_is_no_worker_is_none_for_the_next_watcher() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-no-worker");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        records(&rex, &[("", "blocked")]);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&[""], Removal::Evicted));
+        drop(n);
+        rex.fail("block:w program_status");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        n.apply(root("block:w", "blocked"));
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_removal_counts_before_a_late_read() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        rex.fail("block:w program_status");
+        n.refresh(true).unwrap();
+        rex.heal();
+        records(&rex, &[]);
+        n.blocks.get_mut("block:w").unwrap().retry_after = None;
+        n.apply(removed(&[""], Removal::Cleared));
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
+    #[test]
+    fn the_next_watcher_knows_of_an_evicted_record() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-restart");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        records(&rex, &[("sub", "idle")]);
+        for _ in 0..2 {
+            drop(n);
+            n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+            n.refresh(true).unwrap();
+            assert_eq!(*cases.log.borrow(), [OPENED]);
+        }
+        n.apply(root("block:w", "working"));
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
     #[test]
     fn another_prompt_does_not_wait_for_the_last_ones_retry() {
         use crate::rex::fake::Fake;
@@ -3469,6 +3844,69 @@ end
              |floated b: q|open b: q|withdraw case-1|log: cases withdraw failed for case-1, trying again within 30 s: locked|withdraw case-1",
         ),
         (
+            "an evicted record still holds, whatever becomes of the others",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); blocks.a.records = {}; remove("a", { "sub" }, "clear"); tick(); tick(); where("a")
+               set("a", "working")"#,
+            "floated a: p|open a: p|a is placed|sank a|withdraw case-1",
+        ),
+        (
+            "until its program ends",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); blocks.a.records = {}; remove("a", { "sub" }, "foreground")
+               set("a", "blocked", "p"); evict("a"); blocks.a.records = {}; remove("a", { "sub" }, "child_exited")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|floated a: p|open a: p|sank a|withdraw case-2",
+        ),
+        (
+            "the next watcher knows of an evicted record",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); start(); start(); where("a"); set("a", "working")"#,
+            "floated a: p|open a: p|a is placed|sank a|withdraw case-1",
+        ),
+        (
+            "one that was evicted once is not held for a later prompt that is over",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); set("a", "blocked", "p"); start(); blocks.a.records = {}; remove("a", { "" }, "clear")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "nor after an event that came before it was evicted again",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a")
+               run_handler(handlers["terminal.program_status_changed"], { session_id = "s1", block_id = "a" }, { record = { state = "working" } }); evict("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "nor after a watcher saw it set again",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); blocks.a.records = { { state = "blocked", msg = "p" } }; start()
+               blocks.a.records = {}; remove("a", { "" }, "clear")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "nor by a watcher that starts after it was set again and removed",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); set("a", "blocked", "p"); kill(); blocks.a.records = {}; start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "nor is one lost that goes before Rex says which run it is in",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["server.status"] = true }; start(); evict("a"); broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|a is placed",
+        ),
+        (
+            "nor by one that heard of that before Rex said which run it is in",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); broken = { ["server.status"] = true }; start()
+               run_handler(handlers["terminal.program_status_changed"], { session_id = "s1", block_id = "a" }, { record = { state = "working" } })
+               blocks.a.records = {}; broken = {}; tick()"#,
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|sank a|withdraw case-1",
+        ),
+        (
+            "nor after it was set again before the watcher heard",
+            r#"block("a", "s1", "blocked", "p"); start(); remove("a", { "" }, "evicted"); kill(); blocks.a.records = {}; start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "one that went while no watcher ran shows by how many are left",
+            r#"block("a", "s1", "blocked", "p"); start(); kill()
+               local subs = {}; for i = 1, 64 do subs[i] = { id = "s" .. i, state = "working" } end; blocks.a.records = subs
+               start(); where("a"); blocks.a.records = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|a is placed|a is placed",
+        ),
+        (
             "one that failed to withdraw is kept while another is withdrawn",
             r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); start(); broken = { withdraw = { ok = false, code = 1, stderr = "locked" } }
                set("a", "working"); broken = {}; set("b", "working"); tick()"#,
@@ -3966,6 +4404,7 @@ local doing = {
   end, tick },
   ["moving on after a slow open"] = { function() slow_cases = 1.5; floated() end, function() set("a", "working") end },
   ["withdrawing after the pause"] = { function() slow_cases = 1.5; floated(); set("a", "working") end, tick },
+  ["losing its record to others"] = { floated, function() evict("a") end },
   ["starting on another prompt"] = { function() floated("m"); kill(); set("a", "blocked", "o") end, start },
   ["starting on another prompt, hidden"] = { function()
     floated("m"); kill(); set("a", "blocked", "o"); blocks.a.placement, blocks.a.layer = "detached", nil
