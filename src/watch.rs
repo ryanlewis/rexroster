@@ -2575,6 +2575,17 @@ end
             "floated b: q|open b: q|log: looking again in 30 s: list s2 broke|floated a: p|floated c: r|open a: p|open c: r",
         ),
         (
+            "a worker that can't be read is read again",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["status a"] = true }; start(); broken = {}; tick(); tick()"#,
+            "log: looking again in 30 s: status a broke|floated a: p|open a: p",
+        ),
+        (
+            "a saved float without a case gets one once it is checked",
+            r#"block("a", "s1", "blocked", "p"); broken = { cases = true }; start()
+               broken = { ["target.resolve"] = true }; start(); broken = {}; tick(); set("a", "working")"#,
+            "floated a: p|open a: p|log: cases open failed: cases broke|log: looking again in 30 s: target.resolve broke|open a: p|sank a|withdraw case-1",
+        ),
+        (
             "a saved float whose check fails is kept until it can be checked",
             r#"block("a", "s1", "blocked", "p"); start(); kill(); set("a", "working")
                broken = { ["target.resolve"] = true }; start(); broken = { ["status a"] = true }; tick(); where("a"); broken = {}; tick(); where("a")"#,

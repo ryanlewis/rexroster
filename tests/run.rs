@@ -474,6 +474,46 @@ fn watch_with_cases_and_a_remote_source_runs_rex_do_as_a_child() {
     );
 }
 
+#[test]
+fn a_second_watcher_withdraws_the_case_the_first_one_opened() {
+    let rig = Rig::new("watch-restart");
+    rig.config("notify = \"cases\"\nsources = [\"bert:session:1\"]\n");
+    let blocks = json!([{ "block_id": "block:w", "label": "w", "placement": "detached" }]);
+    rig.reply("session.list_blocks", &json!({ "blocks": blocks }));
+    let state = |state: &str| {
+        let meta = json!({ "id": "meta", "app": "rexlead", "state": "idle" });
+        let root = json!({ "app": "claude-code", "state": state });
+        rig.reply("block", &json!({ "records": [meta, root] }));
+    };
+    let script = |name: &str, text: &str| std::fs::write(rig.root.join(name), text).unwrap();
+    script("fake/events.sh", "exec sleep 30");
+    // Written by `sh`, so no fork in another test holds it open for writing.
+    let cases = r#"printf '#!/bin/sh\necho "$1 $2" >> "$FAKE_REX/cases"\necho %s\n' "'{\"id\":\"case-1\"}'" > cases && chmod 755 cases"#;
+    assert!(
+        run(Command::new("sh")
+            .args(["-c", cases])
+            .current_dir(&rig.root))
+        .code
+            == Some(0)
+    );
+    let path = format!("{}:/usr/bin:/bin", rig.root.display());
+    // Runs until the state files pass `until`, or for 10 seconds.
+    let watch = |until: &str| {
+        let _ = std::fs::remove_file(rig.root.join("fake/cases"));
+        let wait = format!(
+            r#"i=0; until {until} "$XDG_RUNTIME_DIR"/rexroster/watch-*.*.json || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done"#
+        );
+        script("fake/do.sh", &wait);
+        let out = run(rig.cmd(&["watch"]).env("PATH", &path));
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        std::fs::read_to_string(rig.root.join("fake/cases")).unwrap_or_default()
+    };
+    state("blocked");
+    assert_eq!(watch("grep -qs case-1"), "open --json\n");
+    state("working");
+    assert_eq!(watch("! grep -qs case-1"), "withdraw case-1\n");
+}
+
 // --- open ------------------------------------------------------------------
 
 #[test]
