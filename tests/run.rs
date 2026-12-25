@@ -132,6 +132,16 @@ impl Rig {
             .collect()
     }
 
+    /// Wait for the watcher, which runs detached, to reach `rex do`.
+    fn wait_for_the_watcher(&self) {
+        let want = "do  --all REX_SESSION=unset".to_owned();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.log().contains(&want) {
+            assert!(Instant::now() < deadline, "{:?}", self.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// The files in the lock directory whose names pass `keep`.
     fn lock_files(&self, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
         std::fs::read_dir(self.lock_dir())
@@ -517,6 +527,53 @@ fn open_prints_nothing_when_the_roster_is_open() {
 }
 
 #[test]
+fn open_replaces_a_roster_that_rex_brought_back_as_a_shell() {
+    let rig = Rig::new("open-restored");
+    let blocks = |label| json!({ "blocks": [{ "block_id": "block:r", "label": label }] });
+    rig.reply("session.list_blocks.0", &blocks(ROSTER));
+    rig.reply("session.list_blocks", &blocks("shell"));
+    rig.view("lead");
+    // The user's own shell, not one rexroster knows.
+    let mysh = json!({ "name": "mysh" });
+    rig.reply("block", &json!({ "child": mysh, "foreground": mysh }));
+    rig.reply("session.new_layer", &json!({ "layer_id": "layer:9" }));
+    let out = run(rig.cmd(&["open", LEAD]).env("SHELL", "/opt/bin/mysh"));
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "layer:9\n");
+    assert_eq!(out.stderr, "");
+    assert_eq!(
+        rig.calls("session.set_block_label"),
+        [json!({ "session_id": SESSION, "block_id": "block:r", "label": "shell" })]
+    );
+}
+
+#[test]
+fn open_carries_on_when_the_name_cannot_be_pinned() {
+    let rig = Rig::new("open-no-pin");
+    rig.reply("session.list_blocks", &json!({ "blocks": [] }));
+    rig.view("lead");
+    rig.reply("session.new_layer", &json!({ "layer_id": "layer:9" }));
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!(out.stderr, "");
+    // A directory in the pin's place, so the pin can't be written.
+    let pins = rig.lock_files(|name| name.starts_with("pin-") && !name.contains('.'));
+    assert_eq!(pins.len(), 1, "{pins:?}");
+    std::fs::remove_file(&pins[0]).unwrap();
+    std::fs::create_dir(&pins[0]).unwrap();
+    rig.config("");
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert_eq!(out.stdout, "layer:9\n");
+    let want = format!(
+        "rexroster: the roster opened, but the session name isn't pinned: writing {}: ",
+        pins[0].display()
+    );
+    assert!(out.stderr.starts_with(&want), "{}", out.stderr);
+    assert_eq!(out.stderr.lines().count(), 1, "{}", out.stderr);
+    rig.wait_for_the_watcher();
+}
+
+#[test]
 fn open_fails_when_the_lead_is_in_no_window() {
     let rig = Rig::new("open-no-window");
     rig.reply("session.list_blocks", &json!({ "blocks": [] }));
@@ -554,13 +611,7 @@ fn open_starts_the_watcher_with_its_source_flags() {
     let out = rig.run(&["open", LEAD, "--source", ":session:other"]);
     assert_eq!(out.code, Some(0), "{}", out.stderr);
     assert_eq!(out.stderr, "");
-    // The watcher runs detached; wait for it to reach `rex do`.
-    let want = "do  --all REX_SESSION=unset".to_owned();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !rig.log().contains(&want) {
-        assert!(Instant::now() < deadline, "{:?}", rig.log());
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    rig.wait_for_the_watcher();
 }
 
 // --- spawn -----------------------------------------------------------------
