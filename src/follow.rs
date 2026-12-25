@@ -192,9 +192,7 @@ impl Tracker {
             // A worker read late is part of the fresh start, unless its state
             // is known to have changed since.
             let late = self.late.remove(&row.block);
-            let changed = row
-                .age
-                .is_some_and(|age| age > 0 && now.saturating_sub(age) > self.started);
+            let changed = row.changed.is_some_and(|at| at >= self.started);
             let fresh = fresh || (late && !changed);
             let mut w = prev.unwrap_or_else(|| Seen {
                 label: row.label.clone(),
@@ -220,7 +218,8 @@ impl Tracker {
                     match row.state.as_str() {
                         // Back to work within the settle: the same turn.
                         "working" | "blocked" | "error" if held => {}
-                        "working" if was.as_deref() != Some("blocked") => w.turn = now,
+                        // One read late may have reported since the start.
+                        "working" if !late && was.as_deref() != Some("blocked") => w.turn = now,
                         // The program ended: its stop stands.
                         _ if held => out.push(stop_line(&w, reports)),
                         _ => {}
@@ -573,6 +572,7 @@ mod tests {
             shown: false,
             state: state.to_owned(),
             age: None,
+            changed: None,
             msg: msg.to_owned(),
             task: None,
             host: None,
@@ -1280,7 +1280,7 @@ mod tests {
         #[test]
         fn a_stop_from_before_the_start_is_silent_though_read_late() {
             // One with no time may be as old, so it counts as old.
-            for at in [Some(5), Some(40), None] {
+            for at in [Some(5), Some(39), None] {
                 let rex = server("block:a", "fix");
                 stopped_since(&rex, "done", at);
                 rex.fail(STATUS);
@@ -1323,6 +1323,159 @@ mod tests {
                 assert!(lines[0].starts_with(want), "{lines:?}");
             }
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_stop_in_the_second_of_the_late_read_is_reported() {
+            // Also one whose clock runs ahead, or that stopped as `events`
+            // started: a line too many beats a stop lost for good.
+            for at in [40, 42, 43, 45] {
+                let rex = server("block:a", "fix");
+                rex.fail(STATUS);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 40).unwrap();
+                assert!(f.tick(&mut ok, 41).is_empty());
+                rex.heal();
+                stopped_since(&rex, "done", Some(at));
+                let lines: Vec<_> = (43..80).flat_map(|n| f.tick(&mut ok, n)).collect();
+                assert_eq!(lines, ["fix done"], "{at}");
+            }
+        }
+
+        #[test]
+        fn a_stop_an_event_brought_before_the_late_read_is_reported() {
+            // Whatever time the record gives: an event is news.
+            for at in [None, Some(30), Some(41)] {
+                let rex = server("block:a", "fix");
+                rex.fail(STATUS);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 40).unwrap();
+                f.message((0, 1, status("block:a", "working", None)), 40)
+                    .unwrap();
+                let mut done = status("block:a", "done", None);
+                if let Some(Event::Status { record, .. }) = &mut done {
+                    record.updated_at = at;
+                }
+                let mut lines = f.message((0, 1, done), 41).unwrap();
+                rex.heal();
+                stopped_since(&rex, "done", Some(41));
+                lines.extend((41..80).flat_map(|n| f.tick(&mut ok, n)));
+                assert_eq!(lines, ["fix done"], "{at:?}");
+            }
+        }
+
+        #[test]
+        fn a_worker_read_late_at_work_keeps_the_report_it_wrote_before() {
+            let dir = reports_dir("late-turn");
+            write_report(&dir.join("fix#1.md"), "fix#1 succeeded\n", 46);
+            let rex = server("block:a", "fix");
+            stopped_since(&rex, "working", Some(30));
+            rex.fail(STATUS);
+            let mut f = alone(&rex);
+            f.reports = Some(dir.clone());
+            f.start(&mut ok, 40).unwrap();
+            rex.heal();
+            assert!(f.tick(&mut ok, 47).is_empty());
+            let done = (0, 1, status("block:a", "done", None));
+            assert!(f.message(done, 49).unwrap().is_empty());
+            let lines = f.tick(&mut ok, 59);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with("fix done: fix#1 succeeded ("),
+                "{lines:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_worker_moved_to_another_session_and_back_is_followed_again() {
+            // Rex keeps a block's id when its window moves.
+            let rex = server("block:a", "fix");
+            block_a(&rex);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            let there = json!({"blocks": [{"block_id": "block:a", "label": "fix"}]});
+            rex.on("session.list_blocks", json!({"blocks": []}));
+            let mut lines = |event, now| f.message((0, 1, event), now).unwrap();
+            assert_eq!(lines(Some(Event::ViewChanged), 110), ["fix closed"]);
+            assert!(lines(labelled("block_closed", "block:a", "fix"), 110).is_empty());
+            rex.on("session.list_blocks", there);
+            assert_eq!(
+                lines(labelled("block_created", "block:a", "fix"), 120),
+                ["fix blocked: Allow?"]
+            );
+            assert!(lines(Some(Event::ViewChanged), 120).is_empty());
+            assert!(lines(status("block:a", "working", None), 121).is_empty());
+            assert_eq!(
+                lines(status("block:a", "blocked", Some("Push?")), 122),
+                ["fix blocked: Push?"]
+            );
+        }
+
+        #[test]
+        fn a_worker_back_while_its_source_was_down_is_followed_again() {
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            f.start(&mut ok, 100).unwrap();
+            let closed = labelled("block_closed", "block:b", "docs");
+            assert_eq!(
+                f.message((1, 1, closed), 110).unwrap(),
+                ["bert/docs closed"]
+            );
+            f.message((1, 1, None), 111).unwrap();
+            f.tick(&mut ok, 111 + RETRY_SECS);
+            assert_eq!(
+                f.message((1, 2, status("block:b", "blocked", Some("Allow?"))), 120)
+                    .unwrap(),
+                ["bert/docs blocked: Allow?"]
+            );
+        }
+
+        #[test]
+        fn the_exit_waits_for_a_block_that_hung_ones_kept_from_a_retry() {
+            let rex = Fake::default();
+            rex.on(
+                "session.list_blocks",
+                json!({"blocks": [
+                    {"block_id": "block:0", "label": "hung"},
+                    {"block_id": "block:a", "label": "fix"},
+                ]}),
+            );
+            block_a(&rex);
+            rex.fail("block:0 program_status");
+            rex.fail(STATUS);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            rex.heal();
+            rex.fail("block:0 program_status");
+            rex.on_call("block:0 program_status", |_| {
+                std::thread::sleep(Duration::from_millis(600));
+            });
+            // The pass ends with the slow call, and a rest follows it. The
+            // hung block is due again too, for longer.
+            assert!(f.tick(&mut ok, 101).is_empty());
+            assert_eq!(rex.params(STATUS).len(), 1);
+            assert!(!f.done(200));
+            assert_eq!(f.tick(&mut ok, 200), ["fix blocked: Allow?"]);
+        }
+
+        #[test]
+        fn a_clock_set_back_does_not_put_retries_off() {
+            let rex = server("block:a", "fix");
+            block_a(&rex);
+            rex.fail(STATUS);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 10_000).unwrap();
+            // Still failing after the step, it is asked no more than usual,
+            // and holds the exit no longer.
+            for now in 6400..6500 {
+                assert!(f.tick(&mut ok, now).is_empty());
+            }
+            assert_eq!(rex.params(STATUS).len(), 1 + 7);
+            assert!(f.done(6500));
+            rex.heal();
+            let first = (6500..).find(|now| !f.tick(&mut ok, *now).is_empty());
+            assert!(first <= Some(6530), "{first:?}");
         }
 
         #[test]

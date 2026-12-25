@@ -22,9 +22,9 @@ use crate::rex::{self, Rex};
 const RETRY_FIRST_SECS: u64 = 1;
 const RETRY_MAX_SECS: u64 = 30;
 /// How long a pass of retries goes on starting calls. One that took this
-/// long or more is followed by a rest of at least [`RETRY_REST`] times its
-/// own length, so calls that hang leave most of the time for events: a
-/// server that takes 5 s to fail holds them up once in 30 s.
+/// long or more is followed by a rest of [`RETRY_REST`] times its own length,
+/// up to [`RETRY_MAX_SECS`], so calls that hang leave most of the time for
+/// events: a server that takes 5 s to fail holds them up once in 30 s.
 const RETRY_PASS: Duration = Duration::from_millis(500);
 const RETRY_REST: u32 = 5;
 /// How long a block whose records can't be read may be a worker for all we
@@ -32,6 +32,9 @@ const RETRY_REST: u32 = 5;
 /// a block that never answers (one that isn't a terminal, say) doesn't keep
 /// it open for good.
 const UNREAD_GRACE_SECS: u64 = 60;
+/// The same for a block that hasn't been retried yet, because slow calls to
+/// others came first: longer, but not for good either.
+const UNTRIED_GRACE_SECS: u64 = 300;
 /// How long a roster that has never had a worker waits before giving up.
 /// `open` runs right after the first `spawn`, before its meta record lands.
 pub const STARTUP_GRACE_SECS: u64 = 30;
@@ -162,12 +165,33 @@ impl Retry {
     /// put it off.
     fn after(pending: Option<Self>, now: u64) -> Self {
         let (since, wait) = match pending {
-            Some(r) if now < r.at => return r,
-            Some(r) => (r.since, (r.wait * 2).min(RETRY_MAX_SECS)),
+            Some(r) if !r.due(now) => return r,
+            Some(r) => (r.since.min(now), (r.wait * 2).min(RETRY_MAX_SECS)),
             None => (now, RETRY_FIRST_SECS),
         };
         let at = now + wait;
         Self { since, wait, at }
+    }
+
+    /// Whether to make the call. No wait is longer than [`RETRY_MAX_SECS`],
+    /// so one that seems to be means that the clock was set back.
+    fn due(&self, now: u64) -> bool {
+        now >= self.at || self.at > now + RETRY_MAX_SECS
+    }
+
+    /// Whether it was made again since it first failed.
+    fn retried(&self) -> bool {
+        self.wait > RETRY_FIRST_SECS
+    }
+
+    /// Whether a block whose read this is may still be a worker.
+    fn holds(&self, now: u64) -> bool {
+        let grace = if self.retried() {
+            UNREAD_GRACE_SECS
+        } else {
+            UNTRIED_GRACE_SECS
+        };
+        now.saturating_sub(self.since) < grace
     }
 
     /// Whether a listing should make the call: nothing has, though it was
@@ -184,6 +208,8 @@ struct Block {
     records: HashMap<String, Record>,
     /// When the effective state last changed, in Unix seconds.
     since: Option<u64>,
+    /// See [`Row::changed`].
+    changed: Option<u64>,
     /// When a `block_created` event announced it, in Unix seconds.
     created: Option<u64>,
     /// Whether its records have been fetched.
@@ -228,26 +254,27 @@ impl Block {
         )
     }
 
-    /// Run `change` and restart the age at `at` if the effective state changed.
-    fn track(&mut self, at: u64, change: impl FnOnce(&mut Self)) {
+    /// Run `change` and restart the age at `at` if the effective state
+    /// changed, which `changed` is known to be the time of.
+    fn track(&mut self, at: u64, changed: Option<u64>, change: impl FnOnce(&mut Self)) {
         let before = self.state().map(str::to_owned);
         change(self);
         let after = self.state();
         if after.is_none() {
-            self.since = None;
+            (self.since, self.changed) = (None, None);
         } else if after != before.as_deref() {
-            self.since = Some(at);
+            (self.since, self.changed) = (Some(at), changed);
         }
     }
 
-    fn remove_record(&mut self, id: &str, now: u64) {
-        self.track(now, |b| {
+    fn remove_record(&mut self, id: &str, now: u64, changed: Option<u64>) {
+        self.track(now, changed, |b| {
             b.records.remove(id);
         });
     }
 
-    fn set_record(&mut self, id: String, record: Record, now: u64) {
-        self.track(record.updated_at.unwrap_or(now), |b| {
+    fn set_record(&mut self, id: String, record: Record, now: u64, changed: Option<u64>) {
+        self.track(record.updated_at.unwrap_or(now), changed, |b| {
             b.records.insert(id, record);
         });
     }
@@ -265,13 +292,14 @@ impl Block {
                 .cloned()
                 .collect();
             for rid in gone {
-                self.remove_record(&rid, now);
+                self.remove_record(&rid, now, None);
             }
         }
         for (rid, record) in records {
             if (all && self.records.get(&rid) != Some(&record)) || !self.records.contains_key(&rid)
             {
-                self.set_record(rid, record, now);
+                let at = record.updated_at;
+                self.set_record(rid, record, now, at);
             }
         }
     }
@@ -302,6 +330,9 @@ pub struct Row {
     pub state: String,
     /// Seconds in the current state, when known.
     pub age: Option<u64>,
+    /// When that state is known to have begun, in Unix seconds: when an
+    /// event brought it, or the time in the record if a call did.
+    pub changed: Option<u64>,
     /// The root record's message, falling back to the task.
     pub msg: String,
     /// The task from the meta record.
@@ -382,6 +413,11 @@ impl Model {
 
     /// Apply one event. Returns what has to be fetched to finish the update.
     pub fn apply(&mut self, event: Event, now: u64) -> Needs {
+        // A block keeps its id when its window moves to another session and
+        // back, so one that closed may be created again.
+        if let Event::BlockCreated(block, _) = &event {
+            self.closed.remove(block);
+        }
         if event
             .block()
             .is_some_and(|b| self.ignored(b) || self.closed.contains(b))
@@ -420,13 +456,13 @@ impl Model {
             // The roster handles renames itself; the rows don't change.
             Event::SessionLabel(_) => Needs::default(),
             Event::Status { block, id, record } => {
-                self.entry(block).set_record(id, record, now);
+                self.entry(block).set_record(id, record, now, Some(now));
                 Needs::default()
             }
             Event::StatusRemoved { block, ids } => {
                 if let Some(b) = self.blocks.get_mut(&block) {
                     for id in ids {
-                        b.remove_record(&id, now);
+                        b.remove_record(&id, now, Some(now));
                     }
                 }
                 Needs::default()
@@ -498,38 +534,51 @@ impl Model {
     }
 
     /// After calls made from `start`, when it was `now`: if they were slow,
-    /// put retries off for at least `times` as long as they took.
+    /// put retries off for `times` as long as they took, up to
+    /// [`RETRY_MAX_SECS`].
     fn rest(&mut self, start: Instant, now: u64, times: u32) {
         let took = start.elapsed();
         if took >= RETRY_PASS {
             // `now` and the sum are cut to whole seconds, hence the 2.
-            let from = now + (took * (times + 1)).as_secs() + 2;
+            let rest = (took * times).min(Duration::from_secs(RETRY_MAX_SECS));
+            let from = now + (took + rest).as_secs() + 2;
             self.retry_from = self.retry_from.max(from);
         }
     }
 
-    /// Make the failed calls that are due again: the listing, then the
-    /// blocks' records, longest due first. Those not reached within
-    /// [`RETRY_PASS`] wait for the next pass. Gives how the listing went if
-    /// it was due.
+    /// Make the failed calls that are due again, the listing or blocks'
+    /// records: those not retried yet first, then the longest due. Those not
+    /// reached within [`RETRY_PASS`] wait for the next pass. Gives how the
+    /// listing went if it was made.
     pub fn retry(&mut self, rex: &dyn Rex, session: &str, now: u64) -> Option<Result<()>> {
+        // A rest longer than any is one from before the clock was set back.
+        if self.retry_from > now + RETRY_MAX_SECS + 2 {
+            self.retry_from = 0;
+        }
         if now < self.retry_from {
             return None;
         }
         let start = Instant::now();
-        let relist = self.relist.is_some_and(|r| now >= r.at);
-        let listed = relist.then(|| self.refresh(rex, session, now));
-        let mut due: Vec<(u64, String)> = self
-            .blocks
-            .iter()
-            .filter_map(|(id, b)| Some((b.retry.filter(|r| now >= r.at)?.at, id.clone())))
+        let blocks = self.blocks.iter().map(|(id, b)| (b.retry, Some(id)));
+        let mut due: Vec<(bool, u64, Option<String>)> = blocks
+            .chain([(self.relist, None)])
+            .filter_map(|(retry, id)| Some((retry.filter(|r| r.due(now))?, id)))
+            .map(|(r, id)| (r.retried(), r.at, id.cloned()))
             .collect();
         due.sort();
-        for (_, id) in due {
+        let mut listed = None;
+        for (_, _, id) in due {
             if start.elapsed() >= RETRY_PASS {
                 break;
             }
-            self.read(rex, session, &id, now, start, false);
+            match id {
+                None => listed = Some(self.refresh(rex, session, now)),
+                // That listing may have dropped it.
+                Some(id) if self.blocks.contains_key(&id) => {
+                    self.read(rex, session, &id, now, start, false);
+                }
+                Some(_) => {}
+            }
         }
         self.note_workers();
         self.rest(start, now, RETRY_REST);
@@ -543,7 +592,9 @@ impl Model {
     fn take_listing(&mut self, list: Vec<rex::BlockInfo>, now: u64, all: bool) -> Vec<String> {
         let mut fresh = Vec::new();
         if all {
+            // A new stream says nothing of what came before it.
             self.dropped.clear();
+            self.closed.clear();
         }
         self.blocks.retain(|id, block| {
             let keep = list.iter().any(|b| &b.id == id);
@@ -614,6 +665,7 @@ impl Model {
                     shown: b.placed,
                     state: b.state().unwrap_or("starting").to_owned(),
                     age: b.since.map(|s| now.saturating_sub(s)),
+                    changed: b.changed,
                     msg: {
                         let msg = root
                             .and_then(|r| r.msg.clone())
@@ -665,17 +717,15 @@ impl Model {
     /// it never got one within the startup grace. Either way, a block created
     /// within the grace that hasn't sent a meta record yet may be a worker
     /// still starting, so it keeps the roster open. So does a block whose
-    /// records can't be read, for [`UNREAD_GRACE_SECS`].
+    /// records can't be read, for a while: see [`Retry::holds`].
     pub fn should_exit(&self, now: u64) -> bool {
         let starting = self.blocks.values().any(|b| {
             b.meta().is_none()
                 && b.created
                     .is_some_and(|t| now.saturating_sub(t) < STARTUP_GRACE_SECS)
         });
-        let unread = self.blocks.values().any(|b| {
-            let since = b.retry.filter(|_| b.unread()).map(|r| r.since);
-            since.is_some_and(|t| now.saturating_sub(t) < UNREAD_GRACE_SECS)
-        });
+        let mut blocks = self.blocks.values();
+        let unread = blocks.any(|b| b.unread() && b.retry.is_some_and(|r| r.holds(now)));
         let done = if self.had_workers {
             self.workers().next().is_none()
         } else {
@@ -1309,7 +1359,6 @@ mod tests {
         m.apply(Event::BlockClosed("block:a".into(), None), 100);
         rex.fail("block:a program_status");
         m.refresh(&rex, "s", 100).unwrap();
-        m.resync(&rex, "s", 100).unwrap();
         assert!(m.should_exit(100));
         assert!(rex.params("block:a program_status").is_empty());
         // Nor does an event that comes late.
@@ -1319,6 +1368,43 @@ mod tests {
         rex.on("session.list_blocks", listing(&[]));
         m.refresh(&rex, "s", 102).unwrap();
         assert!(m.closed.is_empty());
+    }
+
+    #[test]
+    fn a_read_dates_a_state_only_by_its_record() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let meta = json!({"id": "meta", "state": "idle", "app": "rexlead", "msg": format!("{{\"lead\":\"{LEAD}\"}}")});
+        let changed = |root: &Value, at| {
+            let mut m = Model::new(LEAD.into(), None, 0);
+            rex.on("block:a program_status", json!({"records": [root, meta]}));
+            m.resync(&rex, "s", at).unwrap();
+            m.rows(at)[0].changed
+        };
+        let root = json!({"state": "done", "updated_at": "1970-01-01T00:00:05Z"});
+        assert_eq!(changed(&root, 20), Some(5));
+        assert_eq!(changed(&json!({"state": "done"}), 20), None);
+        // A subagent's record that a resync finds gone went at some time.
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.apply(status("block:a", "", "", "done", None), 6);
+        m.apply(status("block:a", "sub", "", "working", None), 7);
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"state": "done"}, meta]}),
+        );
+        m.resync(&rex, "s", 20).unwrap();
+        assert_eq!(m.rows(20)[0].changed, None);
+        // An event is news as it comes, a removal too.
+        m.apply(status("block:a", "sub", "", "working", None), 21);
+        assert_eq!(m.rows(21)[0].changed, Some(21));
+        m.apply(
+            Event::StatusRemoved {
+                block: "block:a".into(),
+                ids: vec!["sub".into()],
+            },
+            22,
+        );
+        assert_eq!(m.rows(22)[0].changed, Some(22));
     }
 
     #[test]
@@ -1380,13 +1466,37 @@ mod tests {
         assert!(m.refresh(&rex, "s", 100).is_err());
         m.rest(start, 100, 1);
         assert!((122..=123).contains(&m.retry_from), "{}", m.retry_from);
+        m.rest(start, 100, 2);
+        assert!((132..=133).contains(&m.retry_from), "{}", m.retry_from);
+        // It is never longer than the longest wait for a retry.
         m.rest(start, 100, 5);
-        assert!((162..=164).contains(&m.retry_from), "{}", m.retry_from);
+        assert!((142..=143).contains(&m.retry_from), "{}", m.retry_from);
         // A shorter one doesn't cut it down.
         let from = m.retry_from;
         m.rest(start, 100, 1);
         assert!(m.retry(&rex, "s", from - 1).is_none());
         assert!(m.retry(&rex, "s", from).is_some());
+        // Nor is one from before the clock was set back waited out.
+        m.rest(start, 10_000, 1);
+        assert!(m.retry(&rex, "s", 200).is_some());
+    }
+
+    #[test]
+    fn a_pass_makes_first_retries_first_and_none_for_a_dropped_block() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        rex.fail("block:a program_status");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        m.retry(&rex, "s", 11);
+        rex.fail("session.list_blocks");
+        assert!(m.refresh(&rex, "s", 20).is_err());
+        rex.heal();
+        rex.on("session.list_blocks", listing(&[]));
+        let calls = rex.methods().len();
+        // block:a has been due for longer, but was retried once already.
+        assert!(m.retry(&rex, "s", 21).is_some());
+        assert_eq!(rex.methods()[calls..], ["session.list_blocks"]);
     }
 
     #[test]
@@ -1417,6 +1527,10 @@ mod tests {
         };
         let mut m = read(100);
         assert_eq!(m.unread().collect::<Vec<_>>(), ["block:a"]);
+        // Until it is retried it may only be waiting its turn.
+        assert!(!m.should_exit(100 + UNTRIED_GRACE_SECS - 1));
+        assert!(m.should_exit(100 + UNTRIED_GRACE_SECS));
+        m.retry(&rex, "s", 101);
         assert!(!m.should_exit(100 + UNREAD_GRACE_SECS - 1));
         assert!(m.should_exit(100 + UNREAD_GRACE_SECS));
         // Another lead's worker is not ours, whatever else it holds.
@@ -1511,6 +1625,7 @@ mod tests {
                 shown: false,
                 state: "working".into(),
                 age: Some(10),
+                changed: Some(10),
                 msg: "Reading".into(),
                 task: Some("t".into()),
                 host: None,
