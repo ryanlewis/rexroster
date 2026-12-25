@@ -677,11 +677,31 @@ fn open_starts_the_watcher_with_its_source_flags() {
     rig.wait_for_the_watcher();
 }
 
+#[test]
+fn open_says_why_the_watcher_ended_and_leaves_the_roster_a_note() {
+    let rig = Rig::new("open-watcher-dies");
+    rig.config("");
+    rig.roster_open();
+    let notes = || rig.lock_files(|name| name.starts_with("pin-") && name.ends_with(".watcher"));
+    std::fs::write(rig.root.join("fake/do.0.fail"), "Error: no server\n").unwrap();
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!((out.code, out.stdout.as_str()), (Some(0), ""));
+    let why = "couldn't start the watcher: no server";
+    assert_eq!(out.stderr, format!("rexroster: {why}\n"));
+    assert_eq!(std::fs::read_to_string(&notes()[0]).unwrap(), why);
+    // The next one runs.
+    std::fs::write(rig.root.join("fake/do.sh"), "echo listening >&2; sleep 1").unwrap();
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!((out.code, out.stderr.as_str()), (Some(0), ""));
+    assert_eq!(notes(), Vec::<PathBuf>::new());
+}
+
 // --- spawn -----------------------------------------------------------------
 
 #[test]
 fn spawn_prints_the_block_and_layer_and_pins_the_session_name() {
     let rig = Rig::new("spawn");
+    rig.config("");
     std::fs::create_dir(rig.root.join("sub")).unwrap();
     rig.reply("session.list_blocks", &json!({ "blocks": [] }));
     rig.view("lead-name");
@@ -696,6 +716,7 @@ fn spawn_prints_the_block_and_layer_and_pins_the_session_name() {
         "{\"block_id\":\"block:w1\",\"roster_layer_id\":\"layer:9\"}\n"
     );
     assert_eq!(out.stderr, "");
+    rig.wait_for_the_watcher();
     let blocks = rig.calls("session.new_block");
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["label"], "w1");
