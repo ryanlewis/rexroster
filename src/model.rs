@@ -49,9 +49,11 @@ const HOLD_SECS: u64 = 10;
 /// How long Rex is asked that every [`HOLD_SECS`], and not every
 /// [`RETRY_MAX_SECS`].
 const ASK_OFTEN_SECS: u64 = 60;
-/// How long Claude Code may go without a status in a startup dialog before it
-/// counts as stuck there.
-const STUCK_SECS: u64 = 30;
+/// How long Claude Code must seem to be in a startup dialog before it counts as
+/// stuck there: as long as it took to show it, within these bounds. Its main
+/// screen can seem one too at first, for longer the slower the machine is: up
+/// to 11 s when it took 25 s to show.
+const STUCK_SECS: std::ops::RangeInclusive<u64> = 20..=60;
 
 /// One program-status record.
 #[derive(Debug, Clone, PartialEq)]
@@ -248,8 +250,8 @@ struct Ask {
     at: u64,
     /// Whether its records were removed, and not just never seen.
     cleared: bool,
-    /// Whether the last look found it in a startup dialog.
-    dialog: bool,
+    /// Since when every look found it in a startup dialog.
+    dialog: Option<u64>,
     /// See [`Row::stuck`].
     stuck: Option<bool>,
 }
@@ -261,7 +263,7 @@ impl Ask {
             since,
             at,
             cleared,
-            dialog: false,
+            dialog: None,
             stuck: None,
         }
     }
@@ -276,14 +278,17 @@ impl Ask {
         }
     }
 
-    /// Take what a look at `now` found. One look may have caught a dialog that
-    /// was being answered, so it takes two in a row.
+    /// Take what a look at `now` found.
     fn looked(self, dialog: bool, now: u64) -> Self {
-        let long = now.saturating_sub(self.since) >= STUCK_SECS;
+        let dialog = dialog.then(|| self.dialog.unwrap_or(now));
         let stuck = match dialog {
-            true if self.dialog && long => Some(true),
-            true => self.stuck,
-            false => Some(false),
+            Some(shown) => {
+                let took = shown.saturating_sub(self.since);
+                let wait = took.clamp(*STUCK_SECS.start(), *STUCK_SECS.end());
+                let long = now.saturating_sub(shown) >= wait;
+                long.then_some(true).or(self.stuck)
+            }
+            None => Some(false),
         };
         Self {
             dialog,

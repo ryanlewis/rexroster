@@ -1822,7 +1822,7 @@ mod tests {
             dialog(&rex, false);
             assert!(ticks(&mut f, 161..200).is_empty());
             dialog(&rex, true);
-            assert_eq!(ticks(&mut f, 200..400), [(250, STUCK.into())]);
+            assert_eq!(ticks(&mut f, 200..400), [(280, STUCK.into())]);
         }
 
         #[test]
@@ -1846,6 +1846,34 @@ mod tests {
             assert!(ticks(&mut f, 500..700).is_empty());
             f.message(root("idle", None), 700).unwrap();
             assert_eq!(f.tick(&mut ok, 710), ["fix ready"]);
+        }
+
+        #[test]
+        fn a_dialog_counts_once_it_lasted_as_long_as_it_took_to_show() {
+            // Claude Code that sets no title, on a busy machine: its main
+            // screen looks like a dialog until it says how to resume it.
+            for (shown, resumes, line) in [
+                (125, Some(155), None),
+                (125, None, Some(160)),
+                // At least 20 s and at most 60.
+                (105, None, Some(130)),
+                (225, None, Some(310)),
+            ] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, false);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert!(ticks(&mut f, 100..shown).is_empty());
+                dialog(&rex, true);
+                let until = resumes.unwrap_or(400);
+                let mut lines = ticks(&mut f, shown..until);
+                rex.on(RESUME, json!({"records": [{"owner": {"pid": 8}}]}));
+                lines.extend(ticks(&mut f, until..500));
+                let times: Vec<u64> = lines.iter().map(|(at, _)| *at).collect();
+                assert_eq!(times, Vec::from_iter(line), "{shown} {resumes:?}");
+            }
         }
 
         #[test]

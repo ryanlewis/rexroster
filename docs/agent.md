@@ -182,7 +182,7 @@ rexroster events "$REX_BLOCK" --reports <dir>
 | `<name> done: <first line> (<path>)` | it stopped, and wrote that report this turn |
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
-| `<name> blocked: no status yet, read its screen` | Claude Code has waited in a startup dialog for 30 s or more and sent no status for it, such as "New MCP server found in this project". Answer it, then read the screen again, as another may follow. `ready` comes once it is at its prompt |
+| `<name> blocked: no status yet, read its screen` | Claude Code has waited in a startup dialog for 30 s, or longer if it was slow to start, and sent no status for it, such as "New MCP server found in this project". Answer it, then read the screen again, as another may follow. `ready` comes once it is at its prompt |
 | `<name> error: <msg>` | Claude Code reported an error, or the worker's command couldn't be started (`running <command>: …`) |
 | `<name> exited` | its program exited, or was suspended with Ctrl-Z; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported, unless a suspended program goes on while `events` still runs. If it was your only worker, `events` ends 10 s after this line, and nobody reports it after `fg` |
 | `<name> closed` | its block closed. It can follow `exited` by up to 10 s. After a restart of `events` it can also mean that the block, though open, has no status left: the program ended meanwhile, or Rex restarted (see [Traps](#traps)) |
