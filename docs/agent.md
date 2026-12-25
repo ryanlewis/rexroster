@@ -36,9 +36,9 @@ rexroster spawn "$REX_BLOCK" <name> --task '<the task in one line>' --cwd <dir> 
 ```
 
 - `<name>` is the block label shown in the roster. Name it after the work.
-- `--task` is shown in the roster until the worker reports a message. A task
-  over about 1,900 bytes is cut there; put the full brief in the worker's own
-  arguments. Write a task that starts with `-` as `--task='-…'`.
+- `--task` is shown in the roster's expanded view, which the user opens with
+  `v`. A task over about 1,900 bytes is cut there; put the full brief in the
+  worker's own arguments. Write a task that starts with `-` as `--task='-…'`.
 - `--cwd` is the worker's working directory. Without it the worker starts in
   the user's home directory. If it isn't a directory the worker can start in,
   `spawn` fails and starts nothing. In `--cwd=~/dir` the shell may leave `~` as
@@ -187,22 +187,26 @@ rexroster events "$REX_BLOCK" --reports <dir>
 | `<name> blocked: no status yet, read its screen` | Claude Code has waited in a startup dialog for 30 s or more and sent no status for it, such as "New MCP server found in this project". Read the screen first: the line can come a few seconds after you answered. Answer it, then read the screen again, as another may follow. `ready` comes once it is at its prompt |
 | `<name> error: <msg>` | Claude Code reported an error, or the worker's command couldn't be started (`running <command>: …`) |
 | `<name> exited` | its program exited, or was suspended with Ctrl-Z; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported, unless a suspended program goes on while `events` still runs. If it was your only worker, `events` ends 10 s after this line, and nobody reports it after `fg` |
-| `<name> closed` | its block closed. It can follow `exited` by up to 10 s. After a restart of `events` it can also mean that the block, though open, has no status left: the program ended meanwhile, or Rex restarted (see [Traps](#traps)) |
+| `<name> closed` | its block closed. It can follow `exited` by up to 10 s. After a restart of `events` it can also mean that the block, though open, has no status left: the program ended meanwhile, or Rex restarted (see [Traps](#traps)). If the worker was working and wrote a report meanwhile, `: <first line> (<path>)` follows |
 
 `idle` may stand in for `done`. A worker waiting on its own subagent counts as
 working, so a long review is not a stop. With `--reports`, have each worker
 write its final report to `<dir>/<name>#<n>.md`, first line the verdict, and
 not send it as a message: the stop line then carries the verdict, and one
-turn wakes you once. Start it after your first `spawn`; it exits by itself,
-status 0, once you have no workers left. Just before, it asks Rex once more what
-blocks there are, and stays for up to a minute while a source is down or can't
-say. A detached block that isn't tagged as anyone's worker may be one still
-starting, so it holds that exit for up to 30 s after `events` first saw it. A
-block whose status Rex fails to give may be a worker: it is asked again, after a
-second and then ever less often, and holds that exit for up to a minute (five
-while slow calls to other blocks keep it from being asked again), or until it
-closes if it was a worker
-when last known. A line `rexroster events: the rex event stream ended`
+turn wakes you once. A line gives at most 500 characters of a verdict or a
+message, then `…`, with a space for each control character. Without a
+verdict the line says that the first line is empty or that it can't read the
+report. Only a regular file, or a symlink to one, counts as a report.
+Start it after your first `spawn`: with no worker it exits after 30 s. It exits
+by itself, status 0, once you have no workers left. Just before, it asks Rex
+once more what blocks there are, and stays for up to a minute while a source is
+down or can't say. A detached block that isn't tagged as anyone's worker may be
+one still starting, so it holds that exit for up to 30 s after `events` first
+saw it. A block whose status Rex fails to give may be a worker: it is asked
+again, after a second and then ever less often, and holds that exit for up to a
+minute (five while slow calls to other blocks keep it from being asked again),
+or until it closes if it was a worker when last known.
+A line `rexroster events: the rex event stream ended`
 and status 1 means the Rex server went away. A stop line
 waits until the worker has stayed stopped for 10 s, so a subagent starting or
 finishing does not wake you. With `--reports`, it keeps what it knew in
@@ -315,15 +319,20 @@ rexroster events "$REX_BLOCK" --reports <dir> --source <host>:<session id>
   `rexroster events: <host>: the rex event stream ended, reconnecting`, and
   `rexroster events: <host>: reconnected` once it is back. Its workers are
   kept meanwhile. Only your own server's stream ending stops the command.
-- It exits once no source has workers left.
-- An empty host, as in `:session:…`, is another session on your own server.
+- A source it can't reach at the start prints
+  `rexroster events: <host>: can't connect, retrying: <error>`.
+- It exits once no source has workers left. A source it has never reached may
+  have some, so it goes on until it has reached that one.
+- An empty host, as in `:session:…`, is another session on your own server. Its
+  workers are named `local/<name>`.
 - Read or close such a worker with `rex -S <host> …` and its session id, not
   `$REX_SESSION`.
 - `--source` also works on `rexroster open` (a roster already open keeps the
   sources it started with) and the roster, which then list
   those workers with a column naming their host; they can't be shown in your
   tab. The user can set `sources = ["<host>:<session id>", …]` in the config
-  file instead; `--source` replaces that list.
+  file instead; `--source` replaces that list. If `events` can't read that file,
+  it prints `rexroster events: following no sources from the config: <error>`.
 - The watcher can't float those workers. With `notify = "cases"` it opens a
   case when one turns blocked; otherwise read its screen yourself when a
   `blocked` line comes.

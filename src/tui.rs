@@ -15,7 +15,7 @@ use ratatui::crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph};
@@ -25,7 +25,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::{self, Border, Key, Options, View};
 use crate::events::{self, Event};
-use crate::feed::{Connect, Feed, Message, Streams};
+use crate::feed::{Answers, Connect, Feed, Message, Streams};
 use crate::launch::{self, LEAVING_LABEL};
 use crate::lock::Lock;
 use crate::model::{Model, Needs, Row, short_age};
@@ -56,6 +56,9 @@ const RESET_SHORT: &str = "↺";
 pub const FOOTER: &str = "⏎ show · v view · o options · l lead · q quit";
 /// The widest idle time `short_age` gives under 100 days, such as `59m`.
 const AGE_WIDTH: usize = 3;
+/// The columns the workers off screen may always take beside an error:
+/// enough for ` +12 more ◐1`.
+const OFF_SCREEN_WIDTH: usize = 12;
 /// The key hints where the full ones don't fit.
 pub const FOOTER_SHORT: &str = "⏎ v o l r q";
 /// Hints on the options panel's last line.
@@ -85,6 +88,8 @@ enum Msg {
     Feed(Message),
     /// Whether another source's server answered a probe, by index.
     Reachable(usize, Result<(), String>),
+    /// What another source's server answered to calls made again, by index.
+    Answers(usize, Answers),
     Term(TermEvent),
 }
 
@@ -117,6 +122,10 @@ fn now() -> u64 {
 /// Starts a check, off the loop's thread, that a remote's server answers.
 type Probe<'a> = dyn FnMut(usize, &Source) + 'a;
 
+/// Makes failed calls to a remote's server again, off the loop's thread:
+/// called with its index, its source, the stream's generation and the calls.
+type Fetch<'a> = dyn FnMut(usize, &Source, u64, Vec<Option<String>>) + 'a;
+
 struct App<'a> {
     rex: &'a dyn Rex,
     session: String,
@@ -129,6 +138,8 @@ struct App<'a> {
     /// answer comes back as [`Msg::Reachable`]. A remote is only connected
     /// once it has, so a host that is down never stalls the roster.
     probe: Box<Probe<'a>>,
+    /// The answers come back as [`Msg::Answers`].
+    fetch: Box<Fetch<'a>>,
     /// The remotes with a probe out.
     probing: Vec<bool>,
     /// Each remote's current problem, for the footer.
@@ -388,6 +399,7 @@ impl<'a> App<'a> {
     ) -> Self {
         let mut streams = Streams::new(tx.clone(), Msg::Feed);
         let count = settings.sources.len();
+        let answers_tx = tx.clone();
         let remotes = settings
             .sources
             .into_iter()
@@ -409,6 +421,13 @@ impl<'a> App<'a> {
                         .map(drop)
                         .map_err(|err| format!("{err:#}"));
                     let _ = tx.send(Msg::Reachable(i, res));
+                });
+            }),
+            fetch: Box::new(move |i, source: &Source, generation, due| {
+                let (source, tx) = (source.clone(), answers_tx.clone());
+                std::thread::spawn(move || {
+                    let answers = Answers::fetch(&source.cli(), &source.session, generation, due);
+                    let _ = tx.send(Msg::Answers(i, answers));
                 });
             }),
             probing: vec![false; count],
@@ -636,6 +655,11 @@ impl App<'_> {
             Msg::Rex(None) => bail!("rex events stopped"),
             Msg::Feed(message) => self.on_feed(message),
             Msg::Reachable(i, res) => self.on_reachable(i, res, now()),
+            Msg::Answers(i, answers) => {
+                if let Some(feed) = self.remotes.get_mut(i) {
+                    feed.take_answers(&answers, now());
+                }
+            }
             Msg::Term(ev) => return Ok(self.on_terminal_event(&ev, rows)),
         }
         Ok(false)
@@ -692,9 +716,14 @@ impl App<'_> {
 
     /// Make the calls that failed in the lead's own session again, once due.
     /// A listing's error goes when it works, and hides no other. Another
-    /// source's calls wait for its next listing: its server may hang, and
+    /// source's calls are made off this thread: its server may hang, and
     /// would keep the roster from drawing.
     fn retry(&mut self, now: u64) {
+        for (i, feed) in self.remotes.iter_mut().enumerate() {
+            if let Some(due) = feed.start_fetch(now) {
+                (self.fetch)(i, &feed.source, feed.generation, due);
+            }
+        }
         let Some(listed) = self.model.retry(self.rex, &self.session, now) else {
             return;
         };
@@ -1492,8 +1521,6 @@ impl App<'_> {
 
     fn draw(&mut self, f: &mut ratatui::Frame, rows: &[Row]) {
         let area = f.area();
-        let chrome = 2 * u16::from(self.opts.border == Border::Rounded);
-        let footer = self.footer_line(usize::from(area.width.saturating_sub(chrome)));
         // While dragged, the top right shows a control to follow the lead again.
         let reset =
             self.follow
@@ -1513,9 +1540,6 @@ impl App<'_> {
                     .border_type(BorderType::Rounded)
                     .border_style(Style::new().fg(Color::DarkGray))
                     .title(Line::styled(title, gray));
-                if self.footer_shown() {
-                    block = block.title_bottom(footer.clone());
-                }
                 if let Some(reset) = reset {
                     let w = u16::try_from(reset.width()).unwrap_or(0) + 2;
                     block = block.title(Line::styled(format!(" {reset} "), gray).right_aligned());
@@ -1539,26 +1563,59 @@ impl App<'_> {
         if self.panel.is_some() {
             self.draw_panel(f, inner);
         } else {
-            let footer =
-                (self.opts.border == Border::None && self.footer_shown()).then_some(footer);
-            self.draw_list(f, inner, rows, footer, reserve);
+            // The footer sits on the bottom border, or takes the last line.
+            let last = |r: Rect| Rect {
+                y: r.bottom().saturating_sub(1),
+                height: r.height.min(1),
+                ..r
+            };
+            let (list, footer) = match self.opts.border {
+                Border::Rounded => (inner, Some(last(area).inner(Margin::new(1, 0)))),
+                Border::None if self.footer_shown() => {
+                    let height = inner.height.saturating_sub(1);
+                    (Rect { height, ..inner }, Some(last(inner)))
+                }
+                Border::None => (inner, None),
+            };
+            self.draw_list(f, list, rows, footer, reserve);
         }
         if let Some(reset) = reset {
             f.render_widget(Line::styled(reset, gray), self.reset_area);
         }
     }
 
-    /// The key hints, or the error when there is one, cut to `width`.
-    fn footer_line(&self, width: usize) -> Line<'static> {
-        if let Some(err) = self.shown_error() {
-            return Line::styled(cut(err, width), Style::new().fg(Color::Red));
-        }
-        let hints = if FOOTER.width() <= width {
-            FOOTER
-        } else {
-            FOOTER_SHORT
+    /// The workers off screen, if any, then the error when there is one or
+    /// the key hints while focused, in `width` columns. Hints that don't fit
+    /// beside the workers are left out; an error is cut.
+    fn footer_line(&self, hidden: &[&Row], width: usize) -> Line<'static> {
+        let err = self.shown_error();
+        let room = match err {
+            Some(_) => width.min(OFF_SCREEN_WIDTH.max(width / 2)),
+            None => width,
         };
-        Line::styled(cut(hints, width), Style::new().add_modifier(Modifier::DIM))
+        let mut line = Line::default();
+        if !hidden.is_empty() {
+            line = off_screen_line(hidden, room);
+            line.push_span(" ");
+        }
+        let left = width.saturating_sub(line.width());
+        if let Some(err) = err {
+            line.push_span(Span::styled(cut(err, left), Style::new().fg(Color::Red)));
+        } else if self.focused {
+            let fits = [FOOTER, FOOTER_SHORT]
+                .into_iter()
+                .find(|hints| hints.width() <= left);
+            let hints = match fits {
+                Some(hints) => hints.to_owned(),
+                None if hidden.is_empty() => cut(FOOTER_SHORT, left),
+                None => String::new(),
+            };
+            line.push_span(Span::styled(
+                hints,
+                Style::new().add_modifier(Modifier::DIM),
+            ));
+        }
+        line
     }
 
     fn draw_panel(&mut self, f: &mut ratatui::Frame, area: Rect) {
@@ -1602,28 +1659,36 @@ impl App<'_> {
         f.render_widget(Paragraph::new(lines), area);
     }
 
+    /// Draw the workers in `list`, and what [`Self::footer_line`] says in
+    /// `footer`. Without one, workers off screen take the last line of
+    /// `list` to say so, unless it is the only one.
     fn draw_list(
         &mut self,
         f: &mut ratatui::Frame,
-        area: Rect,
+        mut list: Rect,
         rows: &[Row],
-        footer: Option<Line>,
+        mut footer: Option<Rect>,
         reserve: u16,
     ) {
-        let footer_rows = u16::from(footer.is_some() && area.height > 0);
-        let list = Rect {
-            height: area.height - footer_rows,
-            ..area
-        };
-        self.list_area = list;
         let sel = self.selected_index(rows);
         // The selection only matters to keys and clicks, so mark it only
         // while the roster has focus. It still decides the scroll below.
         let marked = sel.filter(|_| self.focused);
         let elapsed = self.spin_start.elapsed();
-        let laid = layout(rows, marked, area.width, elapsed, self.expanded());
-        let visible = usize::from(list.height);
+        let laid = layout(rows, marked, list.width, elapsed, self.expanded());
         let owners: Vec<usize> = laid.iter().map(|(o, _)| *o).collect();
+        let mut hidden = off_screen(&owners, sel, usize::from(list.height));
+        if footer.is_none() && list.height > 1 && !hidden.is_empty() {
+            list.height -= 1;
+            hidden = off_screen(&owners, sel, usize::from(list.height));
+            footer = Some(Rect {
+                y: list.bottom(),
+                height: 1,
+                ..list
+            });
+        }
+        self.list_area = list;
+        let visible = usize::from(list.height);
         self.offset = scroll_offset(&owners, sel, visible);
         let first_row = row_starting_at(&owners, self.offset);
         self.line_owner = owners;
@@ -1646,13 +1711,9 @@ impl App<'_> {
             *first = row_line(&rows[i], marked == Some(i), cols, elapsed);
         }
         render_lines(f, list, lines, reserve);
-        if let Some(line) = footer.filter(|_| footer_rows == 1) {
-            let at = Rect {
-                y: area.bottom() - 1,
-                height: 1,
-                ..area
-            };
-            f.render_widget(Paragraph::new(line), at);
+        if let Some(at) = footer {
+            let hidden: Vec<&Row> = hidden.into_iter().map(|i| &rows[i]).collect();
+            f.render_widget(self.footer_line(&hidden, usize::from(at.width)), at);
         }
     }
 }
@@ -1787,6 +1848,41 @@ fn scroll_offset(owners: &[usize], sel: Option<usize>, visible: usize) -> usize 
         owners.iter().rposition(|&o| o == i).map_or(0, |l| l + 1)
     });
     end.saturating_sub(visible).min(start)
+}
+
+/// The rows whose first line, where their state and name are, is off screen
+/// in `visible` lines, by the row owning each line.
+fn off_screen(owners: &[usize], sel: Option<usize>, visible: usize) -> Vec<usize> {
+    let offset = scroll_offset(owners, sel, visible);
+    (0..owners.len())
+        .filter(|line| !(offset..offset + visible).contains(line))
+        .filter_map(|line| row_starting_at(owners, line))
+        .collect()
+}
+
+/// How many workers are off screen and in which states, the most pressing
+/// first. Working ones only count in the total, and states that don't fit
+/// in `width` are left out.
+fn off_screen_line(hidden: &[&Row], width: usize) -> Line<'static> {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let total = format!(" +{} more", hidden.len());
+    let mut line = Line::from(Span::styled(cut(&total, width), dim));
+    for state in ["blocked", "error", "done", "idle", "starting"] {
+        let (mark, style) = glyph(state, Duration::ZERO);
+        // By glyph, so a state the roster doesn't know counts as it is drawn.
+        let same = |r: &&&Row| glyph(&r.state, Duration::ZERO).0 == mark;
+        let count = hidden.iter().filter(same).count();
+        if count == 0 {
+            continue;
+        }
+        let text = format!(" {mark}{count}");
+        // Stop here, so a count shown never hides that a worse one isn't.
+        if line.width() + text.width() > width {
+            break;
+        }
+        line.push_span(Span::styled(text, style));
+    }
+    line
 }
 
 /// The row whose first line, where its name and idle time are, is at
@@ -2106,6 +2202,7 @@ mod tests {
             remotes: Vec::new(),
             connect: Box::new(|_, _, _| Ok(())),
             probe: Box::new(|_, _| {}),
+            fetch: Box::new(|_, _, _, _| {}),
             probing: Vec::new(),
             remote_errors: Vec::new(),
             selected: None,
@@ -2742,8 +2839,31 @@ mod tests {
         bert.on("session.list_blocks", listing);
         a.on_feed((0, 1, Some(Event::ViewChanged)));
         let calls = bert.methods().len();
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = asked.clone();
+        a.fetch = Box::new(move |i, _, generation, due| {
+            log.borrow_mut().push((i, generation, due));
+        });
         a.retry(now() + 100);
         assert_eq!(bert.methods().len(), calls);
+        // Another thread makes them, and the loop takes the answers.
+        let (i, generation, due) = asked.borrow_mut().pop().unwrap();
+        assert_eq!(due, [Some("block:c".to_owned())]);
+        bert.heal();
+        let meta = json!({"lead": "block:lead"}).to_string();
+        bert.on(
+            "block:c program_status",
+            json!({"records": [
+                {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+                {"app": "claude-code", "state": "blocked"},
+            ]}),
+        );
+        let answers = Answers::fetch(&bert, "session:away", generation, due);
+        a.handle(Msg::Answers(i, answers), &[], &mut Needs::default())
+            .unwrap();
+        let rows = a.rows(now());
+        let new = rows.iter().find(|r| r.label == "new").unwrap();
+        assert_eq!(new.state, "blocked");
     }
 
     #[test]
@@ -2913,10 +3033,170 @@ mod tests {
         a.selected = Some("block:a3".into());
         let screen = render_at(&mut a, &rows, 12, 2);
         assert!(
-            screen.lines().nth(1).unwrap().starts_with(" ○  a3"),
+            screen.lines().next().unwrap().starts_with(" ○  a3"),
             "{screen}"
         );
-        assert_eq!(a.offset, 1);
+        assert_eq!(a.offset, 2);
+    }
+
+    /// Eight workers, of which `w7` is blocked, `w8` done and the rest working.
+    fn eight() -> Vec<Row> {
+        let state = |i| match i {
+            7 => "blocked",
+            8 => "done",
+            _ => "working",
+        };
+        (1..=8)
+            .map(|i| worker(&format!("w{i}"), state(i), false, None, ""))
+            .collect()
+    }
+
+    #[test]
+    fn says_which_workers_are_off_screen() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let rows = eight();
+        let screen = render_at(&mut a, &rows, 22, 5);
+        let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        assert!(lines[3].ends_with("w4"), "{screen}");
+        assert_eq!(lines[4], " +4 more ◐1 ✓1");
+        // The line is no worker's: a click on it does nothing.
+        a.on_terminal_event(&left_click(5, 4), &rows);
+        assert_eq!(a.selected, None);
+        // Scrolled to the end, those above are off screen.
+        a.selected = Some("block:w8".into());
+        let screen = render_at(&mut a, &rows, 22, 5);
+        let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        assert!(lines[3].ends_with("w8"), "{screen}");
+        assert_eq!(lines[4], " +4 more");
+    }
+
+    #[test]
+    fn says_nothing_of_workers_off_screen_when_all_show() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let screen = render_at(&mut a, &eight(), 22, 8);
+        assert!(!screen.contains("more"), "{screen}");
+        assert!(screen.lines().last().unwrap().contains("w8"), "{screen}");
+        // Expanded, a message cut short hides no worker's state.
+        a.opts.view = View::Expanded;
+        let rows = [
+            tasked("alpha", "one", None),
+            tasked("beta", &"word ".repeat(40), Some("task")),
+        ];
+        let screen = render_at(&mut a, &rows, 24, 4);
+        assert!(!screen.contains("more"), "{screen}");
+        assert!(screen.lines().last().unwrap().contains("word"), "{screen}");
+        // Its name below the last line does.
+        let screen = render_at(&mut a, &rows, 24, 2);
+        assert!(screen.lines().nth(1).unwrap().starts_with(" +1 more ◐1"));
+    }
+
+    /// Five workers in a pane of five lines, which can't grow.
+    fn five() -> Vec<Row> {
+        (1..=5)
+            .map(|i| worker(&format!("w{i}"), "blocked", false, None, ""))
+            .collect()
+    }
+
+    #[test]
+    fn a_click_that_brings_focus_to_a_full_pane_picks_the_worker_under_it() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let rows = five();
+        assert!(!render_at(&mut a, &rows, 30, 5).contains("more"));
+        a.on_terminal_event(&TermEvent::FocusGained, &rows);
+        // Drawn before the click is handled.
+        let screen = render_at(&mut a, &rows, 30, 5);
+        let last = screen.lines().last().unwrap();
+        assert_eq!(last.trim_end(), format!(" +1 more ◐1 {FOOTER_SHORT}"));
+        a.on_terminal_event(&left_click(5, 3), &rows);
+        assert_eq!(a.selected.as_deref(), Some("block:w4"));
+    }
+
+    #[test]
+    fn a_double_click_that_brings_focus_to_a_full_pane_shows_the_worker() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        hold(&mut a, &["block:w4"]);
+        let rows = five();
+        render_at(&mut a, &rows, 30, 5);
+        a.on_terminal_event(&TermEvent::FocusGained, &rows);
+        a.on_terminal_event(&left_click(5, 3), &rows);
+        render_at(&mut a, &rows, 30, 5);
+        a.on_terminal_event(&left_click(5, 3), &rows);
+        assert_eq!(rex.params("session.move_block")[0]["block_id"], "block:w4");
+    }
+
+    #[test]
+    fn a_list_that_overflows_keeps_its_height_when_the_focus_changes() {
+        let rex = Fake::default();
+        for border in [Border::None, Border::Rounded] {
+            let mut a = app(&rex);
+            a.opts.border = border;
+            let mut heights = Vec::new();
+            for (focused, error) in [(false, None), (true, None), (false, Some("oops"))] {
+                a.focused = focused;
+                a.error = error.map(str::to_owned);
+                let screen = render_at(&mut a, &eight(), 30, 6);
+                assert!(screen.contains(" more ◐1 ✓1"), "{screen}");
+                assert_eq!(screen.contains("oops"), error.is_some(), "{screen}");
+                heights.push(a.list_area.height);
+                // The last line is no worker's.
+                a.on_terminal_event(&left_click(5, 5), &eight());
+                assert_eq!(a.selected, None);
+            }
+            let height = if border == Border::None { 5 } else { 4 };
+            assert_eq!(heights, [height; 3]);
+        }
+    }
+
+    #[test]
+    fn a_narrow_footer_drops_the_hints_and_cuts_an_error_beside_the_count() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        a.focused = true;
+        let last = |a: &mut App, width| {
+            let screen = render_at(a, &eight(), width, 5);
+            screen.lines().last().unwrap().trim_end().to_owned()
+        };
+        assert_eq!(last(&mut a, 60), format!(" +4 more ◐1 ✓1 {FOOTER}"));
+        assert_eq!(last(&mut a, 26), format!(" +4 more ◐1 ✓1 {FOOTER_SHORT}"));
+        assert_eq!(last(&mut a, 25), " +4 more ◐1 ✓1");
+        // With no worker off screen, the short hints are cut.
+        let screen = render_at(&mut a, &eight(), 8, 9);
+        assert!(screen.ends_with("⏎ v o l…"), "{screen}");
+        a.error = Some("calling session.view: no route".into());
+        assert_eq!(last(&mut a, 20), " +4 more ◐1 calling…");
+        // A pane of a line and the footer still tells of all the others.
+        assert_eq!(render_at(&mut a, &eight(), 20, 1), " +8 more ◐1 calling…");
+    }
+
+    #[test]
+    fn a_blocked_worker_that_gives_way_to_the_count_is_counted() {
+        let rex = Fake::default();
+        let mut rows = eight();
+        rows[4].state = "blocked".into();
+        rows[6].state = "working".into();
+        let screen = render_at(&mut app(&rex), &rows, 22, 5);
+        assert!(screen.contains(" +4 more ◐1 ✓1"), "{screen}");
+    }
+
+    #[test]
+    fn the_line_for_workers_off_screen_drops_the_least_pressing_states_first() {
+        let rows: Vec<Row> = ["idle", "done", "starting", "error", "blocked", "working"]
+            .iter()
+            .map(|s| worker(s, s, false, None, ""))
+            .collect();
+        let rows: Vec<&Row> = rows.iter().collect();
+        let text = |width| off_screen_line(&rows, width).to_string();
+        assert_eq!(text(40), " +6 more ◐1 ✗1 ✓1 ○1 ·1");
+        assert_eq!(text(20), " +6 more ◐1 ✗1 ✓1 ○1");
+        assert_eq!(text(19), " +6 more ◐1 ✗1 ✓1");
+        assert_eq!(text(10), " +6 more");
+        assert_eq!(text(3), " +…");
+        let line = off_screen_line(&rows, 40);
+        assert_eq!(line.spans[1].style, glyph("blocked", Duration::ZERO).1);
     }
 
     #[test]
@@ -3867,7 +4147,7 @@ mod tests {
         rex.on("session.view", laid_out(FULL, [0.3, 0.4, 0.27, 0.12]));
         view_pass(&mut a);
         a.selected = Some("block:gamma".into());
-        let screen = render_at(&mut a, &rows, 30, 3);
+        let screen = render_at(&mut a, &rows, 30, 4);
         assert_eq!(a.offset, 3);
         let top = screen.lines().next().unwrap();
         assert!(top.contains("two") && !top.contains("beta"), "{screen}");
@@ -3905,7 +4185,7 @@ mod tests {
         rex.on("session.view", laid_out(FULL, [0.3, 0.4, 0.27, 0.12]));
         view_pass(&mut a);
         a.selected = Some("block:gamma".into());
-        let screen = render_at(&mut a, &rows, 30, 3);
+        let screen = render_at(&mut a, &rows, 30, 4);
         let top: Vec<char> = screen.lines().next().unwrap().chars().collect();
         assert_eq!(top[27], 'x', "{screen}");
         assert_eq!(top[28..], [' ', '↺'], "{screen}");
