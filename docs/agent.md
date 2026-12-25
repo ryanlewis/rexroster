@@ -217,16 +217,21 @@ its "trust this folder" prompt is answered and when it exits. A running
 restarted with the same `--reports`. As the worker may run on, `<name> exited`
 comes at least 10 s late then, once Rex shows that its program is gone (asked
 every 10 s for a minute, then every 30 s). If its block closes first, both
-lines come at once. No `exited` comes for a worker started as
+lines come at once. A worker that quits before it ever sent a status also gets
+`exited` that way, 10 to 30 s after it quits. No `exited` comes for a worker started as
 `bash -c '(<worker>); exec bash'`: Rex shows the same process before and after,
 so close its block yourself.
 
 The `no status yet` line is only for Claude Code, started as `claude`: a shell,
 a build or a script under `tag` never gets it, nor does a worker that runs
-inside a shell script. A dialog is known by the keys on its last lines, such as
-"enter to confirm", so one that names other keys gets no line. The line comes
-once per dialog, unless one follows another so fast that `events` sees no gap
-(it looks every 10 s for the first minute, then every 30 s).
+inside a shell script or a Claude Code that npm installed, which runs as a
+script. A dialog is known by the keys on its last lines, such as "enter to
+confirm", so one that names other keys gets no line. The line comes once per
+dialog, unless one follows another so fast that `events` sees no gap: it looks
+every 10 s for the first minute, every 30 s until ten minutes are over, and then
+every 2 minutes. If a worker that got the line is started again in the same
+terminal while `events` is down, and waits in a dialog again, an `events`
+restarted with the same `--reports` takes it for the same wait: no line comes.
 
 An `events` or roster started fresh after the prompt was answered can't tell
 and leaves the worker out, so start `events` before you answer it. If someone

@@ -436,7 +436,10 @@ struct Follow<'a> {
 }
 
 impl<'a> Follow<'a> {
-    fn new(feeds: Vec<Feed<'a>>, tracker: Tracker, reports: Option<PathBuf>) -> Self {
+    fn new(mut feeds: Vec<Feed<'a>>, tracker: Tracker, reports: Option<PathBuf>) -> Self {
+        for feed in &mut feeds {
+            feed.model.dialogs = true;
+        }
         Self {
             feeds,
             tracker,
@@ -1832,6 +1835,7 @@ mod tests {
                     true,
                 ),
                 (MAIN, false),
+                ("enter to confirm\n────\n❯ fix it", false),
                 ("❯ fix it\n manual mode on · esc to interrupt", false),
                 ("", false),
             ] {
@@ -1894,6 +1898,129 @@ mod tests {
         }
 
         #[test]
+        fn a_title_set_as_the_worker_was_started_is_not_its_own() {
+            // A shell sets one for the command, and `tag` becomes Claude Code.
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let owner = json!({"pid": 8, "name": "rexroster"});
+            rex.on(TITLE, json!({"title": "rexroster tag", "owner": owner}));
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert_eq!(ticks(&mut f, 100..200), [(130, STUCK.into())]);
+        }
+
+        #[test]
+        fn a_look_without_an_answer_is_no_gap_between_dialogs() {
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..115).is_empty());
+            rex.fail(MODES);
+            assert!(ticks(&mut f, 115..400).is_empty());
+            rex.heal();
+            let lines = ticks(&mut f, 400..431);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+        }
+
+        #[test]
+        fn a_slow_look_makes_one_call_a_pass_and_still_finds_the_dialog() {
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            let steps = [PROCESS, MODES, TITLE, "block.method"];
+            for step in steps {
+                rex.on_call(step, |_| std::thread::sleep(Duration::from_millis(500)));
+            }
+            let from = rex.methods().len();
+            let mut now = 101;
+            while rex.methods().len() < from + steps.len() {
+                let before = rex.methods().len();
+                assert!(f.tick(&mut ok, now).is_empty());
+                assert!(rex.methods().len() <= before + 1, "{now}");
+                now += 1;
+                assert!(now < 200);
+            }
+            assert_eq!(rex.methods()[from..], steps);
+            for step in steps {
+                rex.on_call(step, |_| {});
+            }
+            assert_eq!(ticks(&mut f, now..now + 60).len(), 1);
+        }
+
+        #[test]
+        fn looks_for_a_dialog_become_rare_but_do_not_end() {
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, false);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..1000).is_empty());
+            let calls = |key: &str| rex.methods().iter().filter(|m| *m == key).count();
+            let (looks, asks) = (calls(MODES), calls(PROCESS));
+            assert!(ticks(&mut f, 1000..2200).is_empty());
+            assert_eq!((calls(MODES) - looks, calls(PROCESS) - asks), (10, 40));
+            dialog(&rex, true);
+            assert_eq!(ticks(&mut f, 2200..2460).len(), 1);
+        }
+
+        #[test]
+        fn a_dialog_that_has_a_status_is_not_reported_again() {
+            // Its record that names the lead is gone, and whether it still
+            // runs isn't known at first.
+            let dir = reports_dir("dialog-with-status");
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, Some("working"));
+            let mut f = alone(&rex);
+            f.start(&mut ok, 90).unwrap();
+            let mut next = rerun(&rex, &f, &dir);
+            records_by(&rex, 8, false, Some("blocked"));
+            rex.fail(PROCESS);
+            dialog(&rex, true);
+            next.start(&mut ok, 100).unwrap();
+            rex.heal();
+            claude_in_front(&rex);
+            let lines = ticks(&mut next, 100..300);
+            assert!(lines.iter().all(|(_, line)| line != STUCK), "{lines:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_new_run_after_a_restart_is_reported_too() {
+            // The pid of the last one isn't known then, but its exit is.
+            let dir = reports_dir("restart-new-run");
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(ALL, "clear"), 100).unwrap();
+            assert_eq!(ticks(&mut f, 100..140).len(), 1);
+            records_by(&rex, 8, false, None);
+            let mut next = rerun(&rex, &f, &dir);
+            next.start(&mut ok, 150).unwrap();
+            assert!(ticks(&mut next, 150..200).is_empty());
+            at_prompt(&rex);
+            let lines: Vec<String> = ticks(&mut next, 200..225)
+                .into_iter()
+                .map(|l| l.1)
+                .collect();
+            assert_eq!(lines, ["fix exited"]);
+            claude_in_front(&rex);
+            next.message((0, 1, meta_record("block:a")), 225).unwrap();
+            assert_eq!(ticks(&mut next, 225..300), [(255, STUCK.into())]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
         fn a_clock_set_back_does_not_hold_up_a_stuck_worker() {
             let rex = server("block:a", "fix");
             claude_in_front(&rex);
@@ -1922,7 +2049,8 @@ mod tests {
             dialog(&rex, false);
             assert!(ticks(&mut f, 430..500).is_empty());
             dialog(&rex, true);
-            rex.on(TITLE, json!({"title": "Claude Code", "owner": {"pid": 8}}));
+            let owner = json!({"pid": 8, "name": "2.1.358"});
+            rex.on(TITLE, json!({"title": "Claude Code", "owner": owner}));
             assert!(ticks(&mut f, 500..700).is_empty());
             f.message(root("idle", None), 700).unwrap();
             assert_eq!(f.tick(&mut ok, 710), ["fix ready"]);
@@ -1938,6 +2066,8 @@ mod tests {
                 front("make", "make"),
                 front("bash", "/tmp/claude.sh"),
                 front("python3.13", "python3"),
+                json!({"pid": 8, "name": "python3.13", "argv0": "/usr/bin/python3",
+                    "script": "/opt/bin/claude"}),
             ] {
                 let rex = server("block:a", "fix");
                 records_by(&rex, 8, true, None);

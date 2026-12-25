@@ -307,12 +307,19 @@ pub fn screen_text(rex: &dyn Rex, session: &str, block: &str) -> Result<String> 
 }
 
 /// Whether Claude Code is in front in a pane, by its `process` answer. Its
-/// executable is named by version, so what it was started as tells.
+/// executable is named by version, so what it was started as tells. A script
+/// doesn't count, whatever its name.
 pub fn claude_in_front(process: &Value) -> bool {
-    ["argv0", "script"].iter().any(|key| {
-        let path = process["foreground"][key].as_str().map(Path::new);
-        path.and_then(Path::file_name) == Some(OsStr::new("claude"))
-    })
+    let path = process["foreground"]["argv0"].as_str().map(Path::new);
+    path.and_then(Path::file_name) == Some(OsStr::new("claude"))
+}
+
+/// Whether the program in front in a pane set its title, by the pane's `title`
+/// and `process` answers. The pid alone doesn't tell: `tag` becomes the program
+/// it starts, and a title the shell set for the command may count as `tag`'s.
+pub fn set_by_front(title: &Value, process: &Value) -> bool {
+    let (owner, front) = (&title["owner"], &process["foreground"]);
+    owner["pid"] == front["pid"] && owner["name"] == front["name"]
 }
 
 /// Whether a program in a pane takes input a paste at a time, by the pane's

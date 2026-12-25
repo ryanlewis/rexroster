@@ -52,6 +52,10 @@ const ASK_OFTEN_SECS: u64 = 60;
 /// How long after the first look that found Claude Code in a startup dialog it
 /// counts as stuck there. That look is [`HOLD_SECS`] after its start, or later.
 const STUCK_SECS: u64 = 20;
+/// How long a worker without a status is looked at for a dialog each time Rex
+/// is asked about it. After that it is once every [`LOOK_RARE_SECS`].
+const LOOK_OFTEN_SECS: u64 = 600;
+const LOOK_RARE_SECS: u64 = 120;
 
 /// One program-status record.
 #[derive(Debug, Clone, PartialEq)]
@@ -240,7 +244,7 @@ impl Retry {
 
 /// When to ask Rex whether a worker's program is gone or stuck, and what was
 /// found.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Ask {
     /// Since when it isn't known to run, in Unix seconds.
     since: u64,
@@ -252,6 +256,9 @@ struct Ask {
     dialog: Option<u64>,
     /// See [`Row::stuck`].
     stuck: Option<bool>,
+    /// A look for a dialog that ran out of time: what `process` answered, and
+    /// the check to go on with.
+    paused: Option<(Value, usize)>,
 }
 
 impl Ask {
@@ -263,6 +270,7 @@ impl Ask {
             cleared,
             dialog: None,
             stuck: None,
+            paused: None,
         }
     }
 
@@ -274,6 +282,12 @@ impl Ask {
             at: now + wait,
             ..self
         }
+    }
+
+    /// Whether to look for a dialog when Rex is asked at `now`.
+    fn looks(&self, now: u64) -> bool {
+        let age = now.saturating_sub(self.since);
+        age < LOOK_OFTEN_SECS || age % LOOK_RARE_SECS < RETRY_MAX_SECS
     }
 
     /// Take what a look at `now` found.
@@ -496,27 +510,45 @@ fn is_gone(process: Option<&Value>, pid: Option<u64>) -> Option<bool> {
     Some(rex::is_gone(process?, pid))
 }
 
-/// Whether the worker is Claude Code in a startup dialog. `None` without an
-/// answer. A program that can't be told to be Claude Code never is: it may
-/// never set a status. Nor is Claude Code while it loads, or on its main
-/// screen: on a busy machine its status can come long after that. It sets the
-/// terminal's title with that screen. Told to set none, it never sets a status
-/// either, so only the text tells.
-fn in_dialog(rex: &dyn Rex, session: &str, block: &str, process: Option<&Value>) -> Option<bool> {
-    let process = process?;
+/// Whether the worker is Claude Code in a startup dialog. A program that can't
+/// be told to be Claude Code never is: it may never set a status. Nor is Claude
+/// Code while it loads, or on its main screen: on a busy machine its status can
+/// come long after that. It sets the terminal's title with that screen. Told to
+/// set none, it never sets a status either, so only the text tells.
+///
+/// Starts with check `from`; `Ok(None)` without an answer. Once [`RETRY_PASS`]
+/// from `start` is over, gives the check to go on with as the error.
+fn in_dialog(
+    rex: &dyn Rex,
+    session: &str,
+    block: &str,
+    process: &Value,
+    from: usize,
+    start: Instant,
+) -> Result<Option<bool>, usize> {
     if !rex::claude_in_front(process) {
-        return Some(false);
+        return Ok(Some(false));
     }
-    let modes = rex.block_call(session, block, "modes").ok()?;
-    if !rex::takes_pastes(&modes) {
-        return Some(false);
+    for check in from..3 {
+        if start.elapsed() >= RETRY_PASS {
+            return Err(check);
+        }
+        let passed = match check {
+            0 => rex
+                .block_call(session, block, "modes")
+                .map(|modes| rex::takes_pastes(&modes)),
+            1 => rex
+                .block_call(session, block, "title")
+                .map(|title| !rex::set_by_front(&title, process)),
+            _ => rex::screen_text(rex, session, block).map(|text| names_dialog_keys(&text)),
+        };
+        match passed {
+            Ok(true) => {}
+            Ok(false) => return Ok(Some(false)),
+            Err(_) => return Ok(None),
+        }
     }
-    let title = rex.block_call(session, block, "title").ok()?;
-    if title["owner"]["pid"] == process["foreground"]["pid"] {
-        return Some(false);
-    }
-    let text = rex::screen_text(rex, session, block).ok()?;
-    Some(names_dialog_keys(&text))
+    Ok(Some(true))
 }
 
 /// Whether a screen ends as Claude Code's startup dialogs do, with the keys
@@ -568,7 +600,7 @@ pub struct Row {
     /// Set once its program ended, or with `false` may have.
     pub exited: Option<bool>,
     /// Whether it is stuck in a startup dialog without a status. `None` while
-    /// that isn't known.
+    /// that isn't known, and in the roster, which doesn't ask.
     pub stuck: Option<bool>,
     /// The source the worker runs in, for a worker outside the lead's own
     /// session: see [`crate::source::Source::name`].
@@ -597,6 +629,8 @@ pub struct Model {
     pub lead: String,
     /// The roster's own block, whose events are ignored.
     pub me: Option<String>,
+    /// Whether to look for startup dialogs: see [`Row::stuck`].
+    pub dialogs: bool,
     blocks: BTreeMap<String, Block>,
     started: u64,
     had_workers: bool,
@@ -623,6 +657,7 @@ impl Model {
         Self {
             lead,
             me,
+            dialogs: false,
             blocks: BTreeMap::new(),
             started: now,
             had_workers: false,
@@ -815,12 +850,12 @@ impl Model {
     /// run for a while. It may wait in a dialog: Claude Code has more after its
     /// folder prompt, and sets no record for them, so look for one if it holds
     /// no root record. Those not reached within [`RETRY_PASS`] of `start`, when
-    /// it was `now`, wait for the next pass.
+    /// it was `now`, wait for the next pass, and so does the rest of a look.
     fn ask(&mut self, rex: &dyn Rex, session: &str, now: u64, start: Instant) {
         let blocks = self.blocks.iter();
         let mut due: Vec<(u64, String)> = blocks
             .filter(|(_, b)| self.is_awaited(b) || self.is_ours(b, now))
-            .filter_map(|(id, b)| Some((b.ask?.at, id.clone())))
+            .filter_map(|(id, b)| Some((b.ask.as_ref()?.at, id.clone())))
             .filter(|(at, _)| due(*at, now, RETRY_MAX_SECS))
             .collect();
         due.sort();
@@ -831,20 +866,40 @@ impl Model {
             let block = self.blocks.get_mut(&id).expect("listed above");
             let known = block.meta.as_ref().or(block.recalled.as_ref());
             let pid = known.and_then(|m| m.pid);
-            let process = rex.block_call(session, &id, "process").ok();
+            let Some(mut ask) = block.ask.take() else {
+                continue;
+            };
+            let paused = ask.paused.take();
+            let looks = paused.is_some() || ask.looks(now);
+            let (process, from) = match paused {
+                Some((process, from)) => (Some(process), from),
+                None => (rex.block_call(session, &id, "process").ok(), 0),
+            };
             if is_gone(process.as_ref(), pid) == Some(true) {
                 block.gone(now);
                 continue;
             }
+            let mut dialog = None;
             let rootless = !block.records.contains_key("");
-            let dialog = rootless.then(|| in_dialog(rex, session, &id, process.as_ref()));
+            if let Some(process) = process.filter(|_| self.dialogs && looks && rootless) {
+                match in_dialog(rex, session, &id, &process, from, start) {
+                    Ok(found) => dialog = found,
+                    Err(check) => {
+                        ask.paused = Some((process, check));
+                        block.ask = Some(ask);
+                        break;
+                    }
+                }
+            }
             let asked = now + start.elapsed().as_secs();
-            block.ask = block.ask.map(|a| {
-                let a = a.again(asked);
-                dialog.flatten().map_or(a, |d| a.looked(d, asked))
-            });
+            ask = ask.again(asked);
+            if let Some(dialog) = dialog {
+                ask = ask.looked(dialog, asked);
+            }
+            let stuck = ask.stuck == Some(true);
+            block.ask = Some(ask);
             // It shows no record, but it is the worker it was.
-            if block.ask.is_some_and(|a| a.stuck == Some(true)) {
+            if stuck {
                 block.meta = block.meta.take().or(block.recalled.take());
             }
         }
@@ -1021,11 +1076,12 @@ impl Model {
                     },
                     task,
                     meta,
-                    exited: b
-                        .forget
-                        .map(|_| true)
-                        .or(b.ask.filter(|a| a.cleared).map(|_| false)),
-                    stuck: b.ask.and_then(|a| a.stuck),
+                    exited: b.forget.map(|_| true).or(b
+                        .ask
+                        .as_ref()
+                        .filter(|a| a.cleared)
+                        .map(|_| false)),
+                    stuck: b.ask.as_ref().and_then(|a| a.stuck),
                     host: None,
                 }
             })
@@ -1808,6 +1864,27 @@ mod tests {
         assert!(asked(13).is_empty());
         assert_eq!(asked(30), ["block:b program_status"]);
         assert_eq!(asked(60), ["block:a program_status"]);
+    }
+
+    #[test]
+    fn only_a_model_told_to_looks_for_dialogs() {
+        for dialogs in [false, true] {
+            let rex = Fake::default();
+            rex.on("session.list_blocks", listing(&["block:a"]));
+            let msg = json!({ "lead": LEAD }).to_string();
+            let meta = json!({"id": "meta", "app": "rexlead", "state": "idle", "msg": msg});
+            rex.on("block:a program_status", json!({"records": [meta]}));
+            let claude = json!({"pid": 8, "name": "2.1.358", "argv0": "claude"});
+            rex.on("block:a process", json!({"foreground": claude}));
+            let mut m = Model::new(LEAD.into(), None, 0);
+            m.dialogs = dialogs;
+            m.refresh(&rex, "s", 10).unwrap();
+            let before = rex.methods().len();
+            m.retry(&rex, "s", 20);
+            let looks = rex.methods().split_off(before);
+            assert_eq!(looks[0], "block:a process");
+            assert_eq!(looks.len() > 1, dialogs, "{looks:?}");
+        }
     }
 
     #[test]
