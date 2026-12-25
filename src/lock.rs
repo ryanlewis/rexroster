@@ -109,6 +109,14 @@ impl Lock {
     }
 }
 
+/// Unlocks the file and doesn't only close it: a child that another thread is
+/// starting has the file open too until it execs, and would keep the lock.
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// The directory the lock files live in.
 pub fn dir() -> PathBuf {
     // SAFETY: getuid has no preconditions and cannot fail.
@@ -176,15 +184,10 @@ pub fn temp_dir(name: &str) -> TempDir {
     TempDir(dir)
 }
 
-/// Whether the lock at `path` can be taken within half a second. A process
-/// another test forks while a lock's fd is open shares the lock until it
-/// execs, so a lock just released may still be held for a moment. Fork to
-/// exec takes microseconds, so the deadline is short: a lock released late
-/// should still fail.
+/// Whether the lock at `path` can be taken.
 #[cfg(test)]
 pub fn freed(path: &Path) -> bool {
-    let lock = Lock::acquire_within(path, Duration::from_millis(500));
-    lock.unwrap().is_some()
+    Lock::try_acquire(path).unwrap().is_some()
 }
 
 #[cfg(test)]
@@ -200,6 +203,23 @@ mod tests {
         assert!(Lock::try_acquire(&path).unwrap().is_none());
         drop(first);
         assert!(freed(&path));
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_child_has_its_file_open() {
+        let dir = temp_dir("child");
+        let path = dir.join("x.lock");
+        let lock = Lock::try_acquire(&path).unwrap().unwrap();
+        lock.keep_across_exec().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        drop(lock);
+        let free = freed(&path);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(free);
     }
 
     #[test]
