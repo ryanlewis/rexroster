@@ -168,24 +168,6 @@ local function window(session, there)
     run_handler(handlers.session_view_changed, { session_id = session }, { revision = 1 })
   end
 end
--- Rex makes room for newer records: the oldest of 64 goes.
-local function evict(id)
-  local records = {}
-  for i = 1, 64 do records[i] = { id = "sub" .. i, state = "working" } end
-  blocks[id].records = records
-  local f = handlers["terminal.program_status_removed"]
-  if f then run_handler(f, { session_id = blocks[id].session, block_id = id }, { ids = { "" }, reason = "evicted" }) end
-end
--- All of its records but the last `left` go, which are `state` by now.
-local function drop(id, left, state)
-  local old, ids, records = blocks[id].records, {}, {}
-  for i, r in ipairs(old) do
-    if i <= #old - left then ids[#ids + 1] = r.id else records[#records + 1] = { id = r.id, state = state } end
-  end
-  blocks[id].records = records
-  local f = handlers["terminal.program_status_removed"]
-  if f then run_handler(f, { session_id = blocks[id].session, block_id = id }, { ids = ids, reason = "foreground" }) end
-end
 -- A block's own record changes; a running watcher hears of it.
 local function set(id, state, msg)
   blocks[id].records = { { state = state, msg = msg } }

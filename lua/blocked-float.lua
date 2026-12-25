@@ -37,7 +37,7 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 
 -- block_id -> { session = id, case = id, label = text, msg = text, asking = bool,
 --               moving = bool, ending = bool, unseen = bool, by_hand = bool,
---               evicted = bool, check = bool, told = bool }
+--               check = bool, told = bool }
 -- `case` is nil until `cases` was asked for one, and false if it gave none.
 -- `msg` is the prompt it was floated for, which tells it from a later one.
 -- `asking` is set from before `cases` is asked until it gives an id.
@@ -45,7 +45,6 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 -- `ending` is set once the block moved on, until it is out of view.
 -- `unseen` marks a block that couldn't be floated yet.
 -- `by_hand` marks one that was placed by hand meanwhile. It isn't ours to hide.
--- `evicted` is set when Rex drops its record to make room for newer ones.
 -- `told` is set once the log says that the session has no window.
 -- `check` marks a block the scan is to look at: one from the state file, or one
 -- a failed call left in doubt.
@@ -80,7 +79,7 @@ local function save()
   for id, f in pairs(floated) do
     blocks[id] = {
       session = f.session, case = f.case or nil, msg = f.msg, asking = f.asking and f.label or nil,
-      moving = f.moving, ending = f.ending, unseen = f.unseen, by_hand = f.by_hand, evicted = f.evicted,
+      moving = f.moving, ending = f.ending, unseen = f.unseen, by_hand = f.by_hand,
     }
   end
   local tmp = STATE .. ".tmp"
@@ -223,7 +222,6 @@ local function sink(session_id, block_id)
   local f = floated[block_id]
   if not f then return end
   owe(f)
-  f.evicted = nil
   local ours = not (f.unseen or f.by_hand)
   if session_id and ours then
     f.ending = true
@@ -250,36 +248,13 @@ local function find(block_id)
   return hit.status == "resolved" and hit.target or false
 end
 
--- A block's own record, or {} if it has none. One of `f` that Rex dropped to
--- make room still holds, as the block has told of no other state, unless its
--- program ended: then only records that are done or failed are left. Returns
--- nil and an error if Rex can't say.
-local function root_record(session_id, block_id, f)
-  local st, err = rex.block.call(TERMINAL, "program_status", { session_id = session_id, block_id = block_id })
-  if not st then return nil, err end
-  local runs = false
-  for _, r in ipairs(st.records or {}) do
-    if r.id == nil or r.id == "" then
-      if f then f.evicted = nil end
-      return r
-    end
-    runs = runs or r.state ~= "done" and r.state ~= "error"
-  end
-  return f and f.evicted and runs and { state = "blocked", msg = f.msg } or {}
-end
-
 rex.on("terminal.program_status_changed", function(ctx, ev)
   -- Only the program's own record (no id), not its sub-tasks. src/events.rs
   -- turns every record into a roster row, so it tracks each id; the watcher
   -- floats on the prompt the worker itself is waiting on, so a subagent's
   -- record, set or removed, never moves the block. An id that isn't a
   -- string names no record, as in src/events.rs, so it is ignored too.
-  if ev.id ~= nil and ev.id ~= "" or ev.reason == "evicted" then return end
-  local f = floated[ctx.block_id]
-  if f and f.evicted then
-    f.evicted = nil
-    save()
-  end
+  if ev.id ~= nil and ev.id ~= "" then return end
   -- A null record, or one without a state, is a removal, as in
   -- src/events.rs, so it sinks the block like any state but blocked.
   local state = type(ev.record) == "table" and ev.record.state
@@ -309,26 +284,7 @@ local function removes_root(ev)
 end
 
 local function removed(ctx, ev)
-  local f = floated[ctx.block_id] or waiting[ctx.block_id]
-  if ev.reason == "evicted" then
-    -- It made room for newer records, as Rex keeps so many for a block, and
-    -- was not taken back.
-    if f and not f.ending and removes_root(ev) then
-      f.evicted = true
-      save()
-    end
-    return
-  end
-  if not removes_root(ev) then
-    -- An evicted root is in no list, so see whether this was the end of it.
-    if not (f and f.evicted) then return end
-    local root, err = root_record(ctx.session_id, ctx.block_id, f)
-    if not root then
-      f.check = true
-      return look_again(err)
-    end
-    if root.state == "blocked" then return end
-  end
+  if not removes_root(ev) then return end
   sink(ctx.session_id, ctx.block_id)
   withdraw_owed()
 end
@@ -384,7 +340,7 @@ local function load()
     if type(f) == "table" then
       waiting[id] = {
         session = f.session, case = case, msg = f.msg, moving = f.moving, ending = f.ending, unseen = f.unseen,
-        by_hand = f.by_hand, evicted = f.evicted, check = true,
+        by_hand = f.by_hand, check = true,
       }
       if not case and type(f.asking) == "string" then
         rex.log("warn", "a case opened earlier for " .. f.asking .. " may still be open")
@@ -414,6 +370,16 @@ local function take_over()
   end
   waiting = {}
   save()
+end
+
+-- A block's own record, {} if it has none, or nil and an error.
+local function root_record(session_id, block_id)
+  local st, err = rex.block.call(TERMINAL, "program_status", { session_id = session_id, block_id = block_id })
+  if not st then return nil, err end
+  for _, r in ipairs(st.records or {}) do
+    if r.id == nil or r.id == "" then return r end
+  end
+  return {}
 end
 
 -- Take up a float that is still blocked, at `now` (from `find`), on `msg`.
@@ -464,7 +430,7 @@ function scan()
   for id, f in pairs(check) do
     local now, err = find(id)
     local root
-    if now then root, err = root_record(now.session_id, id, f) end
+    if now then root, err = root_record(now.session_id, id) end
     if now == false then
       sink(nil, id)
     elseif not root then
