@@ -8,11 +8,21 @@ local handlers, timers, log = {}, {}, {}
 -- block id -> { session =, placement =, records = }; `broken` names the calls
 -- that fail; `run` is the server's run.
 local blocks, broken, run, cases = {}, {}, "run-1", 0
+-- case id -> its text, while it is open; commands started and not waited for.
+local open_cases, running = {}, 0
+-- The watcher is killed at this many steps from now: before or after a thing
+-- it does to Rex, `cases` or its state file.
+local die_in
 
 local function note(s) log[#log + 1] = s end
 local function reply(call, v)
   if broken[call] then return nil, call .. " broke" end
   return v
+end
+local function step()
+  if not die_in then return end
+  die_in = die_in - 1
+  if die_in == 0 then error("killed", 0) end
 end
 local function in_session(a)
   local b = blocks[a.block_id]
@@ -20,12 +30,26 @@ local function in_session(a)
   return nil, "block not found"
 end
 local function run_cases(argv)
-  if argv[2] == "withdraw" then return note("withdraw " .. argv[3]) end
+  step()
+  -- `cases` must not get the watcher's lock, which in_world says is on 7.
+  if argv[1] == "sh" and argv[2] == "-c" and argv[3] == 'exec 7>&-; exec "$@"' and argv[4] == "sh" then
+    local rest = {}
+    for i = 5, #argv do rest[#rest + 1] = argv[i] end
+    argv = rest
+  else
+    note("cases gets the lock")
+  end
+  if argv[2] == "withdraw" then
+    note("withdraw " .. argv[3])
+    open_cases[argv[3]] = nil
+    return step()
+  end
   -- cases open --json --kind K --urgency U --title T --body B --worker W …
   note("open " .. argv[13] .. ": " .. argv[11])
-  if broken.killed then error("the watcher is killed here") end
   if broken.cases then return { ok = false, stderr = "cases broke" } end
   cases = cases + 1
+  open_cases["case-" .. cases] = argv[11]
+  step()
   return { ok = true, stdout = '{"id":"case-' .. cases .. '"}' }
 end
 
@@ -35,6 +59,14 @@ io.open = function(path, mode)
   local f, err = real_open(path, mode)
   if not (f and mode == "w" and broken.close) then return f, err end
   return { write = function() return true end, close = function() f:close() return nil, "disk full" end }
+end
+
+local real_rename = os.rename
+os.rename = function(from, to)
+  step()
+  local ok, err = real_rename(from, to)
+  step()
+  return ok, err
 end
 
 print = note
@@ -47,7 +79,8 @@ rex = {
     -- Detached, it would keep the watcher's lock after the watcher.
     if opts.detach then note("detached") end
     run_cases(argv)
-    return { wait = function() note("waited") end }
+    running = running + 1
+    return { wait = function() running = running - 1 end }
   end }, { __call = function(_, argv) return run_cases(argv) end }),
   call = function(method, a)
     if method == "server.status" then return reply(method, { instance_id = run }) end
@@ -56,7 +89,9 @@ rex = {
     end
     local b = blocks[a.queries[1]]
     return reply(method, { results = { b and {
-      status = "resolved", target = { session_id = b.session, label = a.queries[1] },
+      status = "resolved", target = {
+        session_id = b.session, label = a.queries[1], window_id = b.placement == "placed" and "w" or nil,
+      },
     } or { status = "not_found" } } })
   end,
   block = { call = function(_, _, a)
@@ -86,21 +121,36 @@ rex = {
     end,
     move_block = function(a)
       if broken["move " .. a.block_id] then return nil, "move " .. a.block_id .. " broke" end
-      in_session(a).placement = "placed"
+      step()
+      local b = in_session(a)
+      b.placement, b.layer = "placed", "tiled"
+      step()
       return reply("reply to move " .. a.block_id, {})
     end,
-    float_block = function() return {} end,
+    float_block = function(a)
+      step()
+      in_session(a).layer = "floating"
+      step()
+      return {}
+    end,
     detach_block = function(a)
       local b, err = in_session(a)
       if not b then return nil, err end
       if broken["detach " .. a.block_id] then return nil, "detach " .. a.block_id .. " broke" end
-      b.placement = "detached"
+      step()
+      b.placement, b.layer = "detached", nil
+      step()
       return {}
     end,
   },
 }
 
--- The world as a test drives it.
+-- The world as a test drives it. Rex ends the commands a handler or timer
+-- started when it returns.
+local function run_handler(f, ...)
+  f(...)
+  if running > 0 then note("a command was cut off") end
+end
 local function block(id, session, state, msg)
   blocks[id] = {
     session = session, placement = "detached",
@@ -111,24 +161,24 @@ end
 local function set(id, state, msg)
   blocks[id].records = { { state = state, msg = msg } }
   local f = handlers["terminal.program_status_changed"]
-  if f then f({ session_id = blocks[id].session, block_id = id }, { record = blocks[id].records[1] }) end
+  if f then run_handler(f, { session_id = blocks[id].session, block_id = id }, { record = blocks[id].records[1] }) end
 end
 local function close(id)
   local old = blocks[id].session
   blocks[id] = nil
-  if handlers.block_closed then handlers.block_closed({ session_id = old, block_id = id }, { block_id = id }) end
+  if handlers.block_closed then run_handler(handlers.block_closed, { session_id = old, block_id = id }, { block_id = id }) end
 end
 local function transfer(id, to)
   local old = blocks[id].session
   blocks[id].session = to
-  if handlers.block_closed then handlers.block_closed({ session_id = old, block_id = id }, { block_id = id }) end
+  if handlers.block_closed then run_handler(handlers.block_closed, { session_id = old, block_id = id }, { block_id = id }) end
 end
 local function tick()
   local due = timers
   timers = {}
-  for _, f in ipairs(due) do f() end
+  for _, f in ipairs(due) do run_handler(f) end
 end
-local function kill() handlers, timers = {}, {} end
+local function kill() handlers, timers, running = {}, {}, 0 end
 local function where(id) note(id .. " is " .. (blocks[id] and blocks[id].placement or "gone")) end
 local function write_state(text)
   local f = assert(io.open(STATE, "w"))
@@ -138,6 +188,7 @@ end
 local function fresh()
   kill()
   blocks, broken, run, cases, log = {}, {}, "run-1", 0, {}
+  open_cases, die_in = {}, nil
   os.remove(STATE)
 end
 

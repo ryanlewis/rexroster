@@ -198,6 +198,7 @@ Beside the lock, the watcher keeps a `watch-….json` file of the blocks it floa
 - A block that is still blocked stays as it is, with the same case.
 - A block that moved on is put back, and its case is withdrawn.
 - If a block has closed, its case is withdrawn.
+- A worker that is now blocked on another prompt counts as newly blocked: its old case is withdrawn, it gets a new one with the new message, and it floats again if you had hidden it.
 - If the Rex server restarted in between, the watcher withdraws the cases and leaves the panes where they are, as you may be using them by now.
 
 The cases of a remote source wait until a watcher follows that source again. Without a readable file, the watcher starts with no memory of earlier floats: it leaves those panes and cases as they are, and logs a line. If a call to Rex fails, the watcher looks at the blocks again 30 seconds later.
@@ -210,7 +211,7 @@ The watcher runs until the Rex server goes away or the process is killed. It rea
 
 Notifications are optional and off by default. With `notify = "none"` (the default) the watcher only floats and sinks.
 
-With `notify = "cases"`, the watcher also runs a separate `cases` CLI: it opens a "stuck" case with the prompt's message when it floats a worker (`cases open --kind stuck …`), and withdraws the case when the worker sinks (`cases withdraw`). A worker that is still blocked when the watcher restarts keeps its case. If the watcher is stopped while `cases open` runs, or that call gives no id, the next watcher can't tell whether a case opened: it logs that one may still be open, and opens a case if the worker is still blocked, so you can get two. rexroster does not provide `cases`; leave this off unless you have a tool by that name that takes those commands.
+With `notify = "cases"`, the watcher also runs a separate `cases` CLI: it opens a "stuck" case with the prompt's message when it floats a worker (`cases open --kind stuck …`), and withdraws the case when the worker sinks (`cases withdraw`). A worker that is still blocked on the same prompt when the watcher restarts keeps its case. If the watcher is stopped while `cases withdraw` runs, the next watcher runs it again. If the watcher is stopped while `cases open` runs, or that call gives no id, the next watcher can't tell whether a case opened: it logs that one may still be open, and opens a case if the worker is still blocked, so you can get two. rexroster does not provide `cases`; leave this off unless you have a tool by that name that takes those commands.
 
 ## Options
 

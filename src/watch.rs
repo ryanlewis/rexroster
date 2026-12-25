@@ -63,6 +63,9 @@ fn lock_path_in(dir: &Path, server: &str) -> PathBuf {
 
 /// The variable that tells the script where its state file is.
 const STATE_ENV: &str = "REXROSTER_WATCH_STATE";
+/// The variable that tells the script which descriptor holds the lock, so it
+/// can start `cases` without it.
+const LOCK_FD_ENV: &str = "REXROSTER_WATCH_LOCK_FD";
 
 /// The file that keeps what the watcher holding `lock` did: for the local
 /// workers, or for those of one remote `source`.
@@ -107,6 +110,7 @@ where
     // nothing narrows that.
     rex.args(args(notify))
         .env(STATE_ENV, state_path(lock, None))
+        .env(LOCK_FD_ENV, held.raw_fd().to_string())
         .env_remove("REX_SESSION")
         .env_remove("REX_BLOCK");
     if notify == Notify::Cases && !remotes.is_empty() {
@@ -146,26 +150,45 @@ where
     Err(err).context("running rex do")
 }
 
-/// The cases in the state file at `path`, by block. An entry without a case
-/// id is skipped, with a warning if one was being opened: the last watcher
-/// may have ended before it learnt the id.
-fn saved_cases(path: &Path) -> Result<Vec<(String, String)>> {
+/// What the last watcher of a remote source left in its state file.
+struct Saved {
+    /// The blocks with an open case.
+    blocks: Vec<(String, Watched)>,
+    /// The cases it had still to withdraw.
+    owed: Vec<String>,
+}
+
+/// Read the state file at `path`. An entry without a case id is skipped, with
+/// a warning if one was being opened: the last watcher may have ended before
+/// it learnt the id.
+fn saved(path: &Path) -> Result<Saved> {
     let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let state: Value =
         serde_json::from_slice(&text).with_context(|| format!("{} is damaged", path.display()))?;
     let blocks = state["blocks"]
         .as_object()
         .with_context(|| format!("{} has no blocks", path.display()))?;
-    Ok(blocks
+    let blocks = blocks
         .iter()
         .filter_map(|(id, b)| {
             let case = b["case"].as_str();
             if let (None, Some(name)) = (case, b["asking"].as_str()) {
                 eprintln!("rexroster: a case opened earlier for {name} may still be open");
             }
-            Some((id.clone(), case?.to_owned()))
+            let w = Watched {
+                case: Some(case?.to_owned()),
+                msg: b["msg"].as_str().map(str::to_owned),
+                restored: true,
+                ..Watched::default()
+            };
+            Some((id.clone(), w))
         })
-        .collect())
+        .collect();
+    let owed = state["withdraw"].as_array().into_iter().flatten();
+    Ok(Saved {
+        blocks,
+        owed: owed.filter_map(|c| c.as_str().map(str::to_owned)).collect(),
+    })
 }
 
 /// How long the watcher waits, as it stops, for streams being started.
@@ -427,6 +450,11 @@ struct Watched {
     root: Option<Record>,
     /// The case opened while it is blocked.
     case: Option<String>,
+    /// The prompt that case is for.
+    msg: Option<String>,
+    /// Whether the case is the last watcher's, and its prompt is still to be
+    /// compared with the one the worker is on now.
+    restored: bool,
     /// The name a case was asked for with, until `cases` gives its id.
     asking: Option<String>,
     /// Whether its records have been read since it was listed.
@@ -472,6 +500,8 @@ pub struct Notifier<'a> {
     streams: Option<&'a Streams>,
     /// The file that keeps the open cases for the next watcher.
     state: Option<PathBuf>,
+    /// The cases to withdraw, until `cases` was asked to.
+    owed: Vec<String>,
 }
 
 impl<'a> Notifier<'a> {
@@ -487,6 +517,7 @@ impl<'a> Notifier<'a> {
             relist_at: None,
             streams: None,
             state: None,
+            owed: Vec::new(),
         }
     }
 
@@ -501,22 +532,23 @@ impl<'a> Notifier<'a> {
 
     /// Keep the open cases in the file at `path`, starting with those the
     /// last watcher left there. Its blocks are read on the first refresh,
-    /// which settles their cases like any other's.
+    /// which settles their cases like any other's. Those it was withdrawing
+    /// are withdrawn now.
     fn with_state(mut self, path: PathBuf) -> Self {
-        match saved_cases(&path) {
-            Ok(cases) => {
-                for (id, case) in cases {
-                    self.blocks.entry(id).or_default().case = Some(case);
-                }
+        match saved(&path) {
+            Ok(saved) => {
+                self.blocks.extend(saved.blocks);
+                self.owed = saved.owed;
             }
             Err(err) => eprintln!("rexroster: starting with no saved cases: {err:#}"),
         }
         self.state = Some(path);
+        self.withdraw_owed();
         self
     }
 
-    /// Write the open cases to the state file, whole or not at all. The
-    /// watcher goes on without if it can't.
+    /// Write the open cases, and those to withdraw, to the state file, whole
+    /// or not at all. The watcher goes on without if it can't.
     fn save(&self) {
         let Some(path) = &self.state else { return };
         let blocks: serde_json::Map<_, _> = self
@@ -527,21 +559,37 @@ impl<'a> Notifier<'a> {
                     Some(case) => ("case", case),
                     None => ("asking", w.asking.as_ref()?),
                 };
-                let saved = json!({ "session": self.source.session, key: value });
+                let saved = json!({ "session": self.source.session, "msg": w.msg, key: value });
                 Some((id.clone(), saved))
             })
             .collect();
         let tmp = path.with_extension("tmp");
-        let written = std::fs::write(&tmp, json!({ "blocks": blocks }).to_string())
-            .and_then(|()| std::fs::rename(&tmp, path));
+        let state = json!({ "blocks": blocks, "withdraw": self.owed });
+        let written =
+            std::fs::write(&tmp, state.to_string()).and_then(|()| std::fs::rename(&tmp, path));
         if let Err(err) = written {
             eprintln!("rexroster: can't write {}: {err}", path.display());
         }
     }
 
     /// Withdraw `case`, which its block no longer has, and forget it.
-    fn withdraw(&self, case: &str) {
-        self.cases.withdraw(case);
+    fn withdraw(&mut self, case: String) {
+        self.owed.push(case);
+        self.withdraw_owed();
+    }
+
+    /// Withdraw the cases that are owed. They are saved as such first: if the
+    /// watcher is killed meanwhile, the next one withdraws them, and doesn't
+    /// take one for the case of a later prompt.
+    fn withdraw_owed(&mut self) {
+        if self.owed.is_empty() {
+            return;
+        }
+        self.save();
+        for case in &self.owed {
+            self.cases.withdraw(case);
+        }
+        self.owed.clear();
         self.save();
     }
 
@@ -562,18 +610,15 @@ impl<'a> Notifier<'a> {
         let listed = |id: &String| list.iter().any(|b| &b.id == id);
         self.unlisted.retain(|id, _| !listed(id));
         self.closed.retain(|id| listed(id));
-        let mut withdrawn = false;
+        let owed = &mut self.owed;
         self.blocks.retain(|id, w| {
             let keep = list.iter().any(|b| &b.id == id);
-            if !keep && let Some(case) = w.case.take() {
-                self.cases.withdraw(&case);
-                withdrawn = true;
+            if !keep {
+                owed.extend(w.case.take());
             }
             keep
         });
-        if withdrawn {
-            self.save();
-        }
+        self.withdraw_owed();
         for info in list {
             if self.closed.contains(&info.id) {
                 continue;
@@ -643,7 +688,7 @@ impl<'a> Notifier<'a> {
     /// `block` closed: withdraw its case, and ignore its late events.
     fn closed(&mut self, block: String) {
         if let Some(case) = self.blocks.remove(&block).and_then(|w| w.case) {
-            self.withdraw(&case);
+            self.withdraw(case);
         }
         self.closed.insert(block);
     }
@@ -740,7 +785,8 @@ impl<'a> Notifier<'a> {
     }
 
     /// Open a case for `block` if it is a worker now blocked without one,
-    /// or withdraw its case if it is no longer blocked.
+    /// or withdraw its case if it is no longer blocked. A case the last
+    /// watcher opened for another prompt is replaced.
     fn settle(&mut self, block: &str) {
         let name = self.source.name().to_owned();
         let (cases, streams) = (self.cases, self.streams);
@@ -752,6 +798,17 @@ impl<'a> Notifier<'a> {
             return;
         }
         let blocked = w.worker && w.root.as_ref().is_some_and(|r| r.state == "blocked");
+        let msg = w.root.as_ref().and_then(|r| r.msg.clone());
+        if std::mem::take(&mut w.restored)
+            && blocked
+            && w.msg.as_deref().unwrap_or_default() != msg.as_deref().unwrap_or_default()
+            && let Some(case) = w.case.take()
+        {
+            self.withdraw(case);
+        }
+        let Some(w) = self.blocks.get_mut(block) else {
+            return;
+        };
         match (&w.case, blocked) {
             (None, true) => {
                 // None once the watcher is stopping; it waits for this one,
@@ -760,9 +817,9 @@ impl<'a> Notifier<'a> {
                     Some(None) => return,
                     busy => busy.flatten(),
                 };
-                let msg = w.root.as_ref().and_then(|r| r.msg.clone());
                 let worker = crate::source::qualify(&name, &w.label);
                 w.asking = Some(worker.clone());
+                w.msg.clone_from(&msg);
                 self.save();
                 // A case that didn't open is tried again on the next change.
                 let case = cases.open(&worker, msg.as_deref());
@@ -777,7 +834,7 @@ impl<'a> Notifier<'a> {
                 if streams.is_some_and(Streams::stopping)
                     && let Some(case) = w.case.take()
                 {
-                    cases.withdraw(&case);
+                    self.withdraw(case);
                 }
                 // Before letting go too, so the next watcher knows of it.
                 self.save();
@@ -786,7 +843,7 @@ impl<'a> Notifier<'a> {
             (Some(_), false) => {
                 // Holds no guard: kill_all doesn't wait for a withdraw.
                 if let Some(case) = w.case.take() {
-                    self.withdraw(&case);
+                    self.withdraw(case);
                 }
             }
             _ => {}
@@ -1392,6 +1449,7 @@ esac"#,
             r#"[ "$1 $2 $4" = "do -e --all" ] || exit 10
                [ -z "${REX_SESSION+x}${REX_BLOCK+x}" ] || exit 11
                [ "$REXROSTER_WATCH_STATE" = "$D/watch.json" ] || exit 13
+               [ -e "/dev/fd/${REXROSTER_WATCH_LOCK_FD:-none}" ] || exit 14
                n=0; while [ ! -e "$D/h1" ] || [ ! -e "$D/h2" ]; do
                  n=$((n + 1)); [ $n -lt 1000 ] || exit 12; sleep 0.01; done"#,
             "rex",
@@ -2203,6 +2261,128 @@ exit {code}"#,
         assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
     }
 
+    /// [`FakeCases`] whose watcher is killed (by a panic) in the call that
+    /// `dies` names, before or after it took effect.
+    struct KilledIn<'a> {
+        cases: &'a FakeCases,
+        dies: &'a str,
+        done: bool,
+    }
+
+    impl KilledIn<'_> {
+        fn run<T>(&self, call: &str, act: impl FnOnce() -> T) -> T {
+            assert!(self.dies != call || self.done, "killed");
+            let out = act();
+            assert!(self.dies != call, "killed");
+            out
+        }
+    }
+
+    impl Cases for KilledIn<'_> {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+            self.run("open", || self.cases.open(worker, msg))
+        }
+
+        fn withdraw(&self, id: &str) {
+            self.run("withdraw", || self.cases.withdraw(id));
+        }
+    }
+
+    #[test]
+    fn a_watcher_killed_while_it_withdraws_a_case_leaves_the_next_one_right() {
+        use crate::rex::fake::Fake;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        for done in [false, true] {
+            for then in ["blocked", "working"] {
+                let dir = lock::temp_dir(&format!("watch-killed-{done}-{then}"));
+                lock::make_dir(&dir).unwrap();
+                let path = dir.join("state.json");
+                let (rex, cases) = (Fake::default(), FakeCases::default());
+                blocked_worker(&rex, "docs");
+                let killed = KilledIn {
+                    cases: &cases,
+                    dies: "withdraw",
+                    done,
+                };
+                let mut n = Notifier::new(away(), &rex, &killed).with_state(path.clone());
+                n.refresh(true).unwrap();
+                let died = catch_unwind(AssertUnwindSafe(|| n.apply(root("block:w", "working"))));
+                assert!(died.is_err());
+                worker(&rex, "docs", then);
+                restarted(&path, &rex, &cases, |_| {});
+                let log = cases.log.borrow();
+                let mut want = vec!["open bert/docs: Allow push?"];
+                want.extend(vec!["withdraw case-1"; 1 + usize::from(done)]);
+                if then == "blocked" {
+                    want.push("open bert/docs: Allow push?");
+                }
+                assert_eq!(*log, want, "{done} {then}");
+                drop(log);
+                // Nothing is left to withdraw.
+                let len = cases.log.borrow().len();
+                restarted(&path, &rex, &cases, |_| {});
+                assert_eq!(cases.log.borrow().len(), len);
+            }
+        }
+    }
+
+    #[test]
+    fn cases_left_to_withdraw_survive_a_watcher_killed_at_the_first() {
+        use crate::rex::fake::Fake;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let dir = lock::temp_dir("watch-killed-two");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        two_blocked_workers(&rex);
+        restarted(&path, &rex, &cases, |_| {});
+        rex.on("session.list_blocks", serde_json::json!({"blocks": []}));
+        let killed = KilledIn {
+            cases: &cases,
+            dies: "withdraw",
+            done: false,
+        };
+        let died = catch_unwind(AssertUnwindSafe(|| {
+            let _ = Notifier::new(away(), &rex, &killed)
+                .with_state(path.clone())
+                .refresh(true);
+        }));
+        assert!(died.is_err());
+        restarted(&path, &rex, &cases, |_| {});
+        let mut log = cases.log.borrow()[2..].to_vec();
+        log.sort();
+        assert_eq!(log, ["withdraw case-1", "withdraw case-2"]);
+    }
+
+    #[test]
+    fn another_prompt_while_no_watcher_ran_gets_a_new_case() {
+        use crate::rex::fake::Fake;
+        use serde_json::json;
+        let dir = lock::temp_dir("watch-state-prompt");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        restarted(&path, &rex, &cases, |_| {});
+        rex.on(
+            "block:w program_status",
+            json!({"records": [
+                {"id": "meta", "app": "rexlead", "state": "idle", "msg": "{}"},
+                {"app": "claude-code", "state": "blocked", "msg": "Allow deploy?"},
+            ]}),
+        );
+        restarted(&path, &rex, &cases, |_| {});
+        restarted(&path, &rex, &cases, |_| {});
+        assert_eq!(
+            *cases.log.borrow(),
+            [
+                "open bert/docs: Allow push?",
+                "withdraw case-1",
+                "open bert/docs: Allow deploy?"
+            ]
+        );
+    }
+
     /// [`Cases`] that keeps what the state file held while a case opened.
     struct SeesState<'a>(&'a Path, std::cell::RefCell<Vec<Value>>);
 
@@ -2228,12 +2408,11 @@ exit {code}"#,
         let saved = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
         let (rex, cases) = (Fake::default(), SeesState(&path, Default::default()));
         blocked_worker(&rex, "docs");
-        let asking =
-            json!({"blocks": {"block:w": {"session": "session:away", "asking": "bert/docs"}}});
+        let asking = json!({"blocks": {"block:w": {"session": "session:away", "msg": "Allow push?", "asking": "bert/docs"}}, "withdraw": []});
         // The first open gives no id, so the mark stays; the second does.
         for want in [
             &asking,
-            &json!({"blocks": {"block:w": {"session": "session:away", "case": "case-2"}}}),
+            &json!({"blocks": {"block:w": {"session": "session:away", "msg": "Allow push?", "case": "case-2"}}, "withdraw": []}),
         ] {
             let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
             n.refresh(true).unwrap();
@@ -2245,11 +2424,11 @@ exit {code}"#,
         let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
         n.refresh(true).unwrap();
         n.apply(root("block:w", "working"));
-        assert_eq!(saved(), json!({"blocks": {}}));
+        assert_eq!(saved(), json!({"blocks": {}, "withdraw": []}));
         // Nor does one opened and withdrawn by the same watcher.
         n.apply(root("block:w", "blocked"));
         n.apply(root("block:w", "working"));
-        assert_eq!(saved(), json!({"blocks": {}}));
+        assert_eq!(saved(), json!({"blocks": {}, "withdraw": []}));
     }
 
     #[test]
@@ -2590,6 +2769,10 @@ end
     /// testdata/watch-world.lua, where `watcher()` starts the real script,
     /// notifying with `cases`. Returns the strings it leaves in `out`.
     fn in_world(body: &str) -> Vec<String> {
+        in_world_with(Notify::Cases, body)
+    }
+
+    fn in_world_with(notify: Notify, body: &str) -> Vec<String> {
         static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = lock::temp_dir(&format!("watch-world-{n}"));
@@ -2597,12 +2780,13 @@ end
         let lua = format!(
             "{}\nlocal function watcher()\n{}\nend\n{body}\nreal_print(\"OUT \" .. json.encode(out))",
             include_str!("../testdata/watch-world.lua"),
-            script(Notify::Cases)
+            script(notify)
         );
         let out = crate::rex::Cli::new()
             .command()
             .args(["do", "-e", &lua])
             .env(STATE_ENV, dir.join("state.json"))
+            .env(LOCK_FD_ENV, "7")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -2657,12 +2841,75 @@ end
             r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); start(); kill()
                run = "run-2"; blocks.a.records = {}; blocks.b.records = { { state = "idle" } }; start()
                set("b", "working"); where("a"); where("b"); start()"#,
-            "floated a: p|floated b: q|open a: p|open b: q|withdraw case-1|waited|withdraw case-2|waited|a is placed|b is placed",
+            "floated a: p|floated b: q|open a: p|open b: q|withdraw case-1|withdraw case-2|a is placed|b is placed",
         ),
         (
             "only what the watcher floated is hidden",
             r#"block("a", "s1", "blocked", "p"); blocks.a.placement = "placed"; start(); set("a", "working"); where("a")"#,
             "a is placed",
+        ),
+        (
+            "hidden by the user, then another prompt while no watcher ran",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); blocks.a.placement = "detached"; set("a", "blocked", "q"); start(); where("a")"#,
+            "floated a: p|open a: p|withdraw case-1|floated a: q|open a: q|a is placed",
+        ),
+        (
+            "still floated, on another prompt since no watcher ran",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); set("a", "blocked", "q"); start(); where("a"); start()"#,
+            "floated a: p|open a: p|withdraw case-1|open a: q|a is placed",
+        ),
+        (
+            "a prompt without a message is still the same one",
+            r#"block("a", "s1", "blocked"); start(); start(); set("a", "working")"#,
+            "floated a: |open a: Blocked with no message.|sank a|withdraw case-1",
+        ),
+        (
+            "an empty message is no message",
+            r#"block("a", "s1", "blocked"); start(); blocks.a.records[2].msg = ""; start()"#,
+            "floated a: |open a: Blocked with no message.",
+        ),
+        (
+            "closed while the watcher runs",
+            r#"block("a", "s1", "blocked", "p"); start(); close("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "its record removed while the watcher runs",
+            r#"block("a", "s1", "blocked", "p"); start()
+               run_handler(handlers["terminal.program_status_removed"], { session_id = "s1", block_id = "a" }, { ids = { "" } })"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "another prompt on a hidden pane is floated later if it can't be now",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); blocks.a.placement = "detached"; set("a", "blocked", "q")
+               broken = { ["move a"] = true }; start(); broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: move a broke|withdraw case-1|floated a: q|open a: q|a is placed",
+        ),
+        (
+            "a pane that couldn't be moved and was then placed by hand is left there",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["move a"] = true }; start(); kill(); broken = {}
+               blocks.a.placement = "placed"; set("a", "working"); start(); where("a")"#,
+            "log: looking again in 30 s: move a broke|a is placed",
+        ),
+        (
+            "nor is one that was being moved, and then couldn't be read",
+            r#"block("a", "s1", "blocked", "p"); write_state('{"run":"run-1","blocks":{"a":{"msg":"p","moving":true}}}')
+               broken = { ["describe a"] = true }; start(); kill(); broken = {}
+               blocks.a.placement = "placed"; set("a", "working"); start(); where("a")"#,
+            "log: looking again in 30 s: describe a broke|a is placed",
+        ),
+        (
+            "a worker that couldn't be hidden and blocked again gets one new case",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["detach a"] = true }; set("a", "working"); broken = {}
+               set("a", "blocked", "p"); tick(); start(); start(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: detach a broke|withdraw case-1|open a: p|a is placed",
+        ),
+        (
+            "one that was being moved is as any other after that",
+            r#"block("a", "s1", "blocked", "p"); blocks.a.placement = "placed"
+               write_state('{"run":"run-1","blocks":{"a":{"msg":"p","moving":true}}}'); start()
+               blocks.a.placement = "detached"; start(); where("a")"#,
+            "open a: p|a is detached",
         ),
         (
             "a float the user hid stays hidden",
@@ -2707,10 +2954,10 @@ end
             "floated a: p|open a: p|log: looking again in 30 s: detach a broke|a is placed|sank a|withdraw case-1|a is detached",
         ),
         (
-            "a worker that can't be hidden and blocks again keeps its case",
+            "a worker that can't be hidden and blocks again gets a new case",
             r#"block("a", "s1", "blocked", "p"); start(); broken = { ["detach a"] = true }; set("a", "working")
                broken = {}; set("a", "blocked", "q"); tick(); where("a")"#,
-            "floated a: p|open a: p|log: looking again in 30 s: detach a broke|a is placed",
+            "floated a: p|open a: p|log: looking again in 30 s: detach a broke|withdraw case-1|open a: q|a is placed",
         ),
         (
             "moved to another session while Rex can't say where to",
@@ -2734,12 +2981,12 @@ end
             r#"block("a", "s1", "blocked", "p"); start(); kill(); run = "run-2"; block("b", "s1", "blocked", "q")
                broken = { ["server.status"] = true }; start(); set("a", "working"); where("a"); blocks.a.placement = "detached"; set("a", "blocked", "r")
                broken = {}; tick(); start()"#,
-            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|floated b: q|open b: q|a is placed|withdraw case-1|waited|floated a: r|open a: r",
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|floated b: q|open b: q|a is placed|withdraw case-1|floated a: r|open a: r",
         ),
         (
             "nor does it float again what the user hid",
             r#"block("a", "s1", "blocked", "p"); start(); blocks.a.placement = "detached"
-               broken = { ["server.status"] = true }; start(); set("a", "blocked", "q"); where("a"); broken = {}; tick(); where("a")"#,
+               broken = { ["server.status"] = true }; start(); set("a", "blocked", "p"); where("a"); broken = {}; tick(); where("a")"#,
             "floated a: p|open a: p|log: looking again in 30 s: server.status broke|a is detached|a is detached",
         ),
         (
@@ -2750,13 +2997,14 @@ end
         ),
         (
             "killed while a case opens",
-            r#"block("a", "s1", "blocked", "p"); broken = { killed = true }; pcall(start); broken = {}; start(); start()"#,
-            "floated a: p|open a: p|log: a case opened earlier for a may still be open|open a: p",
+            r#"block("a", "s1", "blocked", "p"); start(); fresh(); block("a", "s1", "blocked", "p"); blocks.a.placement = "placed"
+               write_state('{"run":"run-1","blocks":{"a":{"msg":"p","asking":"a"}}}'); start(); start()"#,
+            "log: a case opened earlier for a may still be open|open a: p",
         ),
         (
             "a full disk keeps the last good state file",
             r#"block("a", "s1", "blocked", "p"); start(); broken = { close = true }; set("a", "working"); broken = {}; start()"#,
-            "floated a: p|open a: p|sank a|withdraw case-1|log: can't write the state file: disk full|sank a|withdraw case-1",
+            "floated a: p|open a: p|sank a|withdraw case-1|log: can't write the state file: disk full|log: can't write the state file: disk full|log: can't write the state file: disk full|sank a|withdraw case-1",
         ),
         (
             "a worker that can't be read is read again",
@@ -2800,6 +3048,133 @@ end
             // Each table's blocks come in any order, so its cases do too.
             assert_eq!(sorted(&got), sorted(want), "{name}");
         }
+    }
+
+    #[test]
+    #[ignore = "needs rex and a running Rex server: cargo test -- --ignored"]
+    fn a_lua_watcher_without_cases_leaves_the_next_one_right() {
+        let body = r#"
+local out, n = {}, 0
+local function start() kill(); watcher(); tick() end
+-- Floated by an event, by a scan, and by the last watcher as it was killed.
+for name, begin in pairs{
+  event = function() block("a", "s1", "working"); start(); set("a", "blocked", "p") end,
+  scan = function() block("a", "s1", "blocked", "p"); start() end,
+  killed = function()
+    block("a", "s1", "blocked", "p")
+    blocks.a.placement = "placed"
+    write_state('{"run":"run-1","blocks":{"a":{"msg":"p","moving":true}}}')
+    start()
+  end,
+} do
+  fresh(); begin(); where("a")
+  blocks.a.placement = "detached"
+  start(); where("a"); set("a", "blocked", "p"); where("a")
+  for _, line in ipairs(log) do
+    if line:find("^a is") then out[#out + 1] = name .. ": " .. line end
+    if line:find("case") then out[#out + 1] = name .. ": " .. line end
+  end
+end
+table.sort(out)
+"#;
+        let got = in_world_with(Notify::None, body).join("|");
+        let want = ["event", "killed", "scan"]
+            .map(|n| format!("{n}: a is detached|{n}: a is detached|{n}: a is placed"));
+        assert_eq!(got, want.join("|"));
+    }
+
+    /// Kills a watcher before and after each thing it does to Rex, `cases` or
+    /// its state file, changes the worker, and starts the next watcher, which
+    /// has to leave the pane and the cases as the worker now needs them.
+    #[test]
+    #[ignore = "needs rex and a running Rex server: cargo test -- --ignored"]
+    fn a_lua_watcher_killed_at_any_point_leaves_the_next_one_right() {
+        let body = r#"
+local out, runs = {}, 0
+local function start() kill(); watcher(); tick() end
+local function floated(msg) block("a", "s1", "blocked", msg or "p"); start() end
+-- What the watcher is doing when it is killed: what came before, and that.
+local doing = {
+  ["floating"] = { function() block("a", "s1", "working"); start() end, function() set("a", "blocked", "p") end },
+  ["starting on a blocked worker"] = { function() block("a", "s1", "blocked", "p") end, start },
+  ["hiding"] = { floated, function() set("a", "working") end },
+  ["closing"] = { floated, function() close("a") end },
+  ["starting on one that moved on"] = { function() floated(); kill(); set("a", "working") end, start },
+  ["starting on another prompt"] = { function() floated("m"); kill(); set("a", "blocked", "o") end, start },
+  ["starting on another prompt, hidden"] = { function()
+    floated("m"); kill(); set("a", "blocked", "o"); blocks.a.placement, blocks.a.layer = "detached", nil
+  end, start },
+}
+local function now(msg)
+  return function() block_now(msg and "blocked" or "working", msg) end
+end
+function block_now(state, msg)
+  if not blocks.a then block("a", "s1", state, msg) blocks.a.new = true end
+  blocks.a.records = { { state = state, msg = msg } }
+end
+local function check(what, want)
+  local texts, warned = {}, false
+  for _, text in pairs(open_cases) do texts[#texts + 1] = text end
+  for _, line in ipairs(log) do warned = warned or line:find("may still be open") ~= nil end
+  table.sort(texts)
+  local b = blocks.a
+  local pane = b and (b.placement .. " " .. (b.layer or "")) or "gone"
+  local right = pane == (want and "placed floating" or b and "detached " or "gone")
+  -- A case that opened as the watcher was killed is one it can only warn of.
+  if warned then
+    local has = not want
+    for _, text in ipairs(texts) do has = has or text == want end
+    right = right and has
+  else
+    right = right and table.concat(texts, ",") == (want or "")
+  end
+  if not right then
+    out[#out + 1] = what .. ": pane " .. pane .. ", open cases [" .. table.concat(texts, ",") .. "]"
+  end
+end
+for name, d in pairs(doing) do
+  for _, want in ipairs{ "p", "q", false } do
+    local n = 0
+    repeat
+      n = n + 1
+      fresh() write_state('{"run":"run-1","blocks":{}}')
+      d[1]()
+      log, die_in = {}, n
+      local done, err = pcall(d[2])
+      die_in = nil
+      if not done and err ~= "killed" then error(err) end
+      kill()
+      if blocks.a then block_now(want and "blocked" or "working", want or nil) end
+      start()
+      if blocks.a or not want then
+        runs = runs + 1
+        check(name .. ", killed at step " .. n .. ", then " .. (want or "working"), want)
+      end
+    until done
+  end
+end
+-- After a Rex restart the pane stays where it is, and the case still goes.
+local n = 0
+repeat
+  n = n + 1
+  fresh() write_state('{"run":"run-1","blocks":{}}')
+  floated() kill()
+  run, blocks.a.records, die_in = "run-2", { { state = "idle" } }, n
+  local done = pcall(start)
+  die_in = nil
+  start()
+  if blocks.a.placement ~= "placed" or next(open_cases) then
+    out[#out + 1] = "Rex restarted, killed at step " .. n .. ": pane " .. blocks.a.placement
+      .. ", case " .. (next(open_cases) or "withdrawn")
+  end
+until done
+out[#out + 1] = "runs: " .. runs
+"#;
+        let mut wrong = in_world(body);
+        let runs = wrong.pop().unwrap();
+        assert_eq!(wrong, Vec::<String>::new(), "{runs}");
+        let runs: u32 = runs.strip_prefix("runs: ").unwrap().parse().unwrap();
+        assert!(runs > 100, "only {runs} runs");
     }
 
     fn sorted(log: &str) -> Vec<&str> {

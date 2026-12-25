@@ -435,7 +435,11 @@ fn watch_becomes_rex_do_on_every_session_and_steps_aside_for_another() {
     rig.config("");
     // A local --source is heard already: with no remote one, `watch` execs
     // `rex do`, so its exit status is rex's own and rexroster says nothing.
-    rig.exit("do", 3);
+    // It is told the lock's descriptor, and can start a command without it.
+    let script = r#"n=$REXROSTER_WATCH_LOCK_FD
+[ -e "/dev/fd/$n" ] && sh -c "exec $n>&-; [ ! -e /dev/fd/$n ]" && exit 3
+exit 9"#;
+    std::fs::write(rig.root.join("fake/do.sh"), script).unwrap();
     let out = rig.run(&["watch", "--source", ":session:other"]);
     assert_eq!(out.code, Some(3));
     assert_eq!(out.stderr, "");
