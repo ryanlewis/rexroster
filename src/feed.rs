@@ -559,7 +559,7 @@ mod tests {
         for (ids, asked) in [
             (vec!["", "meta"], false),
             (vec![""], true),
-            (vec!["meta"], true),
+            (vec!["meta", "sub"], true),
             (vec![], true),
         ] {
             let rex = Fake::default();
