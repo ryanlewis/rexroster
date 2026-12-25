@@ -678,11 +678,15 @@ impl App<'_> {
         }
     }
 
-    /// Say once that a watcher couldn't be started.
+    /// Say once that a watcher couldn't be started, until one is.
     fn check_watcher(&mut self) {
-        if let Some((at, note)) = watch::noted(&self.pin, self.watch_seen) {
-            self.watch_seen = at;
-            self.watch_error = Some(note);
+        match watch::noted(&self.pin) {
+            None => self.watch_error = None,
+            Some((at, note)) if at > self.watch_seen && !note.is_empty() => {
+                self.watch_seen = at;
+                self.watch_error = Some(note);
+            }
+            Some(_) => {}
         }
     }
 
@@ -4378,14 +4382,9 @@ mod tests {
     fn says_once_that_a_watcher_could_not_be_started() {
         let dir = crate::lock::temp_dir("tui-watcher");
         let rex = Fake::default();
-        // One from before the roster is old news.
         let mut a = starting(&rex, &dir);
-        watch::note(&a.pin, &Err(anyhow::anyhow!("couldn't start the watcher")));
-        a.watch_seen = SystemTime::now() + Duration::from_secs(60);
-        a.check_watcher();
-        assert_eq!(a.shown_error(), None);
-
-        a.watch_seen = UNIX_EPOCH;
+        let failed = || Err(anyhow::anyhow!("couldn't start the watcher"));
+        watch::note(&a.pin, &failed());
         let (tx, rx) = mpsc::channel();
         tx.send(Msg::Term(TermEvent::FocusGained)).unwrap();
         send_later(&tx, Duration::from_millis(300), Msg::Rex(None));
@@ -4395,6 +4394,31 @@ mod tests {
         a.on_terminal_event(&press('j'), &[]);
         a.check_watcher();
         assert_eq!(a.shown_error(), None);
+
+        // The line goes when a watcher starts.
+        a.watch_seen = UNIX_EPOCH;
+        a.check_watcher();
+        assert!(a.shown_error().is_some());
+        watch::note(&a.pin, &Ok(true));
+        a.check_watcher();
+        assert_eq!(a.shown_error(), None);
+    }
+
+    #[test]
+    fn a_new_roster_shows_the_note_of_the_open_that_started_it_and_no_older_one() {
+        let rex = Fake::default();
+        for (age, shown) in [(1, Some("no")), (30, None)] {
+            let s = settings();
+            watch::note(&s.pin, &Err(anyhow::anyhow!("no")));
+            let left = SystemTime::now() - Duration::from_secs(age);
+            let note = s.pin.with_extension("watcher");
+            let note = std::fs::File::options().write(true).open(note).unwrap();
+            note.set_modified(left).unwrap();
+            let (tx, _rx) = mpsc::channel();
+            let mut a = App::new(&rex, &[], tx, "l".into(), "s".into(), None, s);
+            a.check_watcher();
+            assert_eq!(a.shown_error(), shown, "{age} s old");
+        }
     }
 
     #[test]

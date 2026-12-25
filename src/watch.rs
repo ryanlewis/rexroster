@@ -24,7 +24,8 @@
 //! writer.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -83,6 +84,8 @@ const LOCK_FD_ENV: &str = "REXROSTER_WATCH_LOCK_FD";
 /// How long [`start`] waits for a watcher to run or to fail. Both take well
 /// under 0.1 s, unless the machine is busy.
 const STARTING: Duration = Duration::from_secs(2);
+/// Much longer than a look at the lock takes.
+const LOOK: Duration = Duration::from_millis(200);
 const NOT_STARTED: &str = "couldn't start the watcher";
 /// What `rex do` prints once it runs.
 const RUNNING: &str = "listening";
@@ -123,7 +126,8 @@ fn run_with<F>(
 where
     F: Fn(&Source, &Streams) + Clone + Send + 'static,
 {
-    let Some(held) = Lock::try_acquire(lock)? else {
+    // A moment, as a `start` that looks whether it is free holds it briefly.
+    let Some(held) = Lock::acquire_within(lock, LOOK)? else {
         return Ok(());
     };
     // --all hears every session; drop the caller's session and block so
@@ -1174,20 +1178,31 @@ fn follow_remote_with(streams: &Streams, cli: &rex::Cli, mut notifier: Notifier,
     }
 }
 
-/// Start `<exe> watch [args…]` in its own session with no terminal, unless a watcher
-/// already holds `lock`, and wait until it runs. If it doesn't, the error says
-/// why. The check is only there to save a process: the new watcher's own lock
-/// is what keeps it to one.
-pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<()> {
-    // One start at a time, so that none clears the log another one reads.
-    let _starting = Lock::acquire(&lock.with_extension("starting")).context(NOT_STARTED)?;
-    if Lock::try_acquire(lock).context(NOT_STARTED)?.is_none() {
-        return Ok(());
+/// Start `<exe> watch [args…]` in its own session with no terminal, and wait
+/// until it runs. If it doesn't, the error says why. False if a watcher already
+/// holds `lock`, or took it first: that one may be up or not. The check is only
+/// there to save a process: the new watcher's own lock is what keeps it to one.
+pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<bool> {
+    let taken = || -> Result<bool> {
+        let free = Lock::try_acquire(lock).context(NOT_STARTED)?;
+        Ok(free.is_none())
+    };
+    if taken()? {
+        return Ok(false);
     }
+    // One start at a time, so that none clears the log another one reads. Not
+    // for ever, as the one that has it may be suspended.
+    let starting = lock.with_extension("starting");
+    let starting = Lock::acquire_within(&starting, STARTING * 2).context(NOT_STARTED)?;
+    if taken()? {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        starting.is_some(),
+        "the watcher isn't up yet; another `open` or `spawn` is still starting it"
+    );
     let log_path = lock.with_extension("log");
-    // For appending, as `rex do` and its parent can both write to it.
-    let log = OpenOptions::new().create(true).append(true).open(&log_path);
-    let log = log.and_then(|log| log.set_len(0).map(|()| log));
+    let log = clear(&log_path);
     let mut cmd = Command::new(exe);
     // From /, so it doesn't hold on to a directory the caller later removes.
     cmd.arg("watch")
@@ -1195,7 +1210,10 @@ pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<()> {
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log.map_or_else(|_| Stdio::null(), Stdio::from));
+        .stderr(match &log {
+            Ok(log) => log.try_clone().map_or_else(|_| Stdio::null(), Stdio::from),
+            Err(_) => Stdio::null(),
+        });
     // SAFETY: setsid is async-signal-safe, as pre_exec needs.
     unsafe {
         cmd.pre_exec(|| {
@@ -1209,10 +1227,15 @@ pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<()> {
         .spawn()
         .with_context(|| format!("starting {} watch", exe.display()))
         .context(NOT_STARTED)?;
+    log.with_context(|| {
+        let path = log_path.display();
+        format!("can't tell whether the watcher started: writing {path}")
+    })?;
     let deadline = Instant::now() + STARTING;
     while Instant::now() < deadline {
         let ended = child.try_wait().context(NOT_STARTED)?;
-        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let log = std::fs::read(&log_path).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
         if let Some(status) = ended {
             // It ends well when another one took the lock first.
             anyhow::ensure!(
@@ -1220,26 +1243,36 @@ pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<()> {
                 "{NOT_STARTED}: {}",
                 why_ended(&log, status)
             );
-            return Ok(());
+            return Ok(false);
         }
         if log.lines().any(|line| line.starts_with(RUNNING)) {
-            return Ok(());
+            return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    anyhow::bail!(
-        "the watcher hasn't come up yet; if it fails, {} says why",
-        log_path.display()
-    )
+    anyhow::bail!("the watcher isn't up yet; see {}", log_path.display())
+}
+
+/// Clear the log at `path` and open it for a new watcher. For appending, as a
+/// slow start can leave one behind that still writes to it.
+fn clear(path: &Path) -> std::io::Result<File> {
+    let mut log = OpenOptions::new().create(true).append(true).open(path)?;
+    log.set_len(0)?;
+    // Fails if the disk is full, which `rex do` wouldn't tell anyone.
+    log.write_all(b"\n")?;
+    Ok(log)
 }
 
 /// Why a watcher ended, from its `log`: the error of `rex do`, which can have
-/// more lines after it, or else the last line.
+/// more lines after it, or else the last line. Made fit for a terminal.
 fn why_ended(log: &str, status: ExitStatus) -> String {
     log.lines()
         .find_map(|line| line.strip_prefix("Error: "))
         .or_else(|| log.lines().rfind(|line| !line.trim().is_empty()))
-        .map_or_else(|| format!("it ended: {status}"), str::to_owned)
+        .map_or_else(
+            || format!("it ended: {status}"),
+            |line| line.chars().filter(|c| !c.is_control()).take(300).collect(),
+        )
 }
 
 /// The file that says how the last [`start`] for the lead with this `pin` file
@@ -1249,26 +1282,24 @@ fn note_path(pin: &Path) -> PathBuf {
 }
 
 /// Leave word for the roster of how a [`start`] went, unless others could have
-/// put something else in the note's place.
-pub fn note(pin: &Path, started: &Result<()>) {
+/// put something else in the note's place. One that found a watcher there knows
+/// nothing new, so it leaves the last note.
+pub fn note(pin: &Path, started: &Result<bool>) {
     if !pin.parent().is_some_and(|dir| lock::make_dir(dir).is_ok()) {
         return;
     }
     let _ = match started {
-        Ok(()) => std::fs::remove_file(note_path(pin)),
+        Ok(true) => std::fs::remove_file(note_path(pin)),
+        Ok(false) => Ok(()),
         Err(err) => std::fs::write(note_path(pin), format!("{err:#}")),
     };
 }
 
-/// The [`note`] left after `since`, and when it was left.
-pub fn noted(pin: &Path, since: SystemTime) -> Option<(SystemTime, String)> {
+/// The [`note`] there is, and when it was left.
+pub fn noted(pin: &Path) -> Option<(SystemTime, String)> {
     let path = note_path(pin);
     let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
-    if at <= since {
-        return None;
-    }
-    let text = std::fs::read_to_string(&path).ok()?;
-    (!text.is_empty()).then_some((at, text))
+    Some((at, std::fs::read_to_string(&path).ok()?))
 }
 
 #[cfg(test)]
@@ -1415,7 +1446,11 @@ mod tests {
         // Nor does `start` try to, or clear the log of the one that runs.
         let log = path.with_extension("log");
         std::fs::write(&log, "warn: x\n").unwrap();
-        start(Path::new("/nonexistent/rexroster"), &[], &path).unwrap();
+        // Not even when a suspended one holds the start lock.
+        let _starting = Lock::try_acquire(&path.with_extension("starting")).unwrap();
+        let began = Instant::now();
+        assert!(!start(Path::new("/nonexistent/rexroster"), &[], &path).unwrap());
+        assert!(began.elapsed() < Duration::from_secs(1), "waited");
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "warn: x\n");
     }
 
@@ -1864,15 +1899,83 @@ esac"#,
         }
         sh_script(&exe, "echo 'listening: 5 handlers' >&2; sleep 1");
         let began = Instant::now();
-        start().unwrap();
+        assert!(start().unwrap());
         assert!(began.elapsed() < Duration::from_millis(900), "waited on");
         // One that neither runs nor ends.
         sh_script(&exe, "echo 'warn: slow' >&2; sleep 4");
         let err = format!("{:#}", start().unwrap_err());
         let log = path.with_extension("log");
-        assert!(err.starts_with("the watcher hasn't come up yet; "), "{err}");
+        assert!(err.starts_with("the watcher isn't up yet; see "), "{err}");
         assert!(err.contains(log.to_str().unwrap()), "{err}");
-        assert_eq!(std::fs::read_to_string(log).unwrap(), "warn: slow\n");
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "\nwarn: slow\n");
+    }
+
+    #[test]
+    fn start_copes_with_a_log_it_cannot_read_as_text() {
+        let dir = lock::temp_dir("watch-start-log");
+        lock::make_dir(&dir).unwrap();
+        let (path, exe) = (dir.join("watch.lock"), dir.join("rexroster"));
+        let log = path.with_extension("log");
+        let start = || start(&exe, &[], &path);
+        // Cleared in between, as a later start does when this one is slow.
+        let clears = format!(": > '{}'", log.display());
+        sh_script(
+            &exe,
+            &format!(
+                "printf 'warn: \\377\\n' >&2; {clears}; printf 'listening \\377\\n' >&2; sleep 1"
+            ),
+        );
+        assert!(start().unwrap());
+        assert_eq!(std::fs::read(&log).unwrap(), b"listening \xff\n");
+        sh_script(&exe, "printf 'warn: \\377\\nlistening\\n' >&2; sleep 1");
+        assert!(start().unwrap());
+        let long = "x".repeat(1000);
+        sh_script(
+            &exe,
+            &format!("printf 'Error: a\\377\\033[31mb\\a{long}\\n' >&2; exit 1"),
+        );
+        let err = format!("{:#}", start().unwrap_err());
+        assert!(err.contains(": a\u{fffd}[31mbxxx"), "{err}");
+        assert!(err.len() < 400, "{err}");
+
+        // Nor one that can't be written.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        sh_script(&exe, "echo 'listening' >&2; sleep 1");
+        let began = Instant::now();
+        let err = format!("{:#}", start().unwrap_err());
+        assert!(began.elapsed() < Duration::from_millis(900), "waited on");
+        assert!(
+            err.starts_with("can't tell whether the watcher started: "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn start_does_not_wait_for_ever_for_another_one() {
+        let dir = lock::temp_dir("watch-start-stuck");
+        let path = dir.join("watch.lock");
+        let _starting = Lock::acquire(&path.with_extension("starting")).unwrap();
+        let err = start(Path::new("/nonexistent/x"), &[], &path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("is still starting it"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn run_takes_a_lock_that_was_only_looked_at() {
+        let dir = lock::temp_dir("watch-looked-at");
+        let path = dir.join("watch.lock");
+        let held = Lock::acquire(&path).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                drop(held);
+            });
+            let rex = Command::new("/nonexistent/rex");
+            run(rex, Notify::None, &[], &path).unwrap_err();
+        });
     }
 
     #[test]
@@ -1880,34 +1983,38 @@ esac"#,
         let dir = lock::temp_dir("watch-start-many");
         lock::make_dir(&dir).unwrap();
         let (path, exe) = (dir.join("watch.lock"), dir.join("rexroster"));
-        sh_script(&exe, "echo 'Error: no server' >&2; sleep 0.05; exit 4");
+        // Each says its own number, and ends well after the next one started.
+        let ran = dir.join("ran");
+        let body = r#"echo x >> "$ran"; echo "Error: no $(wc -l < "$ran" | tr -d ' ')" >&2; sleep 0.4; exit 4"#;
+        sh_script(&exe, &format!("ran='{}'; {body}", ran.display()));
+        let start = || format!("{:#}", start(&exe, &[], &path).unwrap_err());
         std::thread::scope(|s| {
-            let starts: Vec<_> = (0..6)
-                .map(|_| s.spawn(|| start(&exe, &[], &path)))
-                .collect();
-            for start in starts {
-                let err = format!("{:#}", start.join().unwrap().unwrap_err());
-                assert_eq!(err, "couldn't start the watcher: no server");
+            let first = s.spawn(start);
+            while !ran.exists() {
+                std::thread::sleep(Duration::from_millis(5));
             }
+            let second = start();
+            assert_eq!(first.join().unwrap(), "couldn't start the watcher: no 1");
+            assert_eq!(second, "couldn't start the watcher: no 2");
         });
     }
 
     #[test]
-    fn a_note_is_read_once_and_goes_when_a_start_works() {
+    fn a_note_goes_only_when_a_start_saw_the_watcher_run() {
         let dir = lock::temp_dir("watch-note");
         lock::make_dir(&dir).unwrap();
         let pin = dir.join("pin-1");
+        let text = || noted(&pin).map(|(_, text)| text);
         note(&pin, &Err(anyhow::anyhow!("no")));
-        let (at, text) = noted(&pin, SystemTime::UNIX_EPOCH).unwrap();
-        assert_eq!(text, "no");
-        assert_eq!(noted(&pin, at), None);
-        note(&pin, &Ok(()));
-        assert_eq!(noted(&pin, SystemTime::UNIX_EPOCH), None);
+        note(&pin, &Ok(false));
+        assert_eq!(text().as_deref(), Some("no"));
+        note(&pin, &Ok(true));
+        assert_eq!(text(), None);
         // Not where others can write.
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
         note(&pin, &Err(anyhow::anyhow!("no")));
-        assert_eq!(noted(&pin, SystemTime::UNIX_EPOCH), None);
+        assert_eq!(text(), None);
     }
 
     #[test]
@@ -1927,7 +2034,7 @@ esac"#,
             ),
         );
         let args = ["--source".to_owned(), "bert:session:away".to_owned()];
-        start(&exe, &args, &path).unwrap();
+        assert!(!start(&exe, &args, &path).unwrap());
         // The probe is let go: the new watcher takes the lock itself.
         assert!(lock::freed(&path));
         let got = (0..1000)
