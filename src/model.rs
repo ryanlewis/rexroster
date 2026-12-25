@@ -278,7 +278,9 @@ impl Ask {
 
     /// Take what a look at `now` found.
     fn looked(self, dialog: bool, now: u64) -> Self {
-        let dialog = dialog.then(|| self.dialog.unwrap_or(now));
+        // One found later than now means that the clock was set back.
+        let since = self.dialog.filter(|at| *at <= now).unwrap_or(now);
+        let dialog = dialog.then_some(since);
         let stuck = match dialog {
             Some(at) if now.saturating_sub(at) >= STUCK_SECS => Some(true),
             Some(_) => self.stuck,

@@ -178,7 +178,7 @@ rexroster events "$REX_BLOCK" --reports <dir>
 
 | Line | Means |
 | --- | --- |
-| `<name> ready` | a new worker reached its prompt: brief it. Also printed for a worker already at its first prompt when `events` starts without saved state |
+| `<name> ready` | a new worker reached its prompt: brief it. When `events` starts without saved state, it means only that the worker is at its prompt, `idle`: if you may have briefed it already, read its screen first |
 | `<name> done: <first line> (<path>)` | it stopped, and wrote that report this turn |
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
@@ -204,9 +204,12 @@ finishing does not wake you. With `--reports`, it keeps what it knew in
 prints the stops and closes it missed, once, and repeats no line it already
 printed, a worker still blocked included. Without `--reports`, a restart
 reports the workers already blocked or in error, and prints `ready` again for
-each one that is `idle`: Claude Code is that before its first turn and after
-`/clear`, and `done` after a turn. It also repeats `no status yet` for a worker
-that still waits so and whose status, the record that names you, is there.
+each one that is `idle`. Claude Code is that before its first turn, but also
+after `/clear`, after a turn that was interrupted and when Rex resumed it after
+a server restart; after a normal turn it is `done`. So read the screen of a
+worker you may have briefed before you brief it again. A restart also repeats
+`no status yet` for a worker that still waits so and whose status, the record
+that names you, is there.
 
 Claude Code clears a worker's status, the record that names you included, when
 its "trust this folder" prompt is answered and when it exits. A running

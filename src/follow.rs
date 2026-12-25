@@ -238,13 +238,19 @@ impl Tracker {
             });
             w.restored = false;
             w.label.clone_from(&row.label);
+            // Another run in the same terminal waits in its own dialog.
+            let pid = w.meta.as_ref().and_then(|m| m.pid);
+            if w.exited == Some(true) || pid.is_some_and(|pid| row.meta.pid != Some(pid)) {
+                w.stuck = false;
+            }
             w.meta = Some(row.meta.clone());
             if was.as_deref() != Some(row.state.as_str()) {
                 if stopped(&row.state) {
                     if !was.as_deref().is_some_and(stopped) {
                         // A fresh start knows of nothing to report, except a
-                        // worker that waits for its brief: Claude Code is
-                        // `idle` before its first turn, and `done` after one.
+                        // worker that may wait for its brief: Claude Code is
+                        // `idle` before its first turn, and `done` after one
+                        // that wasn't interrupted.
                         w.since = now;
                         w.printed = fresh && row.state != "idle";
                         w.ready = was.as_deref().is_none_or(|s| s == "starting")
@@ -1853,6 +1859,50 @@ mod tests {
             assert!(ticks(&mut f, 161..200).is_empty());
             dialog(&rex, true);
             assert_eq!(ticks(&mut f, 200..400), [(250, STUCK.into())]);
+        }
+
+        #[test]
+        fn a_new_run_stuck_in_the_same_terminal_is_reported_too() {
+            let tagged = |pid| {
+                let mut meta = meta_record("block:a");
+                if let Some(Event::Status { record, .. }) = &mut meta {
+                    record.pid = Some(pid);
+                }
+                (0, 1, meta)
+            };
+            // Run again after its exit was seen, or before; or the same one,
+            // its record set again.
+            for (exits, pid, again) in [(true, 9, true), (false, 9, true), (false, 8, false)] {
+                let rex = server("block:a", "fix");
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                records_by(&rex, 8, true, None);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert_eq!(ticks(&mut f, 100..150), [(130, STUCK.into())]);
+                if exits {
+                    at_prompt(&rex);
+                    let lines = ticks(&mut f, 150..165);
+                    assert_eq!(lines, [(150, "fix exited".into())]);
+                    claude_in_front(&rex);
+                }
+                f.message(removed(ALL, "clear"), 165).unwrap();
+                f.message(tagged(pid), 165).unwrap();
+                let want = Vec::from_iter(again.then(|| (195, STUCK.to_owned())));
+                assert_eq!(ticks(&mut f, 165..300), want, "{exits} {pid}");
+            }
+        }
+
+        #[test]
+        fn a_clock_set_back_does_not_hold_up_a_stuck_worker() {
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            records_by(&rex, 8, true, None);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 5000).unwrap();
+            assert!(ticks(&mut f, 5000..5015).is_empty());
+            assert_eq!(ticks(&mut f, 1400..1500), [(1420, STUCK.into())]);
         }
 
         #[test]
