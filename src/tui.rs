@@ -1611,19 +1611,32 @@ impl App<'_> {
         reserve: u16,
     ) {
         let footer_rows = u16::from(footer.is_some() && area.height > 0);
-        let list = Rect {
+        let mut list = Rect {
             height: area.height - footer_rows,
             ..area
         };
-        self.list_area = list;
         let sel = self.selected_index(rows);
         // The selection only matters to keys and clicks, so mark it only
         // while the roster has focus. It still decides the scroll below.
         let marked = sel.filter(|_| self.focused);
         let elapsed = self.spin_start.elapsed();
         let laid = layout(rows, marked, area.width, elapsed, self.expanded());
-        let visible = usize::from(list.height);
         let owners: Vec<usize> = laid.iter().map(|(o, _)| *o).collect();
+        // Workers off screen take the last line to say so, unless it is the
+        // only one.
+        if list.height > 1 && !off_screen(&owners, sel, usize::from(list.height)).is_empty() {
+            list.height -= 1;
+            let hidden = off_screen(&owners, sel, usize::from(list.height));
+            let hidden: Vec<&Row> = hidden.into_iter().map(|i| &rows[i]).collect();
+            let at = Rect {
+                y: list.bottom(),
+                height: 1,
+                ..list
+            };
+            f.render_widget(off_screen_line(&hidden, usize::from(area.width)), at);
+        }
+        self.list_area = list;
+        let visible = usize::from(list.height);
         self.offset = scroll_offset(&owners, sel, visible);
         let first_row = row_starting_at(&owners, self.offset);
         self.line_owner = owners;
@@ -1787,6 +1800,41 @@ fn scroll_offset(owners: &[usize], sel: Option<usize>, visible: usize) -> usize 
         owners.iter().rposition(|&o| o == i).map_or(0, |l| l + 1)
     });
     end.saturating_sub(visible).min(start)
+}
+
+/// The rows whose first line, where their state and name are, is off screen
+/// in `visible` lines, by the row owning each line.
+fn off_screen(owners: &[usize], sel: Option<usize>, visible: usize) -> Vec<usize> {
+    let offset = scroll_offset(owners, sel, visible);
+    (0..owners.len())
+        .filter(|line| !(offset..offset + visible).contains(line))
+        .filter_map(|line| row_starting_at(owners, line))
+        .collect()
+}
+
+/// How many workers are off screen and in which states, the most pressing
+/// first. Working ones only count in the total, and states that don't fit
+/// in `width` are left out.
+fn off_screen_line(hidden: &[&Row], width: usize) -> Line<'static> {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let total = format!(" +{} more", hidden.len());
+    let mut line = Line::from(Span::styled(cut(&total, width), dim));
+    for state in ["blocked", "error", "done", "idle", "starting"] {
+        let (mark, style) = glyph(state, Duration::ZERO);
+        // By glyph, so a state the roster doesn't know counts as it is drawn.
+        let same = |r: &&&Row| glyph(&r.state, Duration::ZERO).0 == mark;
+        let count = hidden.iter().filter(same).count();
+        if count == 0 {
+            continue;
+        }
+        let text = format!(" {mark}{count}");
+        // Stop here, so a count shown never hides that a worse one isn't.
+        if line.width() + text.width() > width {
+            break;
+        }
+        line.push_span(Span::styled(text, style));
+    }
+    line
 }
 
 /// The row whose first line, where its name and idle time are, is at
@@ -2911,10 +2959,79 @@ mod tests {
         a.selected = Some("block:a3".into());
         let screen = render_at(&mut a, &rows, 12, 2);
         assert!(
-            screen.lines().nth(1).unwrap().starts_with(" ○  a3"),
+            screen.lines().next().unwrap().starts_with(" ○  a3"),
             "{screen}"
         );
-        assert_eq!(a.offset, 1);
+        assert_eq!(a.offset, 2);
+    }
+
+    /// Eight workers, of which `w7` is blocked, `w8` done and the rest working.
+    fn eight() -> Vec<Row> {
+        let state = |i| match i {
+            7 => "blocked",
+            8 => "done",
+            _ => "working",
+        };
+        (1..=8)
+            .map(|i| worker(&format!("w{i}"), state(i), false, None, ""))
+            .collect()
+    }
+
+    #[test]
+    fn says_which_workers_are_off_screen() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let rows = eight();
+        let screen = render_at(&mut a, &rows, 22, 5);
+        let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        assert!(lines[3].ends_with("w4"), "{screen}");
+        assert_eq!(lines[4], " +4 more ◐1 ✓1");
+        // The line is no worker's: a click on it does nothing.
+        a.on_terminal_event(&left_click(5, 4), &rows);
+        assert_eq!(a.selected, None);
+        // Scrolled to the end, those above are off screen.
+        a.selected = Some("block:w8".into());
+        let screen = render_at(&mut a, &rows, 22, 5);
+        let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+        assert!(lines[3].ends_with("w8"), "{screen}");
+        assert_eq!(lines[4], " +4 more");
+    }
+
+    #[test]
+    fn says_nothing_of_workers_off_screen_when_all_show() {
+        let rex = Fake::default();
+        let mut a = app(&rex);
+        let screen = render_at(&mut a, &eight(), 22, 8);
+        assert!(!screen.contains("more"), "{screen}");
+        assert!(screen.lines().last().unwrap().contains("w8"), "{screen}");
+        // Expanded, a message cut short hides no worker's state.
+        a.opts.view = View::Expanded;
+        let rows = [
+            tasked("alpha", "one", None),
+            tasked("beta", &"word ".repeat(40), Some("task")),
+        ];
+        let screen = render_at(&mut a, &rows, 24, 4);
+        assert!(!screen.contains("more"), "{screen}");
+        assert!(screen.lines().last().unwrap().contains("word"), "{screen}");
+        // Its name below the last line does.
+        let screen = render_at(&mut a, &rows, 24, 2);
+        assert!(screen.lines().nth(1).unwrap().starts_with(" +1 more ◐1"));
+    }
+
+    #[test]
+    fn the_line_for_workers_off_screen_drops_the_least_pressing_states_first() {
+        let rows: Vec<Row> = ["idle", "done", "starting", "error", "blocked", "working"]
+            .iter()
+            .map(|s| worker(s, s, false, None, ""))
+            .collect();
+        let rows: Vec<&Row> = rows.iter().collect();
+        let text = |width| off_screen_line(&rows, width).to_string();
+        assert_eq!(text(40), " +6 more ◐1 ✗1 ✓1 ○1 ·1");
+        assert_eq!(text(19), " +6 more ◐1 ✗1 ✓1");
+        assert_eq!(text(10), " +6 more");
+        assert_eq!(text(3), " +…");
+        let line = off_screen_line(&rows, 40);
+        assert_eq!(line.spans[1].style, glyph("blocked", Duration::ZERO).1);
     }
 
     #[test]
@@ -2929,7 +3046,7 @@ mod tests {
         a.selected = Some("block:a3".into());
         let screen = render_at(&mut a, &rows, 20, 3);
         assert!(
-            screen.lines().nth(1).unwrap().starts_with(" ○  a3"),
+            screen.lines().next().unwrap().starts_with(" ○  a3"),
             "{screen}"
         );
         assert!(screen.lines().nth(2).unwrap().contains("oops"), "{screen}");
@@ -3865,7 +3982,7 @@ mod tests {
         rex.on("session.view", laid_out(FULL, [0.3, 0.4, 0.27, 0.12]));
         view_pass(&mut a);
         a.selected = Some("block:gamma".into());
-        let screen = render_at(&mut a, &rows, 30, 3);
+        let screen = render_at(&mut a, &rows, 30, 4);
         assert_eq!(a.offset, 3);
         let top = screen.lines().next().unwrap();
         assert!(top.contains("two") && !top.contains("beta"), "{screen}");
@@ -3903,7 +4020,7 @@ mod tests {
         rex.on("session.view", laid_out(FULL, [0.3, 0.4, 0.27, 0.12]));
         view_pass(&mut a);
         a.selected = Some("block:gamma".into());
-        let screen = render_at(&mut a, &rows, 30, 3);
+        let screen = render_at(&mut a, &rows, 30, 4);
         let top: Vec<char> = screen.lines().next().unwrap().chars().collect();
         assert_eq!(top[27], 'x', "{screen}");
         assert_eq!(top[28..], [' ', '↺'], "{screen}");
