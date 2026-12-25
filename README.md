@@ -34,7 +34,7 @@ To start a worker, the lead runs this from its own pane:
 rexroster spawn "$REX_BLOCK" fix-login --task "fix the login redirect" --cwd ~/dev/app -- "$(command -v claude)" "…"
 ```
 
-This starts the worker as a detached block and opens the roster if it isn't open already. The roster closes itself when the last worker's block closes. It also starts the [watcher](#the-watcher), which brings a worker into view when it is waiting on a prompt.
+This starts the worker as a detached block and opens the roster if it isn't open already. The roster closes itself once the last worker's block has closed; a detached block that isn't tagged as a worker may be one still starting, and holds it open for up to 30 s after the roster first saw it. It also starts the [watcher](#the-watcher), which brings a worker into view when it is waiting on a prompt.
 
 ## Commands
 

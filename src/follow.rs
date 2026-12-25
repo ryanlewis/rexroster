@@ -34,7 +34,7 @@ use crate::source::{self, Source};
 const SETTLE: u64 = 10;
 
 /// How long `events` goes on with nothing left that it knows of while a source
-/// can't list its blocks: like a block whose records can't be read.
+/// is down or can't list its blocks: like a block whose records can't be read.
 const UNLISTED: Duration = Duration::from_secs(60);
 
 /// The file in the reports dir that keeps the tracker's state across
@@ -503,15 +503,17 @@ impl<'a> Follow<'a> {
         self.tracker.seen.is_empty() && self.feeds.iter().all(|f| f.done(now))
     }
 
-    /// Whether a source that is up couldn't list its blocks when last asked:
-    /// it may have a worker we don't know of.
+    /// Whether a source is down or couldn't list its blocks when last asked:
+    /// it may have a worker we don't know of. The lead's own is down only as
+    /// `events` ends, and then says all it knew.
     fn blind(&self) -> bool {
-        self.feeds.iter().any(|f| f.live && f.model.blind())
+        let mut feeds = self.feeds.iter().enumerate();
+        feeds.any(|(i, f)| (i > 0 && !f.live) || f.model.blind())
     }
 
-    /// List the blocks of every source that is up, and give the lines.
+    /// List the blocks of every source, and give the lines.
     fn relist(&mut self, now: u64) -> Vec<String> {
-        for feed in self.feeds.iter_mut().filter(|f| f.live) {
+        for feed in &mut self.feeds {
             // One that fails is made again by `tick`.
             let _ = feed.model.refresh(feed.rex, &feed.source.session, now);
         }
@@ -628,7 +630,7 @@ pub fn run(
                     lines
                 }
                 // Its session went with its last worker.
-                Err(_) if follow.done(now()) && !follow.feeds[0].model.blind() => return Ok(()),
+                Err(_) if follow.done(now()) && !follow.blind() => return Ok(()),
                 Err(err) => {
                     print(vec![ENDED.to_owned()], &follow.tracker)?;
                     return Err(err);

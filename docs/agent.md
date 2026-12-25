@@ -131,7 +131,9 @@ rex api call block.close "$(jq -nc --arg s "$REX_SESSION" --arg b <block_id> \
 
 This ends the program in the block. The roster keeps `done` workers listed
 until their block closes or their program exits, and exits by itself once its
-list is empty.
+list is empty. A detached block that isn't tagged as anyone's worker may be one
+still starting, so it holds that exit for up to 30 s after the roster first saw
+it.
 
 ## Bring the roster back
 
@@ -192,10 +194,10 @@ write its final report to `<dir>/<name>#<n>.md`, first line the verdict, and
 not send it as a message: the stop line then carries the verdict, and one
 turn wakes you once. Start it after your first `spawn`; it exits by itself,
 status 0, once you have no workers left. Just before, it asks Rex once more what
-blocks there are, and stays for up to a minute while Rex can't say. A detached block that isn't
-tagged as anyone's worker may be one still starting, so it holds that exit for
-up to 30 s after `events` first saw it. A block whose status Rex fails to
-give may be a worker: it is asked again, after a second and then ever less
+blocks there are, and stays for up to a minute while a source is down or can't
+say. A detached block that isn't tagged as anyone's worker may be one still
+starting, so it holds that exit for up to 30 s after `events` first saw it. A
+block whose status Rex fails to give may be a worker: it is asked again, after a second and then ever less
 often, and holds that exit for up to a minute (five while slow calls to other
 blocks keep it from being asked again), or until it closes if it was a worker
 when last known. A line `rexroster events: the rex event stream ended`

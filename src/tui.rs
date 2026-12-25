@@ -306,7 +306,7 @@ struct Fit {
 }
 
 pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
-    let cli = rex::Cli::new();
+    let cli = rex::Cli::new().without_autostart();
     let events = |session: &str, tx| -> Result<Undo> {
         let mut child = events::spawn(&cli, session, tx, Msg::Rex)?;
         Ok(Box::new(move || {

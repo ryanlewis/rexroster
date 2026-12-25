@@ -24,10 +24,11 @@ const SESSION: &str = "session:test";
 /// call of a method (or subcommand), from 0, prints `<key>.<n>.json` or fails
 /// with `<key>.<n>.fail` as stderr, falling back to `<key>.json` and
 /// `<key>.fail`, or runs `<key>.sh`; otherwise it exits with `<key>.exit`,
-/// or 0.
+/// or 0. A call that may start a server goes in `may-start` too.
 const FAKE_REX: &str = r#"#!/bin/sh
 dir=$FAKE_REX
 server=
+if [ "$1" = --autostart=false ]; then shift; else echo "$*" >> "$dir/may-start"; fi
 if [ "$1" = -S ]; then server=$2; shift 4; fi
 if [ "$1" = api ]; then
   key=$3
@@ -999,7 +1000,7 @@ fn events_fails_when_the_event_stream_ends() {
 
 /// A session whose only worker, `a`, closes. Its event stream then goes on with
 /// the shell commands `then`, and Rex lists no blocks any more. On another
-/// source, `c` closes.
+/// source, `c` closes, and the first stream ends then if there is a file `drop`.
 fn rig_whose_last_worker_closes(name: &str, then: &str) -> Rig {
     let rig = Rig::new(name);
     rig.reply("session.list_blocks.0", &blocks(&["a"]));
@@ -1017,7 +1018,12 @@ fn rig_whose_last_worker_closes(name: &str, then: &str) -> Rig {
     let script = format!(
         "event() {{ echo '{event}' | sed \"s/[$]1/$1/; s/[$]2/$2/\"; }}
         until [ -f \"$dir/block.n\" ]; do sleep 0.05; done; sleep 0.3
-        if [ \"$server\" ]; then event block_closed c; exec sleep 30; fi
+        if [ \"$server\" ]; then
+          event block_closed c
+          if [ -f \"$dir/drop\" ]; then rm \"$dir/drop\"; exit 0; fi
+          exec sleep 30
+        fi
+        while [ -f \"$dir/drop\" ]; do sleep 0.05; done; sleep 0.3
         event block_closed a; {then}"
     );
     std::fs::write(rig.root.join("fake/events.sh"), script).unwrap();
@@ -1102,6 +1108,56 @@ fn events_says_that_rex_went_away_before_it_could_list_the_blocks() {
         "a blocked: Allow?\na closed\nrexroster events: the rex event stream ended\n"
     );
     assert_eq!(out.code, Some(1));
+}
+
+#[test]
+fn events_says_that_rex_went_away_while_another_source_cannot_list() {
+    let rig = rig_whose_last_worker_closes("events-other-unsure", "sleep 3");
+    rig.reply("session.list_blocks.1", &blocks(&["c"]));
+    rig.reply("session.list_blocks.2", &blocks(&[]));
+    rig.fail("session.list_blocks", "boom");
+    std::fs::remove_file(rig.root.join("fake/session.list_blocks.json")).unwrap();
+    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
+    let end = "\nrexroster events: the rex event stream ended\n";
+    assert!(out.stdout.ends_with(end), "{}", out.stdout);
+    assert_eq!(out.code, Some(1));
+}
+
+#[test]
+fn events_waits_for_a_source_that_is_down_when_the_last_worker_closes() {
+    let rig = rig_whose_last_worker_closes("events-other-down", "sleep 8");
+    rig.reply("session.list_blocks.1", &blocks(&["c"]));
+    // From then on only the other source has one.
+    std::fs::remove_file(rig.root.join("fake/session.list_blocks.json")).unwrap();
+    let (none, b) = (blocks(&[]), blocks(&["b"]));
+    let list = format!("if [ \"$server\" ]; then echo '{b}'; else echo '{none}'; fi");
+    std::fs::write(rig.root.join("fake/session.list_blocks.sh"), list).unwrap();
+    std::fs::write(rig.root.join("fake/drop"), "").unwrap();
+    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
+    let back = "\nrexroster events: bert: reconnected\nbert/b blocked: Allow?\n";
+    assert!(out.stdout.contains(back), "{}", out.stdout);
+    assert_eq!(out.code, Some(1));
+}
+
+#[test]
+fn what_keeps_running_never_starts_a_rex_server() {
+    let rig = rig_whose_last_worker_closes("events-no-start", "exec sleep 30");
+    rig.reply("session.list_blocks.1", &blocks(&["c"]));
+    let may_start = rig.root.join("fake/may-start");
+    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    assert!(rig.log().len() > 4);
+    assert!(
+        !may_start.exists(),
+        "{:?}",
+        std::fs::read_to_string(&may_start)
+    );
+    // The roster, which asks for its events first.
+    let rig = Rig::new("roster-no-start");
+    rig.run(&["--lead", LEAD]);
+    assert!(rig.log()[0].starts_with("events "), "{:?}", rig.log());
+    let may_start = std::fs::read_to_string(rig.root.join("fake/may-start"));
+    assert!(may_start.is_err(), "{may_start:?}");
 }
 
 // --- tag -------------------------------------------------------------------

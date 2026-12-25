@@ -58,9 +58,9 @@ impl Source {
         self.host.as_deref().unwrap_or(LOCAL)
     }
 
-    /// The `rex` CLI pointed at this source's server.
+    /// The `rex` CLI pointed at this source's server, for following it.
     pub fn cli(&self) -> rex::Cli {
-        rex::Cli::new().on(self.host.clone())
+        rex::Cli::new().on(self.host.clone()).without_autostart()
     }
 }
 
