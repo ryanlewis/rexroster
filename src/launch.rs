@@ -63,21 +63,24 @@ pub fn open_lock(pin: &Path) -> std::path::PathBuf {
 /// Only something else seen there counts. A new roster has its label before
 /// its process is up, and a second roster is worse than a late one, so no
 /// process yet, or no readable answer, is not a dead roster. Nor is a roster
-/// that someone started from the shell. macOS runs every program under
+/// that someone started from the shell, nor another shell there, a script
+/// say, which may have started one. macOS runs every program under
 /// `login`, and a live roster there shows only that, so `login` in front says
 /// nothing.
 fn is_dead(rex: &dyn Rex, session: &str, block: &str, exe: &Path) -> bool {
     let Ok(process) = rex.block_call(session, block, "process") else {
         return false;
     };
-    let (top, front) = (&process["child"], &process["foreground"]);
-    let (Some(top), Some(name)) = (top["name"].as_str(), front["name"].as_str()) else {
+    let (child, front) = (&process["child"], &process["foreground"]);
+    let (Some(top), Some(name)) = (child["name"].as_str(), front["name"].as_str()) else {
         return false;
     };
     let roster = name == "rexroster" || front["path"].as_str().is_some_and(|p| Path::new(p) == exe);
     // `open` or `spawn` run from the pane is in front of its shell.
     let us = front["pid"] == std::process::id();
-    (top == LOGIN || is_shell(top)) && name != LOGIN && (us || !roster)
+    // At its prompt the pane's own shell is in front; another may be a script.
+    let script = is_shell(top) && is_shell(name) && child["pid"] != front["pid"];
+    (top == LOGIN || is_shell(top)) && name != LOGIN && !script && (us || !roster)
 }
 
 fn is_shell(name: &str) -> bool {
@@ -125,8 +128,9 @@ fn listing(rex: &dyn Rex, session: &str, lead: &str, exe: &Path) -> Result<Listi
     })
 }
 
-/// Whether any of `blocks` is the lead's worker, by its meta record, or
-/// can't be read.
+/// Whether any of `blocks` is the lead's worker, by its meta record, or is a
+/// terminal that can't be read. Other kinds of block, such as a port forward,
+/// have no records to read and are never workers.
 fn may_have_workers(rex: &dyn Rex, session: &str, lead: &str, blocks: &[BlockInfo]) -> bool {
     let is_ours = |status: &Value| {
         let records = status["records"].as_array().into_iter().flatten();
@@ -135,7 +139,9 @@ fn may_have_workers(rex: &dyn Rex, session: &str, lead: &str, blocks: &[BlockInf
             .filter_map(|r| serde_json::from_str::<Value>(r["msg"].as_str()?).ok())
             .any(|meta| meta["lead"] == lead)
     };
-    blocks.iter().filter(|b| b.id != lead).any(|b| {
+    let terminal = |b: &BlockInfo| b.flavor.as_deref().is_none_or(|f| f == SHELL_FLAVOR);
+    let others = blocks.iter().filter(|b| b.id != lead);
+    others.filter(|b| terminal(b)).any(|b| {
         rex.block_call(session, &b.id, "program_status")
             .map_or(true, |status| is_ours(&status))
     })
@@ -603,6 +609,34 @@ mod tests {
     }
 
     #[test]
+    fn a_block_that_is_no_terminal_does_not_keep_a_pin() {
+        // A port forward: it has no status, now or ever.
+        let forward = |flavor: Value| {
+            move |dir: &Path| {
+                let rex = reopening(dir, Value::Null);
+                rex.fail("block:w1 program_status");
+                rex.on(
+                    "session.list_blocks",
+                    json!({"blocks": [
+                        {"block_id": LEAD, "label": "shell", "flavor": SHELL_FLAVOR},
+                        {"block_id": "block:w1", "label": "8080", "flavor": flavor}
+                    ]}),
+                );
+                rex
+            }
+        };
+        let tunnel = json!("com.superlogical.tunnel.dial");
+        assert_eq!(
+            pins_after(forward(tunnel)),
+            ["worker title", "worker title"]
+        );
+        // A terminal, or a block that may be one, can still be a worker.
+        for flavor in [json!(SHELL_FLAVOR), Value::Null] {
+            assert_eq!(pins_after(forward(flavor)), ["pinned", "pinned"]);
+        }
+    }
+
+    #[test]
     fn a_pin_is_replaced_when_the_lead_has_no_live_workers() {
         // A worker brought back as a shell has no records.
         let restored = |dir: &Path| reopening(dir, json!({"records": []}));
@@ -708,6 +742,8 @@ mod tests {
             json!({"child": {"name": "login"}, "foreground": null}),
             json!({"child": {"name": "zsh"}}),
             json!({"child": {"name": "zsh"}, "foreground": {"pid": 9}}),
+            // A script in the pane's shell, which may have started one.
+            json!({"child": {"pid": 7, "name": "zsh"}, "foreground": {"pid": 9, "name": "bash"}}),
             // Rex brings a pane back as a shell, so this is something else.
             json!({"child": {"name": "rr-dev"}, "foreground": {"name": "rr-helper"}}),
             Value::Null,

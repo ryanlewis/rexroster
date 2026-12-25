@@ -127,6 +127,8 @@ pub struct BlockInfo {
     pub label: String,
     /// `placed` blocks are in a window; `detached` ones are not.
     pub placed: bool,
+    /// What kind of block it is, such as [`SHELL_FLAVOR`].
+    pub flavor: Option<String>,
 }
 
 /// The session holding `block`, as `target.resolve` finds it. The error is
@@ -169,6 +171,7 @@ fn parse_blocks(v: &Value) -> Option<Vec<BlockInfo>> {
                 id: b["block_id"].as_str()?.to_owned(),
                 label: b["label"].as_str().unwrap_or_default().to_owned(),
                 placed: b["placement"].as_str() != Some("detached"),
+                flavor: b["flavor"].as_str().map(str::to_owned),
             })
         })
         .collect();
