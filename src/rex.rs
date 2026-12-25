@@ -314,12 +314,15 @@ pub fn claude_in_front(process: &Value) -> bool {
     path.and_then(Path::file_name) == Some(OsStr::new("claude"))
 }
 
-/// Whether the program in front in a pane set its title, by the pane's `title`
-/// and `process` answers. The pid alone doesn't tell: `tag` becomes the program
-/// it starts, and a title the shell set for the command may count as `tag`'s.
-pub fn set_by_front(title: &Value, process: &Value) -> bool {
-    let (owner, front) = (&title["owner"], &process["foreground"]);
-    owner["pid"] == front["pid"] && owner["name"] == front["name"]
+/// Whether Claude Code, in front in a pane, has set the title of its main
+/// screen, by the pane's `title` and `process` answers. Its pid alone doesn't
+/// tell: `tag` becomes the program it starts, so Rex may take a title that the
+/// shell set for the command for that program's.
+pub fn claude_titled(title: &Value, process: &Value) -> bool {
+    let text = title["title"].as_str().unwrap_or_default();
+    // A symbol before it shows what it does.
+    let name = text.trim_start_matches(|c: char| !c.is_alphanumeric());
+    name == "Claude Code" && title["owner"]["pid"] == process["foreground"]["pid"]
 }
 
 /// Whether a program in a pane takes input a paste at a time, by the pane's

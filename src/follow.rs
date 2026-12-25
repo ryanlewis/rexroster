@@ -1898,17 +1898,26 @@ mod tests {
         }
 
         #[test]
-        fn a_title_set_as_the_worker_was_started_is_not_its_own() {
-            // A shell sets one for the command, and `tag` becomes Claude Code.
-            let rex = server("block:a", "fix");
-            records_by(&rex, 8, true, None);
-            claude_in_front(&rex);
-            dialog(&rex, true);
-            let owner = json!({"pid": 8, "name": "rexroster"});
-            rex.on(TITLE, json!({"title": "rexroster tag", "owner": owner}));
-            let mut f = alone(&rex);
-            f.start(&mut ok, 100).unwrap();
-            assert_eq!(ticks(&mut f, 100..200), [(130, STUCK.into())]);
+        fn a_title_counts_only_if_claude_code_set_it_on_its_main_screen() {
+            // A shell sets one for the command it starts, and Rex may take it
+            // for the program's. One that ended may have left one, too.
+            for (title, pid, stuck) in [
+                ("rexroster tag: ~/repo", 8, true),
+                ("claude", 8, true),
+                ("Claude Code", 6, true),
+                ("Claude Code", 8, false),
+                ("✳ Claude Code", 8, false),
+            ] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                rex.on(TITLE, json!({"title": title, "owner": {"pid": pid}}));
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                let want = Vec::from_iter(stuck.then(|| (130, STUCK.to_owned())));
+                assert_eq!(ticks(&mut f, 100..200), want, "{title} {pid}");
+            }
         }
 
         #[test]

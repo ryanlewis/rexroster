@@ -513,8 +513,9 @@ fn is_gone(process: Option<&Value>, pid: Option<u64>) -> Option<bool> {
 /// Whether the worker is Claude Code in a startup dialog. A program that can't
 /// be told to be Claude Code never is: it may never set a status. Nor is Claude
 /// Code while it loads, or on its main screen: on a busy machine its status can
-/// come long after that. It sets the terminal's title with that screen. Told to
-/// set none, it never sets a status either, so only the text tells.
+/// come long after that. It sets the terminal's title with that screen, which can
+/// still show the last dialog then. Told to set none, it never sets a status
+/// either, so only the text tells.
 ///
 /// Starts with check `from`; `Ok(None)` without an answer. Once [`RETRY_PASS`]
 /// from `start` is over, gives the check to go on with as the error.
@@ -539,7 +540,7 @@ fn in_dialog(
                 .map(|modes| rex::takes_pastes(&modes)),
             1 => rex
                 .block_call(session, block, "title")
-                .map(|title| !rex::set_by_front(&title, process)),
+                .map(|title| !rex::claude_titled(&title, process)),
             _ => rex::screen_text(rex, session, block).map(|text| names_dialog_keys(&text)),
         };
         match passed {
