@@ -72,8 +72,8 @@ struct Seen {
 
 impl Seen {
     /// A worker as the state file holds it: `None` if a field is missing or
-    /// of the wrong type. `host`, `at`, `prompt`, `meta` and `exited` are optional, and
-    /// a malformed one is none.
+    /// of the wrong type. `host`, `at`, `prompt`, `meta` and `exited` are
+    /// optional, and a malformed one is none.
     fn from_json(w: &Value) -> Option<Seen> {
         let s = |k: &str| w.get(k)?.as_str().map(str::to_owned);
         let n = |k: &str| w.get(k)?.as_u64();
@@ -99,20 +99,23 @@ impl Seen {
     }
 
     /// Whether `row` shows a later stop than this one, whose turn was missed:
-    /// the program said so again after the settle. Claude Code says `done`
-    /// twice within 3 s, and is `idle` when Rex resumes it after its turn.
+    /// one that came late, and set after the settle, as Claude Code says
+    /// `done` twice, 1.5 to 2.7 s apart. `idle` after `done` is no new stop:
+    /// Claude Code is that when Rex resumes it.
     fn stopped_again(&self, row: &Row) -> bool {
         let again = row.state == "done" || row.state == self.state;
         let known = self.at.unwrap_or(self.since);
-        stopped(&self.state) && again && row.at.is_some_and(|at| at > known + SETTLE)
+        let later = row.at.is_some_and(|at| at > known + SETTLE);
+        stopped(&self.state) && again && row.late && later
     }
 
     /// When the turn that `row` shows started, if it is a new one: right after
     /// the last stop, or once tagged again. A report written since then is its
-    /// own. `now` if neither time is known.
+    /// own. `now` if neither time is known, or by a server's clock that is
+    /// ahead.
     fn next_turn(&self, row: &Row, now: u64) -> u64 {
         let last = self.at.map(|at| at + 1);
-        last.max(row.meta.at).unwrap_or(now)
+        last.max(row.meta.at).map_or(now, |at| at.min(now))
     }
 
     /// The name lines give: the label, after `<host>/` for another source.
@@ -251,7 +254,7 @@ impl Tracker {
                 host: row.host.clone(),
                 state: String::new(),
                 // The first since it was tagged.
-                turn: row.meta.at.unwrap_or(if late { self.started } else { now }),
+                turn: (row.meta.at).map_or(if late { self.started } else { now }, |at| at.min(now)),
                 since: now,
                 at: None,
                 prompt: None,
@@ -719,6 +722,7 @@ mod tests {
             age: None,
             changed: None,
             at: None,
+            late: false,
             msg: msg.to_owned(),
             task: None,
             meta: Meta::default(),
@@ -985,7 +989,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A row whose root record was set at `at`, of a worker tagged at 100.
+    /// A row whose root record was set at `at` and read by a call, of a worker
+    /// tagged at 100.
     fn row_at(block: &str, state: &str, at: u64) -> Row {
         let meta = Meta {
             at: Some(100),
@@ -993,6 +998,7 @@ mod tests {
         };
         Row {
             at: Some(at),
+            late: true,
             meta,
             ..row(block, state, "")
         }
@@ -1456,6 +1462,41 @@ mod tests {
                     pid: None,
                 },
             })
+        }
+
+        #[test]
+        fn only_a_stop_read_after_a_gap_can_be_another() {
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            f.start(&mut ok, 100).unwrap();
+            let done = |at: u64| {
+                let mut done = status("block:b", "done", None);
+                if let Some(Event::Status { record, .. }) = &mut done {
+                    record.updated_at = Some(at);
+                }
+                (1, 1, done)
+            };
+            f.message(done(110), 110).unwrap();
+            assert_eq!(f.tick(&mut ok, 120), ["bert/docs done"]);
+            // Live, a turn shows as working first: this is Claude Code's
+            // second `done`, however slow.
+            f.message(done(130), 130).unwrap();
+            assert!((131..150).all(|now| f.tick(&mut ok, now).is_empty()));
+            // A whole turn goes by while the source is away.
+            f.message((1, 1, None), 150).unwrap();
+            let meta = json!({"lead": LEAD, "task": "t"}).to_string();
+            bert.on(
+                "block:b program_status",
+                json!({"records": [
+                    {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+                    {"app": "claude-code", "state": "done", "updated_at": "1970-01-01T00:02:35Z"},
+                ]}),
+            );
+            let back = 150 + RETRY_SECS;
+            let lines = f.tick(&mut ok, back);
+            assert_eq!(lines, ["rexroster events: bert: reconnected"]);
+            let lines: Vec<_> = (back..200).flat_map(|now| f.tick(&mut ok, now)).collect();
+            assert_eq!(lines, ["bert/docs done"]);
         }
 
         /// Only the lead's own session.

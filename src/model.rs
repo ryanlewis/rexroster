@@ -292,6 +292,8 @@ struct Block {
     since: Option<u64>,
     /// See [`Row::changed`].
     changed: Option<u64>,
+    /// See [`Row::late`].
+    late: bool,
     /// When a `block_created` event announced it, in Unix seconds.
     created: Option<u64>,
     /// Whether its records have been fetched.
@@ -400,6 +402,9 @@ impl Block {
             }
             self.forget = None;
         }
+        if id.is_empty() {
+            self.late = !self.fetched;
+        }
         self.track(record.updated_at.unwrap_or(now), changed, |b| {
             b.records.insert(id, record);
         });
@@ -453,7 +458,9 @@ impl Block {
             if (all && self.records.get(&rid) != Some(&record)) || !self.records.contains_key(&rid)
             {
                 let at = record.updated_at;
+                let root = rid.is_empty();
                 self.set_record(rid, record, now, at);
+                self.late |= root;
             }
         }
         self.claim();
@@ -499,6 +506,9 @@ pub struct Row {
     /// When the program last set its root record, in Unix seconds, by its
     /// server's clock.
     pub at: Option<u64>,
+    /// Whether that record may have come late, with others missed before it:
+    /// a call brought it, or an event while the calls fail.
+    pub late: bool,
     /// The root record's message, falling back to the task.
     pub msg: String,
     /// The task from the meta record.
@@ -942,6 +952,7 @@ impl Model {
                     age: b.since.map(|s| now.saturating_sub(s)),
                     changed: b.changed,
                     at: root.and_then(|r| r.updated_at),
+                    late: b.late,
                     msg: {
                         let msg = root
                             .and_then(|r| r.msg.clone())
@@ -1942,6 +1953,7 @@ mod tests {
                 age: Some(10),
                 changed: Some(10),
                 at: Some(10),
+                late: true,
                 msg: "Reading".into(),
                 task: Some("t".into()),
                 host: None,
