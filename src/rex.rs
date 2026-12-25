@@ -5,7 +5,7 @@
 //! can swap in a fake.
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -290,6 +290,25 @@ pub fn is_gone(process: &Value, pid: Option<u64>) -> bool {
         && front["pid"].as_u64().is_some_and(|front| front != pid)
         && (child_in_front(process)
             || started_by.is_some_and(|a| a.iter().all(|p| p["pid"] != pid)))
+}
+
+/// Whether Claude Code is in front in a pane, by its `process` answer. Its
+/// executable is named by version, so what it was started as tells.
+pub fn claude_in_front(process: &Value) -> bool {
+    ["argv0", "script"].iter().any(|key| {
+        let path = process["foreground"][key].as_str().map(Path::new);
+        path.and_then(Path::file_name) == Some(OsStr::new("claude"))
+    })
+}
+
+/// Whether a program in a pane takes input a paste at a time, by the pane's
+/// `modes` answer. Claude Code turns that on with each screen it shows and off
+/// in between; while it loads, it is off.
+pub fn takes_pastes(modes: &Value) -> bool {
+    let paste = |m: &Value| m["name"] == "bracketed_paste" && m["set"] == true;
+    modes["modes"]
+        .as_array()
+        .is_some_and(|m| m.iter().any(paste))
 }
 
 /// The window that holds a block, from a `session.view` snapshot.

@@ -178,10 +178,11 @@ rexroster events "$REX_BLOCK" --reports <dir>
 
 | Line | Means |
 | --- | --- |
-| `<name> ready` | a new worker reached its prompt: brief it |
+| `<name> ready` | a new worker reached its prompt: brief it. Also printed for a worker already at its first prompt when `events` starts without saved state |
 | `<name> done: <first line> (<path>)` | it stopped, and wrote that report this turn |
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
+| `<name> blocked: no status yet, read its screen` | Claude Code has waited in a startup dialog for 30 s or more and sent no status for it, such as "New MCP server found in this project". Answer it, then read the screen again, as another may follow. `ready` comes once it is at its prompt |
 | `<name> error: <msg>` | Claude Code reported an error, or the worker's command couldn't be started (`running <command>: …`) |
 | `<name> exited` | its program exited, or was suspended with Ctrl-Z; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported, unless a suspended program goes on while `events` still runs. If it was your only worker, `events` ends 10 s after this line, and nobody reports it after `fg` |
 | `<name> closed` | its block closed. It can follow `exited` by up to 10 s. After a restart of `events` it can also mean that the block, though open, has no status left: the program ended meanwhile, or Rex restarted (see [Traps](#traps)) |
@@ -202,7 +203,10 @@ finishing does not wake you. With `--reports`, it keeps what it knew in
 `<dir>/.rexroster-events.json`, so after a restart (say, a monitor timeout) it
 prints the stops and closes it missed, once, and repeats no line it already
 printed, a worker still blocked included. Without `--reports`, a restart
-reports only the workers already blocked or in error.
+reports the workers already blocked or in error, and prints `ready` again for
+each one that is `idle`: Claude Code is that before its first turn and after
+`/clear`, and `done` after a turn. It also repeats `no status yet` for a worker
+that still waits so and whose status, the record that names you, is there.
 
 Claude Code clears a worker's status, the record that names you included, when
 its "trust this folder" prompt is answered and when it exits. A running
@@ -214,13 +218,16 @@ lines come at once. No `exited` comes for a worker started as
 `bash -c '(<worker>); exec bash'`: Rex shows the same process before and after,
 so close its block yourself.
 
-Claude Code can ask more before it is ready, such as whether to use the
-project's MCP servers, and sets no status for that: no line tells you, so read
-the screen of a worker that doesn't get to `ready`.
+The `no status yet` line is only for Claude Code, started as `claude`: a shell,
+a build or a script under `tag` never gets it, nor does a worker that runs
+inside a shell script. It comes once per dialog, unless one follows another so
+fast that `events` sees no gap (it looks every 10 s for the first minute, then
+every 30 s).
 
 An `events` or roster started fresh after the prompt was answered can't tell
-and leaves the worker out, so start `events` before you answer it. If someone quits a worker's Claude Code and starts their own in the
-same pane while `events` is down, the next `events` takes it for the worker.
+and leaves the worker out, so start `events` before you answer it. If someone
+quits a worker's Claude Code and starts their own in the same pane while
+`events` is down, the next `events` takes it for the worker.
 
 ## The watcher
 

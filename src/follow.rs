@@ -33,6 +33,9 @@ use crate::source::{self, Source};
 /// finish, and each of those would otherwise wake the lead.
 const SETTLE: u64 = 10;
 
+/// What a line says of a worker that waits in a dialog it set no status for.
+const NO_STATUS: &str = "no status yet, read its screen";
+
 /// The file in the reports dir that keeps the tracker's state across
 /// restarts of `rexroster events`.
 const STATE_FILE: &str = ".rexroster-events.json";
@@ -58,14 +61,17 @@ struct Seen {
     /// Set once its program exited, which was printed, or with `false` may
     /// have.
     exited: Option<bool>,
+    /// Whether it is stuck in a startup dialog without a status, which was
+    /// printed.
+    stuck: bool,
     /// Whether it was loaded from a state file and not yet found again.
     restored: bool,
 }
 
 impl Seen {
     /// A worker as the state file holds it: `None` if a field is missing or
-    /// of the wrong type. `host`, `meta` and `exited` are optional, and
-    /// a malformed one is none.
+    /// of the wrong type. `host`, `meta`, `exited` and `stuck` are
+    /// optional, and a malformed one is none.
     fn from_json(w: &Value) -> Option<Seen> {
         let s = |k: &str| w.get(k)?.as_str().map(str::to_owned);
         let n = |k: &str| w.get(k)?.as_u64();
@@ -80,6 +86,7 @@ impl Seen {
             ready: b("ready")?,
             meta: w.get("meta").and_then(Meta::from_json),
             exited: b("exited"),
+            stuck: b("stuck").unwrap_or(false),
             restored: true,
         })
     }
@@ -167,6 +174,9 @@ impl Tracker {
                 if let Some(exited) = w.exited {
                     v["exited"] = exited.into();
                 }
+                if w.stuck {
+                    v["stuck"] = true.into();
+                }
                 (block.clone(), v)
             })
             .collect();
@@ -223,6 +233,7 @@ impl Tracker {
                 ready: false,
                 meta: None,
                 exited: None,
+                stuck: false,
                 restored: false,
             });
             w.restored = false;
@@ -231,9 +242,11 @@ impl Tracker {
             if was.as_deref() != Some(row.state.as_str()) {
                 if stopped(&row.state) {
                     if !was.as_deref().is_some_and(stopped) {
-                        // A fresh start already knows nothing to report.
+                        // A fresh start knows of nothing to report, except a
+                        // worker that waits for its brief: Claude Code is
+                        // `idle` before its first turn, and `done` after one.
                         w.since = now;
-                        w.printed = fresh;
+                        w.printed = fresh && row.state != "idle";
                         w.ready = was.as_deref().is_none_or(|s| s == "starting")
                             && !(late && row.state == "done")
                             // Not one that goes on after it was suspended.
@@ -261,6 +274,11 @@ impl Tracker {
                 out.push(format!("{} exited", w.name()));
             }
             w.exited = row.exited;
+            let stuck = row.stuck.unwrap_or(w.stuck && row.state == "starting");
+            if stuck && !w.stuck {
+                out.push(format!("{} blocked: {NO_STATUS}", w.name()));
+            }
+            w.stuck = stuck;
             if w.held() && now.saturating_sub(w.since) >= SETTLE {
                 out.push(stop_line(&w, reports));
                 w.printed = true;
@@ -632,6 +650,7 @@ mod tests {
             task: None,
             meta: Meta::default(),
             exited: None,
+            stuck: None,
             host: None,
         }
     }
@@ -754,7 +773,7 @@ mod tests {
         let dir = reports_dir("older");
         std::fs::write(dir.join("w-a#1.md"), "w-a#1 succeeded\n").unwrap();
         let mut t = Tracker::default();
-        t.diff(&[row("a", "idle", "")], 0, Some(&dir));
+        t.diff(&[row("a", "done", "")], 0, Some(&dir));
         let later = now() + 60;
         t.diff(&[row("a", "working", "")], later, Some(&dir));
         t.diff(&[row("a", "idle", "")], later, Some(&dir));
@@ -1711,6 +1730,224 @@ mod tests {
             at_prompt(&rex);
             assert_eq!(f.tick(&mut ok, 340), ["fix exited"]);
             assert!(f.done(340));
+        }
+
+        const MODES: &str = "block:a modes";
+        const TITLE: &str = "block:a title";
+        const STUCK: &str = "fix blocked: no status yet, read its screen";
+
+        /// What Rex answers for `block:a`'s terminal modes: as Claude Code
+        /// has them in a startup dialog, or before it shows anything.
+        fn dialog(rex: &Fake, shown: bool) {
+            let paste = json!({"name": "bracketed_paste", "number": 2004, "set": shown});
+            rex.on(MODES, json!({ "modes": [paste] }));
+            // The shell it was started from may have set one.
+            rex.on(TITLE, json!({"title": "~/repo", "owner": {"pid": 7}}));
+        }
+
+        /// The lines of a tick every second, with their times.
+        fn ticks(f: &mut Follow, times: std::ops::Range<u64>) -> Vec<(u64, String)> {
+            let mut out = Vec::new();
+            for now in times {
+                out.extend(f.tick(&mut ok, now).into_iter().map(|line| (now, line)));
+            }
+            out
+        }
+
+        #[test]
+        fn a_worker_stuck_in_a_dialog_without_a_status_is_reported_once() {
+            // After the folder prompt, or as the first thing it shows, in a
+            // worker started before `events` or after.
+            for start in ["cleared", "first", "spawned"] {
+                let rex = server("block:a", "fix");
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                match start {
+                    "first" => records_by(&rex, 8, true, None),
+                    "spawned" => rex.on("session.list_blocks", json!({"blocks": []})),
+                    _ => {}
+                }
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                match start {
+                    "cleared" => drop(f.message(removed(ALL, "clear"), 100).unwrap()),
+                    "spawned" => {
+                        records_by(&rex, 8, true, None);
+                        let created = labelled("block_created", "block:a", "fix");
+                        f.message((0, 1, created), 100).unwrap();
+                        f.message((0, 1, meta_record("block:a")), 100).unwrap();
+                    }
+                    _ => {}
+                }
+                assert_eq!(ticks(&mut f, 100..400), [(130, STUCK.into())], "{start}");
+                // Answered.
+                f.message(root("idle", None), 400).unwrap();
+                assert_eq!(f.tick(&mut ok, 410), ["fix ready"]);
+                // The next wait is another one.
+                f.message(removed(ALL, "clear"), 500).unwrap();
+                assert_eq!(ticks(&mut f, 500..700), [(530, STUCK.into())]);
+            }
+        }
+
+        #[test]
+        fn a_new_worker_that_quits_before_any_status_exited() {
+            let rex = server("block:a", "fix");
+            rex.on("session.list_blocks", json!({"blocks": []}));
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            let created = labelled("block_created", "block:a", "fix");
+            f.message((0, 1, created), 100).unwrap();
+            f.message((0, 1, meta_record("block:a")), 100).unwrap();
+            assert!(ticks(&mut f, 100..115).is_empty());
+            // In a pane whose shell stays.
+            at_prompt(&rex);
+            let lines = ticks(&mut f, 115..140);
+            assert_eq!(lines, [(120, "fix exited".into())]);
+        }
+
+        #[test]
+        fn a_second_dialog_without_a_status_is_reported_too() {
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(ALL, "clear"), 100).unwrap();
+            assert_eq!(ticks(&mut f, 100..161).len(), 1);
+            dialog(&rex, false);
+            assert!(ticks(&mut f, 161..200).is_empty());
+            dialog(&rex, true);
+            assert_eq!(ticks(&mut f, 200..400), [(250, STUCK.into())]);
+        }
+
+        #[test]
+        fn a_worker_that_only_starts_slowly_is_not_blocked() {
+            // Nothing shown for minutes; then a dialog, answered at once; then
+            // its main screen, long before the status that goes with it.
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, false);
+            records_by(&rex, 8, true, None);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..400).is_empty());
+            assert!(!f.done(400));
+            dialog(&rex, true);
+            assert!(ticks(&mut f, 400..430).is_empty());
+            dialog(&rex, false);
+            assert!(ticks(&mut f, 430..500).is_empty());
+            dialog(&rex, true);
+            rex.on(TITLE, json!({"title": "Claude Code", "owner": {"pid": 8}}));
+            assert!(ticks(&mut f, 500..700).is_empty());
+            f.message(root("idle", None), 700).unwrap();
+            assert_eq!(f.tick(&mut ok, 710), ["fix ready"]);
+        }
+
+        #[test]
+        fn a_program_that_never_sends_a_status_is_not_blocked() {
+            let front = |name: &str, argv0: &str| json!({"pid": 8, "name": name, "argv0": argv0});
+            let on = json!({"name": "bracketed_paste", "number": 2004, "set": true});
+            for front in [
+                front("bash", "bash"),
+                front("zsh", "-zsh"),
+                front("make", "make"),
+                front("bash", "/tmp/claude.sh"),
+                front("python3.13", "python3"),
+            ] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                rex.on(PROCESS, json!({"child": front, "foreground": front}));
+                rex.on(MODES, json!({ "modes": [on] }));
+                rex.on(TITLE, json!({"title": ""}));
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert!(ticks(&mut f, 100..300).is_empty(), "{front}");
+                assert!(!f.done(300));
+            }
+            // Nor is Claude Code when Rex doesn't say how its terminal is.
+            for answer in [None, Some(json!({})), Some(json!({"modes": null}))] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                match answer {
+                    Some(answer) => rex.on(MODES, answer),
+                    None => rex.fail(TITLE),
+                }
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert!(ticks(&mut f, 100..300).is_empty());
+            }
+        }
+
+        #[test]
+        fn a_restart_reports_a_stuck_worker_unless_the_last_run_did() {
+            for meta in [true, false] {
+                for reported in [true, false] {
+                    let dir = reports_dir("restart-stuck");
+                    let rex = server("block:a", "fix");
+                    claude_in_front(&rex);
+                    dialog(&rex, true);
+                    let mut f = alone(&rex);
+                    f.start(&mut ok, 100).unwrap();
+                    f.message(removed(ALL, "clear"), 100).unwrap();
+                    let until = if reported { 140 } else { 115 };
+                    assert_eq!(ticks(&mut f, 100..until).len(), usize::from(reported));
+                    records_by(&rex, 8, meta, None);
+                    let mut next = rerun(&rex, &f, &dir);
+                    assert!(next.start(&mut ok, 150).unwrap().is_empty());
+                    let want: &[_] = if reported {
+                        &[]
+                    } else {
+                        &[(180, STUCK.to_owned())]
+                    };
+                    assert_eq!(ticks(&mut next, 150..300), want, "{meta} {reported}");
+                    next.message(root("idle", None), 300).unwrap();
+                    assert_eq!(next.tick(&mut ok, 310), ["fix ready"]);
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
+        #[test]
+        fn a_restart_does_not_take_a_program_without_a_dialog_for_the_worker() {
+            let dir = reports_dir("restart-no-dialog");
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            dialog(&rex, false);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(ALL, "clear"), 100).unwrap();
+            records_by(&rex, 8, false, None);
+            let mut next = rerun(&rex, &f, &dir);
+            assert!(next.start(&mut ok, 150).unwrap().is_empty());
+            assert!(ticks(&mut next, 150..195).is_empty());
+            assert!(next.feeds[0].model.rows(195).is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_worker_already_at_its_first_prompt_is_ready() {
+            for (state, want) in [
+                ("idle", &["fix ready"][..]),
+                ("done", &[]),
+                ("working", &[]),
+            ] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, Some(state));
+                let mut f = alone(&rex);
+                assert!(f.start(&mut ok, 100).unwrap().is_empty());
+                assert!(f.tick(&mut ok, 109).is_empty());
+                assert_eq!(f.tick(&mut ok, 110), want, "{state}");
+                assert!(ticks(&mut f, 111..200).is_empty());
+                // Briefed before the line was due.
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                f.message(root("working", None), 105).unwrap();
+                assert!(ticks(&mut f, 105..200).is_empty());
+            }
         }
 
         #[test]

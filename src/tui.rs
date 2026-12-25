@@ -1976,6 +1976,7 @@ mod tests {
             host: None,
             meta: Meta::default(),
             exited: None,
+            stuck: None,
         }
     }
 
@@ -2563,6 +2564,7 @@ mod tests {
             host: None,
             meta: Meta::default(),
             exited: None,
+            stuck: None,
         }
     }
 

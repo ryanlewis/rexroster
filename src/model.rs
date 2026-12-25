@@ -49,6 +49,9 @@ const HOLD_SECS: u64 = 10;
 /// How long Rex is asked that every [`HOLD_SECS`], and not every
 /// [`RETRY_MAX_SECS`].
 const ASK_OFTEN_SECS: u64 = 60;
+/// How long Claude Code may go without a status in a startup dialog before it
+/// counts as stuck there.
+const STUCK_SECS: u64 = 30;
 
 /// One program-status record.
 #[derive(Debug, Clone, PartialEq)]
@@ -235,7 +238,8 @@ impl Retry {
     }
 }
 
-/// When to ask Rex whether a worker's program is gone.
+/// When to ask Rex whether a worker's program is gone or stuck, and what was
+/// found.
 #[derive(Debug, Clone, Copy)]
 struct Ask {
     /// Since when it isn't known to run, in Unix seconds.
@@ -244,12 +248,22 @@ struct Ask {
     at: u64,
     /// Whether its records were removed, and not just never seen.
     cleared: bool,
+    /// Whether the last look found it in a startup dialog.
+    dialog: bool,
+    /// See [`Row::stuck`].
+    stuck: Option<bool>,
 }
 
 impl Ask {
     fn from(since: u64, cleared: bool) -> Self {
         let at = since + HOLD_SECS;
-        Self { since, at, cleared }
+        Self {
+            since,
+            at,
+            cleared,
+            dialog: false,
+            stuck: None,
+        }
     }
 
     /// Asked at `now`, and it wasn't gone.
@@ -258,6 +272,22 @@ impl Ask {
         let wait = if often { HOLD_SECS } else { RETRY_MAX_SECS };
         Self {
             at: now + wait,
+            ..self
+        }
+    }
+
+    /// Take what a look at `now` found. One look may have caught a dialog that
+    /// was being answered, so it takes two in a row.
+    fn looked(self, dialog: bool, now: u64) -> Self {
+        let long = now.saturating_sub(self.since) >= STUCK_SECS;
+        let stuck = match dialog {
+            true if self.dialog && long => Some(true),
+            true => self.stuck,
+            false => Some(false),
+        };
+        Self {
+            dialog,
+            stuck,
             ..self
         }
     }
@@ -387,7 +417,9 @@ impl Block {
         let named = (id == "meta").then(|| Meta::from_record(&record));
         if let Some(meta) = named.flatten() {
             self.meta = Some(meta);
-            (self.recalled, self.ask, self.forget) = (None, None, None);
+            (self.recalled, self.forget) = (None, None);
+            // Until a root record shows that its program runs.
+            self.ask = Some(Ask::from(now, false));
         } else if self.forget.is_some() {
             // Another program's, unless the worker's was only suspended.
             let pid = self.meta.as_ref().and_then(|m| m.pid);
@@ -459,9 +491,25 @@ impl Block {
 /// Whether nothing of the worker's program, `pid` if known, is left in its
 /// pane. `None` without an answer, which doesn't make it gone: losing a worker
 /// is worse than listing one too many.
-fn is_gone(rex: &dyn Rex, session: &str, block: &str, pid: Option<u64>) -> Option<bool> {
-    let process = rex.block_call(session, block, "process").ok()?;
-    Some(rex::is_gone(&process, pid))
+fn is_gone(process: Option<&Value>, pid: Option<u64>) -> Option<bool> {
+    Some(rex::is_gone(process?, pid))
+}
+
+/// Whether the worker is Claude Code in a startup dialog. `None` without an
+/// answer. A program that can't be told to be Claude Code never is: it may
+/// never set a status. Nor is Claude Code while it loads, or once it has set
+/// the terminal's title: it does that with its main screen, and on a busy
+/// machine its status can come long after.
+fn in_dialog(rex: &dyn Rex, session: &str, block: &str, process: Option<&Value>) -> Option<bool> {
+    if !rex::claude_in_front(process?) {
+        return Some(false);
+    }
+    let modes = rex.block_call(session, block, "modes").ok()?;
+    if !rex::takes_pastes(&modes) {
+        return Some(false);
+    }
+    let title = rex.block_call(session, block, "title").ok()?;
+    Some(title["owner"]["pid"] != process?["foreground"]["pid"])
 }
 
 /// The records in a `program_status` answer, with their ids. Entries
@@ -500,6 +548,9 @@ pub struct Row {
     pub meta: Meta,
     /// Set once its program ended, or with `false` may have.
     pub exited: Option<bool>,
+    /// Whether it is stuck in a startup dialog without a status. `None` while
+    /// that isn't known.
+    pub stuck: Option<bool>,
     /// The source the worker runs in, for a worker outside the lead's own
     /// session: see [`crate::source::Source::name`].
     pub host: Option<String>,
@@ -731,7 +782,8 @@ impl Model {
         let gone = if other {
             Some(true)
         } else {
-            is_gone(rex, session, id, pid)
+            let process = rex.block_call(session, id, "process").ok();
+            is_gone(process.as_ref(), pid)
         };
         if gone == Some(true) {
             block.gone(now);
@@ -742,7 +794,8 @@ impl Model {
 
     /// Ask whether the program is gone of each worker that nothing has shown to
     /// run for a while. It may wait in a dialog: Claude Code has more
-    /// after its folder prompt, and sets no record for them. Those not reached
+    /// after its folder prompt, and sets no record for them, so look for one if
+    /// it holds no root record. Those not reached
     /// within [`RETRY_PASS`] of `start`, when it was `now`, wait for the next
     /// pass.
     fn ask(&mut self, rex: &dyn Rex, session: &str, now: u64, start: Instant) {
@@ -760,11 +813,21 @@ impl Model {
             let block = self.blocks.get_mut(&id).expect("listed above");
             let known = block.meta.as_ref().or(block.recalled.as_ref());
             let pid = known.and_then(|m| m.pid);
-            if is_gone(rex, session, &id, pid) == Some(true) {
+            let process = rex.block_call(session, &id, "process").ok();
+            if is_gone(process.as_ref(), pid) == Some(true) {
                 block.gone(now);
-            } else {
-                let asked = now + start.elapsed().as_secs();
-                block.ask = block.ask.map(|a| a.again(asked));
+                continue;
+            }
+            let rootless = !block.records.contains_key("");
+            let dialog = rootless.then(|| in_dialog(rex, session, &id, process.as_ref()));
+            let asked = now + start.elapsed().as_secs();
+            block.ask = block.ask.map(|a| {
+                let a = a.again(asked);
+                dialog.flatten().map_or(a, |d| a.looked(d, asked))
+            });
+            // It shows no record, but it is the worker it was.
+            if block.ask.is_some_and(|a| a.stuck == Some(true)) {
+                block.meta = block.meta.take().or(block.recalled.take());
             }
         }
     }
@@ -944,6 +1007,7 @@ impl Model {
                         .forget
                         .map(|_| true)
                         .or(b.ask.filter(|a| a.cleared).map(|_| false)),
+                    stuck: b.ask.and_then(|a| a.stuck),
                     host: None,
                 }
             })
@@ -1929,6 +1993,7 @@ mod tests {
                     pid: None,
                 },
                 exited: None,
+                stuck: None,
             }]
         );
         // The lead is never asked for its status.
