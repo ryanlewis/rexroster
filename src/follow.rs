@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use crate::events::Event;
 use crate::feed::{Connect, Feed, Message, Streams};
 use crate::model::{Model, Row};
 use crate::rex;
@@ -163,18 +164,17 @@ impl Tracker {
     /// again within that drops it.
     #[cfg(test)]
     fn diff(&mut self, rows: &[Row], now: u64, reports: Option<&Path>) -> Vec<String> {
-        self.diff_keeping(rows, now, reports, &[])
+        self.diff_keeping(rows, now, reports, |_| false)
     }
 
-    /// [`Tracker::diff`], except that a worker whose key starts with one of
-    /// `unknown` is not taken for closed when it is missing from `rows`: its
-    /// source hasn't been listed yet.
+    /// [`Tracker::diff`], except that a worker whose key is `unknown` is not
+    /// taken for closed when it is missing from `rows`.
     fn diff_keeping(
         &mut self,
         rows: &[Row],
         now: u64,
         reports: Option<&Path>,
-        unknown: &[String],
+        unknown: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let mut out = Vec::new();
         let fresh = !self.primed;
@@ -228,7 +228,7 @@ impl Tracker {
             .seen
             .keys()
             .filter(|b| !rows.iter().any(|r| &r.block == *b))
-            .filter(|b| !unknown.iter().any(|p| b.starts_with(p.as_str())))
+            .filter(|b| !unknown(b))
             .cloned()
             .collect();
         gone.sort();
@@ -247,6 +247,15 @@ impl Tracker {
             });
         }
         out
+    }
+
+    /// Give the worker `block` its label if none of its rows had one.
+    fn name(&mut self, block: &str, label: &str) {
+        if let Some(w) = self.seen.get_mut(block)
+            && w.label.is_empty()
+        {
+            label.clone_into(&mut w.label);
+        }
     }
 }
 
@@ -328,6 +337,15 @@ fn check_reports(dir: &Path) -> Result<()> {
 /// The line printed, before failing, when the lead's own event stream ends.
 const ENDED: &str = "rexroster events: the rex event stream ended";
 
+/// The tracker's key for `block` in the feed at `index`. Block ids need only
+/// be unique on their own server.
+fn key(index: usize, feed: &Feed, block: &str) -> String {
+    match index {
+        0 => block.to_owned(),
+        _ => source::qualify(feed.source.name(), block),
+    }
+}
+
 /// The lead's workers in every source, and the lines their changes make.
 struct Follow<'a> {
     /// The lead's own session first, then the other sources.
@@ -368,6 +386,11 @@ impl<'a> Follow<'a> {
     /// an error; another source's end is a line, and it is retried.
     fn message(&mut self, (i, generation, event): Message, now: u64) -> Result<Vec<String>> {
         let mut out = Vec::new();
+        if let Some(feed) = self.feeds.get(i)
+            && let Some(Event::BlockClosed(block, Some(label))) = &event
+        {
+            self.tracker.name(&key(i, feed, block), label);
+        }
         if let Some(feed) = self.feeds.get_mut(i)
             && feed.take(generation, event, now)
         {
@@ -381,10 +404,13 @@ impl<'a> Follow<'a> {
         Ok(out)
     }
 
-    /// A quiet moment: reconnect lost sources that are due, and let held
-    /// stops settle.
+    /// What is due whether or not an event came: reconnect lost sources,
+    /// make failed calls again, and let held stops settle.
     fn tick(&mut self, connect: &mut Connect, now: u64) -> Vec<String> {
         let mut out = self.reconnect(connect, now);
+        for feed in &mut self.feeds {
+            feed.retry(now);
+        }
         out.extend(self.diff(now));
         out
     }
@@ -410,26 +436,29 @@ impl<'a> Follow<'a> {
 
     fn diff(&mut self, now: u64) -> Vec<String> {
         // A source never listed (down since the start) says nothing about
-        // the workers a restored tracker knew there.
-        let unknown: Vec<String> = self
+        // the workers a restored tracker knew there, nor does a block whose
+        // records can't be read.
+        let unlisted: Vec<String> = self
             .feeds
             .iter()
             .skip(1)
             .filter(|f| !f.model.listed())
             .map(|f| source::qualify(f.source.name(), ""))
             .collect();
+        let mut unread = Vec::new();
         let mut rows = Vec::new();
         for (i, feed) in self.feeds.iter().enumerate() {
+            unread.extend(feed.model.unread().map(|b| key(i, feed, b)));
             for mut row in feed.rows(now, i == 0) {
-                // Block ids need only be unique on their own server.
-                if let Some(host) = &row.host {
-                    row.block = source::qualify(host, &row.block);
-                }
+                row.block = key(i, feed, &row.block);
                 rows.push(row);
             }
         }
+        let unknown = |b: &str| {
+            unlisted.iter().any(|host| b.starts_with(host)) || unread.iter().any(|u| u == b)
+        };
         self.tracker
-            .diff_keeping(&rows, now, self.reports.as_deref(), &unknown)
+            .diff_keeping(&rows, now, self.reports.as_deref(), unknown)
     }
 }
 
@@ -493,10 +522,9 @@ pub fn run(
         }
         let lines = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(message) => match follow.message(message, now()) {
-                // A source that is due a reconnect gets it even while
-                // others are busy.
+                // What is due gets done even while events keep coming.
                 Ok(mut lines) => {
-                    lines.extend(follow.reconnect(&mut connect, now()));
+                    lines.extend(follow.tick(&mut connect, now()));
                     lines
                 }
                 Err(err) => {
@@ -954,11 +982,11 @@ mod tests {
                 bert.params("session.list_blocks")[0]["session_id"],
                 "session:away"
             );
-            f.message((0, 1, Some(Event::BlockClosed("block:a".into()))), 30)
+            f.message((0, 1, Some(Event::BlockClosed("block:a".into(), None))), 30)
                 .unwrap();
             assert!(!f.done(30), "bert still has a worker");
             assert_eq!(
-                f.message((1, 1, Some(Event::BlockClosed("block:b".into()))), 31)
+                f.message((1, 1, Some(Event::BlockClosed("block:b".into(), None))), 31)
                     .unwrap(),
                 ["bert/docs closed"]
             );
@@ -977,7 +1005,7 @@ mod tests {
             );
             // Its worker is neither closed nor forgotten while it is down.
             assert_eq!(
-                f.message((0, 1, Some(Event::BlockClosed("block:a".into()))), 12)
+                f.message((0, 1, Some(Event::BlockClosed("block:a".into(), None))), 12)
                     .unwrap(),
                 ["fix closed"]
             );
@@ -1066,6 +1094,196 @@ mod tests {
             let mut f = follow(&local, &bert);
             f.start(&mut ok, 10).unwrap();
             assert!(f.message((0, 1, None), 11).is_err());
+        }
+
+        /// An event as Rex sends it: `kind` for `block`, with its label.
+        fn labelled(kind: &str, block: &str, label: &str) -> Option<Event> {
+            let event = json!({"type": kind, "payload": {"block_id": block, "label": label}});
+            let line = json!({"type": "session_event", "payload": {"event": event}});
+            crate::events::parse(&line.to_string())
+        }
+
+        fn meta_record(block: &str) -> Option<Event> {
+            Some(Event::Status {
+                block: block.into(),
+                id: "meta".into(),
+                record: Record {
+                    app: "rexlead".into(),
+                    state: "idle".into(),
+                    msg: Some(json!({ "lead": LEAD }).to_string()),
+                    updated_at: None,
+                },
+            })
+        }
+
+        /// Only the lead's own session.
+        fn alone(rex: &Fake) -> Follow<'_> {
+            let source = Source::parse(":session:home").unwrap();
+            let feed = Feed::new(source, rex, Model::new(LEAD.into(), None, 0));
+            Follow::new(vec![feed], Tracker::default(), None)
+        }
+
+        fn ok(_: usize, _: &Source, _: u64) -> Result<()> {
+            Ok(())
+        }
+
+        const STATUS: &str = "block:a program_status";
+
+        /// `block:a`'s worker, waiting on a prompt.
+        fn block_a(rex: &Fake) {
+            let meta = json!({"lead": LEAD, "task": "t"}).to_string();
+            rex.on(
+                STATUS,
+                json!({"records": [
+                    {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+                    {"app": "claude-code", "state": "blocked", "msg": "Allow?"},
+                ]}),
+            );
+        }
+
+        #[test]
+        fn a_worker_whose_status_call_failed_is_read_again_without_an_event() {
+            let rex = server("block:a", "fix");
+            block_a(&rex);
+            rex.fail(STATUS);
+            let mut f = alone(&rex);
+            assert!(f.start(&mut ok, 100).unwrap().is_empty());
+            rex.heal();
+            assert_eq!(f.tick(&mut ok, 101), ["fix blocked: Allow?"]);
+            // Once read, it isn't asked for again.
+            for now in 102..200 {
+                assert!(f.tick(&mut ok, now).is_empty());
+            }
+            assert_eq!(rex.params(STATUS).len(), 2);
+        }
+
+        #[test]
+        fn a_retry_keeps_what_events_brought_since_the_call_failed() {
+            let rex = server("block:a", "fix");
+            rex.fail(STATUS);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            // No meta record yet, so not known to be a worker.
+            let blocked = (0, 1, status("block:a", "blocked", Some("Allow?")));
+            assert!(f.message(blocked, 100).unwrap().is_empty());
+            rex.heal();
+            assert_eq!(f.tick(&mut ok, 101), ["fix blocked: Allow?"]);
+        }
+
+        #[test]
+        fn a_block_that_always_fails_is_asked_ever_less_often_and_stops_holding_the_exit() {
+            let rex = server("block:a", "fix");
+            rex.fail(STATUS);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            let (mut asked, mut done) = (Vec::new(), None);
+            for now in 101..=240 {
+                let before = rex.params(STATUS).len();
+                assert!(f.tick(&mut ok, now).is_empty());
+                if rex.params(STATUS).len() > before {
+                    asked.push(now - 100);
+                }
+                if f.done(now) {
+                    done.get_or_insert(now - 100);
+                }
+            }
+            assert_eq!(asked, [1, 3, 7, 15, 31, 61, 91, 121]);
+            assert_eq!(done, Some(60));
+        }
+
+        #[test]
+        fn a_remembered_worker_is_closed_only_once_its_block_is_gone() {
+            let dir = reports_dir("unread");
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            f.reports = Some(dir.clone());
+            f.start(&mut ok, 100).unwrap();
+            let tracker = restart(&f.tracker, &dir);
+            local.fail(STATUS);
+            bert.fail("block:b program_status");
+            let mut f = follow(&local, &bert);
+            f.tracker = tracker;
+            f.reports = Some(dir.clone());
+            assert!(f.start(&mut ok, 110).unwrap().is_empty());
+            // However long the calls fail, while the block is there.
+            for now in 111..300 {
+                assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+            }
+            let closed = labelled("block_closed", "block:a", "fix");
+            assert_eq!(f.message((0, 1, closed), 300).unwrap(), ["fix closed"]);
+            // A listing without it says the same.
+            bert.on("session.list_blocks", json!({"blocks": []}));
+            assert_eq!(
+                f.message((1, 1, Some(Event::ViewChanged)), 301).unwrap(),
+                ["bert/docs closed"]
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_failed_listing_is_tried_again_without_an_event() {
+            let rex = Fake::default();
+            rex.on("session.list_blocks", json!({"blocks": []}));
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            block_a(&rex);
+            rex.fail("session.list_blocks");
+            // The view changes more than once as a worker starts: that
+            // doesn't put the next try off.
+            for _ in 0..5 {
+                f.message((0, 1, Some(Event::ViewChanged)), 100).unwrap();
+            }
+            assert!(f.tick(&mut ok, 101).is_empty());
+            assert!(f.tick(&mut ok, 102).is_empty());
+            assert_eq!(rex.params("session.list_blocks").len(), 7);
+            rex.heal();
+            rex.on(
+                "session.list_blocks",
+                json!({"blocks": [{"block_id": "block:a", "label": "fix"}]}),
+            );
+            assert_eq!(f.tick(&mut ok, 103), ["fix blocked: Allow?"]);
+            for now in 104..200 {
+                f.tick(&mut ok, now);
+            }
+            assert_eq!(rex.params("session.list_blocks").len(), 8);
+        }
+
+        #[test]
+        fn lines_carry_the_label_rex_gave_with_the_event() {
+            let rex = Fake::default();
+            rex.on("session.list_blocks", json!({"blocks": []}));
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            let mut lines = |event| f.message((0, 1, event), 100).unwrap();
+            // The listing fails as it is created.
+            rex.fail("session.list_blocks");
+            assert!(lines(labelled("block_created", "block:a", "fix")).is_empty());
+            assert!(lines(meta_record("block:a")).is_empty());
+            assert_eq!(
+                lines(status("block:a", "blocked", Some("Allow?"))),
+                ["fix blocked: Allow?"]
+            );
+            // It has gone again by the time it is listed.
+            rex.heal();
+            assert_eq!(
+                lines(labelled("block_created", "block:b", "docs")),
+                ["fix closed"]
+            );
+            assert!(lines(meta_record("block:b")).is_empty());
+            assert_eq!(
+                lines(status("block:b", "blocked", Some("Push?"))),
+                ["docs blocked: Push?"]
+            );
+            assert_eq!(
+                lines(labelled("block_closed", "block:b", "docs")),
+                ["docs closed"]
+            );
+            // Rex names it only as it closes.
+            assert!(lines(meta_record("block:c")).is_empty());
+            assert_eq!(
+                lines(labelled("block_closed", "block:c", "late")),
+                ["late closed"]
+            );
         }
 
         #[test]

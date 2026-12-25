@@ -571,6 +571,7 @@ impl App<'_> {
             }
             self.sync(needs);
             self.reconnect(now());
+            self.retry(now());
         }
     }
 
@@ -661,6 +662,16 @@ impl App<'_> {
                 self.probing[i] = true;
                 (self.probe)(i, &feed.source);
             }
+        }
+    }
+
+    /// Make the calls that failed in any source again, once due.
+    fn retry(&mut self, now: u64) {
+        if let Some(listed) = self.model.retry(self.rex, &self.session, now) {
+            self.report(listed);
+        }
+        for feed in &mut self.remotes {
+            feed.retry(now);
         }
     }
 
@@ -2267,7 +2278,8 @@ mod tests {
         pin::write(&a.pin, "lead name").unwrap();
         a.model.refresh(rex, "s", now()).unwrap();
         live_worker(&mut a);
-        a.model.apply(Event::BlockClosed("block:w".into()), now());
+        a.model
+            .apply(Event::BlockClosed("block:w".into(), None), now());
         assert!(a.model.should_exit(now()));
         a
     }
@@ -2412,7 +2424,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(!a.confirm_exit(t0, &rx));
         // A spawn made a block whose event hasn't been handled yet.
-        tx.send(Msg::Rex(Some(Event::BlockCreated("block:w2".into()))))
+        tx.send(Msg::Rex(Some(Event::BlockCreated("block:w2".into(), None))))
             .unwrap();
         tx.send(Msg::Term(TermEvent::FocusGained)).unwrap();
         assert!(!a.confirm_exit(t0 + EXIT_UNCONFIRMED_AFTER, &rx));
@@ -2482,7 +2494,8 @@ mod tests {
         );
         assert!(!a.confirm_exit(t0 + Duration::from_secs(20), &rx));
         // It closes and the listing fails again: the wait starts over.
-        a.model.apply(Event::BlockClosed("block:w2".into()), now());
+        a.model
+            .apply(Event::BlockClosed("block:w2".into(), None), now());
         assert!(a.model.should_exit(now()));
         rex.fail("session.list_blocks");
         let t1 = t0 + EXIT_UNCONFIRMED_AFTER + Duration::from_secs(1);
@@ -2606,7 +2619,8 @@ mod tests {
         assert!(a.shown_error().is_some());
         assert_eq!(a.rows(now()).len(), 2);
         // The local worker closing doesn't end the roster while bert's lives.
-        a.model.apply(Event::BlockClosed("block:a".into()), now());
+        a.model
+            .apply(Event::BlockClosed("block:a".into(), None), now());
         assert!(!a.done(now()));
         // Not probed again before RETRY_SECS; an unanswered probe waits.
         a.reconnect(now());
@@ -2622,7 +2636,7 @@ mod tests {
         assert!(a.remotes[0].live);
         assert_eq!(a.shown_error(), None);
         assert_eq!(a.remotes[0].generation, 2);
-        a.on_feed((0, 2, Some(Event::BlockClosed("block:b".into()))));
+        a.on_feed((0, 2, Some(Event::BlockClosed("block:b".into(), None))));
         assert!(a.done(now()));
     }
 
@@ -2889,7 +2903,7 @@ mod tests {
         // One batch: the worker closes, then Enter and a double-click on the
         // rows drawn before.
         let mut needs = Needs::default();
-        let closed = Msg::Rex(Some(Event::BlockClosed("block:a".into())));
+        let closed = Msg::Rex(Some(Event::BlockClosed("block:a".into(), None)));
         a.handle(closed, &rows, &mut needs).unwrap();
         a.handle(Msg::Term(key(KeyCode::Enter)), &rows, &mut needs)
             .unwrap();
@@ -5120,7 +5134,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         for msg in [
             Msg::Rex(Some(Event::SessionLabel("x".into()))),
-            Msg::Rex(Some(Event::BlockCreated("block:w".into()))),
+            Msg::Rex(Some(Event::BlockCreated("block:w".into(), None))),
             // No other source: these find nothing to update.
             Msg::Feed((0, 0, None)),
             Msg::Reachable(0, Ok(())),
@@ -5164,6 +5178,44 @@ mod tests {
         res.unwrap();
         assert_eq!(rex.params("session.view").len(), 2);
         assert!(start.elapsed() < IDLE_TICK, "woke before the tick");
+    }
+
+    #[test]
+    fn the_loop_reads_again_what_failed_without_an_event() {
+        let rex = Fake::default();
+        rex.on(
+            "session.list_blocks",
+            json!({"blocks": [{"block_id": "block:a", "label": "fix", "placement": "detached"}]}),
+        );
+        let meta = json!({"lead": "block:lead"}).to_string();
+        rex.on(
+            "block:a program_status",
+            json!({"records": [{"id": "meta", "app": "rexlead", "state": "idle", "msg": meta}]}),
+        );
+        let dir = crate::lock::temp_dir("tui-run-reread");
+        let mut a = starting(&rex, &dir);
+        rex.fail("block:a program_status");
+        a.model.refresh(&rex, "s", now()).unwrap();
+        rex.fail("session.list_blocks");
+        a.sync(Needs {
+            blocks: true,
+            view: false,
+        });
+        assert!(a.error.is_some());
+        rex.heal();
+        // Nothing arrives until q, after the retries are due.
+        let (tx, rx) = mpsc::channel();
+        let quit = tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3500));
+            let _ = quit.send(Msg::Term(press('q')));
+        });
+        let (res, screen) = run_loop(&mut a, &tx, &rx);
+        res.unwrap();
+        assert!(screen.contains("fix"), "{screen}");
+        assert_eq!(a.error, None);
+        assert_eq!(rex.params("block:a program_status").len(), 2);
+        assert_eq!(rex.params("session.list_blocks").len(), 3);
     }
 
     #[test]
@@ -5213,7 +5265,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         // A worker starts while every listing fails; Enter and q wait behind it.
         for msg in [
-            Msg::Rex(Some(Event::BlockCreated("block:a".into()))),
+            Msg::Rex(Some(Event::BlockCreated("block:a".into(), None))),
             Msg::Rex(Some(Event::Status {
                 block: "block:a".into(),
                 id: "meta".into(),
@@ -5250,7 +5302,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         // A worker started meanwhile keeps the roster; the q queued behind it
         // is handled from the held messages, without waiting.
-        tx.send(Msg::Rex(Some(Event::BlockCreated("block:w".into()))))
+        tx.send(Msg::Rex(Some(Event::BlockCreated("block:w".into(), None))))
             .unwrap();
         tx.send(Msg::Term(press('q'))).unwrap();
         let (res, _) = run_loop(&mut a, &tx, &rx);

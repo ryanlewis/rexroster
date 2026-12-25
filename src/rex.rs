@@ -153,16 +153,17 @@ pub fn session_of_block(rex: &dyn Rex, block: &str) -> Result<String> {
     )
 }
 
+/// The session's blocks. An answer without a `blocks` array is an error: an
+/// empty session has an empty one.
 pub fn list_blocks(rex: &dyn Rex, session: &str) -> Result<Vec<BlockInfo>> {
     let v = rex.call("session.list_blocks", json!({ "session_id": session }))?;
-    Ok(parse_blocks(&v))
+    parse_blocks(&v).context("session.list_blocks answered without blocks")
 }
 
-pub fn parse_blocks(v: &Value) -> Vec<BlockInfo> {
-    v["blocks"]
-        .as_array()
-        .into_iter()
-        .flatten()
+fn parse_blocks(v: &Value) -> Option<Vec<BlockInfo>> {
+    let blocks = v["blocks"]
+        .as_array()?
+        .iter()
         .filter_map(|b| {
             Some(BlockInfo {
                 id: b["block_id"].as_str()?.to_owned(),
@@ -170,7 +171,8 @@ pub fn parse_blocks(v: &Value) -> Vec<BlockInfo> {
                 placed: b["placement"].as_str() != Some("detached"),
             })
         })
-        .collect()
+        .collect();
+    Some(blocks)
 }
 
 /// The window that holds a block, from a `session.view` snapshot.
@@ -354,12 +356,11 @@ pub mod fake {
             if self.failing.borrow().iter().any(|m| m == key) {
                 bail!("{key}: boom");
             }
-            Ok(self
-                .responses
-                .borrow()
-                .get(key)
-                .cloned()
-                .unwrap_or(Value::Null))
+            let answer = self.responses.borrow().get(key).cloned();
+            Ok(answer.unwrap_or_else(|| match key {
+                "session.list_blocks" => json!({"blocks": []}),
+                _ => Value::Null,
+            }))
         }
 
         pub fn on(&self, method: &str, response: Value) {
@@ -396,6 +397,9 @@ pub mod fake {
             self.calls
                 .borrow_mut()
                 .push((key.clone(), Value::String(block.to_owned())));
+            if let Some(effect) = self.effects.borrow().get(&key) {
+                effect(self);
+            }
             self.answer(&key)
         }
     }
@@ -405,6 +409,17 @@ pub mod fake {
 mod tests {
     use super::*;
     use fake::Fake;
+
+    #[test]
+    fn a_listing_without_blocks_is_an_error() {
+        let rex = Fake::default();
+        for answer in [Value::Null, json!({}), json!({"blocks": null})] {
+            rex.on("session.list_blocks", answer.clone());
+            assert!(list_blocks(&rex, "s").is_err(), "{answer}");
+        }
+        rex.on("session.list_blocks", json!({"blocks": []}));
+        assert_eq!(list_blocks(&rex, "s").unwrap(), []);
+    }
 
     #[test]
     fn finds_the_session_of_a_block() {
@@ -533,7 +548,7 @@ mod tests {
             {"block_id": "block:a", "label": "a", "placement": "placed"},
             {"block_id": "block:b", "label": "b", "placement": "detached"},
         ]});
-        let blocks = parse_blocks(&v);
+        let blocks = parse_blocks(&v).unwrap();
         assert!(blocks[0].placed);
         assert!(!blocks[1].placed);
     }

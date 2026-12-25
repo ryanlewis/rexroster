@@ -16,8 +16,10 @@ use crate::rex;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    BlockCreated(String),
-    BlockClosed(String),
+    /// A block was made, with its label when Rex gives one.
+    BlockCreated(String, Option<String>),
+    /// A block is gone, with its label when Rex gives one.
+    BlockClosed(String, Option<String>),
     /// A block's label changed, or something else about it that `list_blocks` reports.
     BlockChanged(String),
     /// A program-status record was set. `id` is empty for the root record.
@@ -27,10 +29,7 @@ pub enum Event {
         record: Record,
     },
     /// Program-status records were removed.
-    StatusRemoved {
-        block: String,
-        ids: Vec<String>,
-    },
+    StatusRemoved { block: String, ids: Vec<String> },
     /// Windows, layers or placement changed.
     ViewChanged,
     /// The session was renamed. The event doesn't say by whom.
@@ -41,8 +40,8 @@ impl Event {
     /// The block the event is about, if any.
     pub fn block(&self) -> Option<&str> {
         match self {
-            Event::BlockCreated(b)
-            | Event::BlockClosed(b)
+            Event::BlockCreated(b, _)
+            | Event::BlockClosed(b, _)
             | Event::BlockChanged(b)
             | Event::Status { block: b, .. }
             | Event::StatusRemoved { block: b, .. } => Some(b),
@@ -60,9 +59,13 @@ pub fn parse(line: &str) -> Option<Event> {
     let event = &v["payload"]["event"];
     let payload = &event["payload"];
     let block = || payload["block_id"].as_str().map(str::to_owned);
+    let label = || {
+        let label = payload["label"].as_str().filter(|l| !l.is_empty());
+        label.map(str::to_owned)
+    };
     match event["type"].as_str()? {
-        "block_created" => Some(Event::BlockCreated(block()?)),
-        "block_closed" => Some(Event::BlockClosed(block()?)),
+        "block_created" => Some(Event::BlockCreated(block()?, label())),
+        "block_closed" => Some(Event::BlockClosed(block()?, label())),
         "session_view_changed" => Some(Event::ViewChanged),
         // A cleared name may come with no label at all; it is still a change.
         "session_label_changed" => Some(Event::SessionLabel(
@@ -206,8 +209,8 @@ mod tests {
         assert_eq!(
             received(&cli),
             [
-                Some(Event::BlockCreated("b1".into())),
-                Some(Event::BlockClosed("b1".into())),
+                Some(Event::BlockCreated("b1".into(), None)),
+                Some(Event::BlockClosed("b1".into(), None)),
                 None
             ]
         );
@@ -235,7 +238,7 @@ mod tests {
         let cli = rex::Cli::with_bin(fake_rex(&dir, &out));
         assert_eq!(
             received(&cli),
-            [Some(Event::BlockCreated("b1".into())), None]
+            [Some(Event::BlockCreated("b1".into(), None)), None]
         );
     }
 
@@ -255,8 +258,11 @@ mod tests {
     fn parses_a_worker_lifecycle() {
         let events = fixture("lifecycle.jsonl");
         let worker = "block:w1";
-        assert_eq!(events.first(), Some(&Event::BlockCreated(worker.into())));
-        assert!(events.contains(&Event::BlockClosed(worker.into())));
+        assert_eq!(
+            events.first(),
+            Some(&Event::BlockCreated(worker.into(), None))
+        );
+        assert!(events.contains(&Event::BlockClosed(worker.into(), None)));
 
         let meta = events
             .iter()
@@ -346,11 +352,11 @@ mod tests {
         let with_block = r#"{"block_id":"b"}"#;
         assert_eq!(
             parse(&line("block_created", with_block)),
-            Some(Event::BlockCreated("b".into()))
+            Some(Event::BlockCreated("b".into(), None))
         );
         assert_eq!(
             parse(&line("block_closed", with_block)),
-            Some(Event::BlockClosed("b".into()))
+            Some(Event::BlockClosed("b".into(), None))
         );
         assert_eq!(
             parse(&line("session_view_changed", "{}")),

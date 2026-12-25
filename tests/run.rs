@@ -22,7 +22,8 @@ const SESSION: &str = "session:test";
 /// `<subcommand> <server> <last arg> REX_SESSION=<value or unset>`. The nth
 /// call of a method (or subcommand), from 0, prints `<key>.<n>.json` or fails
 /// with `<key>.<n>.fail` as stderr, falling back to `<key>.json` and
-/// `<key>.fail`; otherwise it exits with `<key>.exit`, or 0.
+/// `<key>.fail`, or runs `<key>.sh`; otherwise it exits with `<key>.exit`,
+/// or 0.
 const FAKE_REX: &str = r#"#!/bin/sh
 dir=$FAKE_REX
 server=
@@ -40,6 +41,7 @@ echo $((n + 1)) > "$dir/$key.n"
 for f in "$dir/$key.$n" "$dir/$key"; do
   if [ -f "$f.fail" ]; then cat "$f.fail" >&2; exit 1; fi
   if [ -f "$f.json" ]; then cat "$f.json"; exit 0; fi
+  if [ -f "$f.sh" ]; then . "$f.sh"; exit 0; fi
 done
 if [ -f "$dir/$key.exit" ]; then exit "$(cat "$dir/$key.exit")"; fi
 exit 0
@@ -780,6 +782,40 @@ fn split_meta(stdout: &str) -> (Value, &str) {
         .unwrap_or_else(|| panic!("{stdout:?}"));
     let meta = serde_json::from_slice(&STANDARD.decode(record).unwrap()).unwrap();
     (meta, rest)
+}
+
+#[test]
+fn events_reads_a_worker_again_while_other_events_keep_coming() {
+    let rig = Rig::new("events-reread");
+    rig.reply(
+        "session.list_blocks",
+        &json!({"blocks": [{"block_id": "block:w", "label": "fix", "placement": "detached"}]}),
+    );
+    rig.fail("block.0", "boom");
+    let meta = json!({ "lead": LEAD }).to_string();
+    rig.reply(
+        "block",
+        &json!({"records": [
+            {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+            {"app": "claude-code", "state": "blocked", "msg": "Allow?"},
+        ]}),
+    );
+    // Another block's status, every 0.2 s: `events` never has a quiet second.
+    let record = json!({"app": "claude-code", "state": "working"});
+    let status = json!({"block_id": "block:x", "name": "program_status_changed",
+        "payload": {"record": record}});
+    let line = json!({"type": "session_event",
+        "payload": {"event": {"type": "block_event", "payload": status}}});
+    std::fs::write(
+        rig.root.join("fake/events.sh"),
+        format!("for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo '{line}'; sleep 0.2; done"),
+    )
+    .unwrap();
+    let out = rig.run(&["events", LEAD]);
+    assert_eq!(
+        out.stdout,
+        "fix blocked: Allow?\nrexroster events: the rex event stream ended\n"
+    );
 }
 
 #[test]
