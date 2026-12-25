@@ -1782,7 +1782,7 @@ mod tests {
             assert!(f.start(&mut ok, 120).unwrap().is_empty());
             assert!(f.tick(&mut ok, 129).is_empty());
             assert!(!f.done(129));
-            // Claude Code no longer waits on the prompt it was blocked on.
+            // It was working, and comes back idle: a stop.
             assert!(f.message(root("idle", None), 129).unwrap().is_empty());
             assert!(f.tick(&mut ok, 138).is_empty());
             assert_eq!(f.tick(&mut ok, 139), ["fix idle: no report"]);

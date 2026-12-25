@@ -297,12 +297,16 @@ rexroster events "$REX_BLOCK" --reports <dir> --source <host>:<session id>
   `session.detach_block`, or let the watcher do it.
 - A Rex server restart stops every worker, the roster and `events`. Rex brings
   the blocks back with the same ids and labels, each running a shell, and then
-  resumes Claude Code in those where it had taken a turn. A resumed worker
-  waits at its prompt, `idle`, even if it was working. A server that was killed
-  may not bring back the newest blocks.
+  resumes Claude Code in those where it had taken a turn. A server that was
+  killed may not bring back the newest blocks.
   - Trust `events` restarted with the same `--reports`. It prints
     `<name> closed` within about 10 s for each worker that wasn't resumed, and
     follows the others as before.
+  - A resumed worker that was cut off in the middle of a turn waits at its
+    prompt and doesn't go on by itself. That `events` prints
+    `<name> idle: no report` for it after about 10 s, or a report's first line
+    if it wrote one this turn. Read its screen, then send it a message to
+    continue.
   - Don't trust the roster, or `events` without `--reports`: a resumed worker no
     longer has the record that names you, so they leave it out.
   - Without such an `events`, read a block's screen before you close it or start
