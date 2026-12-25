@@ -567,14 +567,57 @@ fn every_name_of_a_rex_server_gives_one_watcher() {
 }
 
 #[test]
-fn a_default_rex_server_in_another_place_keeps_the_empty_name() {
+fn only_the_usual_default_rex_server_goes_by_the_empty_name() {
     let rig = Rig::new("watch-runtime-dir");
-    std::fs::create_dir_all(rig.root.join("run")).unwrap();
-    let out = run(rig.cmd(&["watch"]).env("REX_RUNTIME_DIR", "/run/x"));
+    let empty_name = "watch-af63bd4c8601b7df.lock";
+    let watch = |vars: &[(&str, &Path)]| {
+        let _ = std::fs::remove_dir_all(rig.lock_dir());
+        std::fs::create_dir_all(rig.lock_dir().parent().unwrap()).unwrap();
+        let out = run(rig.cmd(&["watch"]).envs(vars.iter().copied()));
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        let empty = rig.lock_files(|name| name == empty_name).len();
+        (rig.lock_files(|name| name.ends_with(".lock")).len(), empty)
+    };
+    assert_eq!(watch(&[]), (2, 1));
+    // A second server on the same machine: neither looks at the other's lock.
+    assert_eq!(watch(&[("REX_RUNTIME_DIR", &rig.root)]), (1, 0));
+    assert_eq!(watch(&[("REX_RUNTIME_DIR", Path::new(""))]), (2, 1));
+    // Rex passes over a folder that isn't there.
+    let gone = rig.root.join("gone");
+    let out = run(rig.cmd(&["watch"]).env("XDG_RUNTIME_DIR", &gone));
     assert_eq!(out.code, Some(0));
-    let locks = rig.lock_files(|name| name.starts_with("watch-"));
-    let want = rig.root.join("run/rexroster/watch-af63bd4c8601b7df.lock");
-    assert_eq!(locks, [want]);
+    let files = std::fs::read_dir(gone.join("rexroster")).unwrap();
+    let files: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(files, [empty_name]);
+}
+
+#[test]
+fn a_running_watcher_holds_only_the_lock_that_its_files_are_named_after() {
+    let rig = Rig::new("watch-one-lock");
+    std::fs::create_dir_all(rig.root.join("run")).unwrap();
+    let script = r#"i=0; echo "$REXROSTER_WATCH_STATE" > "$FAKE_REX/state.tmp"; mv "$FAKE_REX/state.tmp" "$FAKE_REX/state"
+until [ -e "$FAKE_REX/go" ] || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done"#;
+    std::fs::write(rig.root.join("fake/do.sh"), script).unwrap();
+    std::fs::write(rig.root.join("fake/events.sh"), "exec sleep 30").unwrap();
+    // As `rex do`, and with it as a child.
+    for config in ["", "notify = \"cases\"\nsources = [\"bert:session:1\"]\n"] {
+        rig.config(config);
+        let (state, go) = (rig.root.join("fake/state"), rig.root.join("fake/go"));
+        let _ = (std::fs::remove_file(&state), std::fs::remove_file(&go));
+        let mut watcher = rig.cmd(&["watch"]).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let held = rig.lock_files(|name| {
+            let lock = std::fs::File::open(rig.lock_dir().join(name)).unwrap();
+            name.ends_with(".lock") && lock.try_lock().is_err()
+        });
+        std::fs::write(&go, "").unwrap();
+        assert!(watcher.wait().unwrap().success());
+        let state = std::fs::read_to_string(&state).unwrap();
+        assert_eq!(held, [Path::new(state.trim()).with_extension("lock")]);
+    }
 }
 
 #[test]

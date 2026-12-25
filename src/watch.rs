@@ -70,9 +70,11 @@ pub fn script(notify: Notify) -> String {
 /// [`names`]. The watcher needs them all to start, and then keeps the first,
 /// which its other files are named after.
 pub fn lock_paths() -> Vec<PathBuf> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-    let known = |dir: &PathBuf| dir.is_dir() && std::env::var_os("REX_RUNTIME_DIR").is_none();
-    names(&lock::server(), runtime.filter(known).as_deref())
+    let var = |name| std::env::var_os(name).unwrap_or_default();
+    let (rex_dir, runtime) = (var("REX_RUNTIME_DIR"), var("XDG_RUNTIME_DIR"));
+    let rex_dir = Some(Path::new(&rex_dir)).filter(|dir| *dir != Path::new(""));
+    let runtime = Some(Path::new(&runtime)).filter(|dir| dir.is_dir());
+    names(&var("REX_SERVER").to_string_lossy(), rex_dir, runtime)
         .iter()
         .map(|name| lock_path_in(&lock::dir(), name))
         .collect()
@@ -80,15 +82,22 @@ pub fn lock_paths() -> Vec<PathBuf> {
 
 /// The names of the Rex server that `server`, a `$REX_SERVER`, leads to: its
 /// address, the same however a local one is written, then those an older
-/// rexroster gave it. With none, Rex's own is in `runtime`, if that is known.
-fn names(server: &str, runtime: Option<&Path>) -> Vec<String> {
-    let default = runtime.and_then(|dir| address(&dir.join("rex/server.sock")));
+/// rexroster gave it. With none, Rex's own is in `rex_dir`, or else in
+/// `runtime`, if that is known.
+fn names(server: &str, rex_dir: Option<&Path>, runtime: Option<&Path>) -> Vec<String> {
+    let default = match rex_dir {
+        Some(dir) => address(&dir.join("server.sock")),
+        None => runtime.and_then(|dir| address(&dir.join("rex/server.sock"))),
+    };
     let own = match server {
         "" => default.clone(),
         _ => address(Path::new(server.strip_prefix("unix://").unwrap_or(server))),
     };
-    let mut names: Vec<_> = own.iter().cloned().chain([server.to_owned()]).collect();
-    if own.is_some() && own == default {
+    let given = Some(server.to_owned()).filter(|name| !name.is_empty());
+    let mut names: Vec<_> = own.iter().cloned().chain(given).collect();
+    // An older one had the empty name for every default. It counts only for the
+    // usual one, or a server in a `rex_dir` would be taken for that.
+    if names.is_empty() || (rex_dir.is_none() && own.is_some() && own == default) {
         names.push(String::new());
     }
     names.dedup();
@@ -183,16 +192,16 @@ where
             }
         }
     }
-    let held = held.swap_remove(0);
+    held.truncate(1);
     // --all hears every session; drop the caller's session and block so
     // nothing narrows that.
     rex.args(args(notify))
         .env(STATE_ENV, state_path(lock, None))
-        .env(LOCK_FD_ENV, held.raw_fd().to_string())
+        .env(LOCK_FD_ENV, held[0].raw_fd().to_string())
         .env_remove("REX_SESSION")
         .env_remove("REX_BLOCK");
     if notify == Notify::Cases && !remotes.is_empty() {
-        let fd = held.raw_fd();
+        let fd = held[0].raw_fd();
         // SAFETY: fcntl and prctl are async-signal-safe, as pre_exec needs.
         unsafe {
             rex.pre_exec(move || {
@@ -222,7 +231,7 @@ where
         anyhow::ensure!(status.success(), "rex do ended: {status}");
         return Ok(());
     }
-    held.keep_across_exec()?;
+    held[0].keep_across_exec()?;
     let err = rex.exec();
     drop(held);
     Err(err).context("running rex do")
@@ -1409,24 +1418,30 @@ mod tests {
                     let mut want = vec![&*own, server, ""];
                     want.truncate(if runtime.is_some() { 3 } else { 2 });
                     want.dedup();
-                    assert_eq!(names(server, runtime), want, "{runtime:?}");
+                    assert_eq!(names(server, None, runtime), want, "{runtime:?}");
                 }
                 std::fs::write(&path, "").unwrap();
             }
         }
-        assert_eq!(names("", Some(&link)), [&own, ""]);
+        assert_eq!(names("", None, Some(&link)), [&own, ""]);
         // Not even the folder is there yet.
         std::fs::remove_dir_all(real.join("rex")).unwrap();
-        assert_eq!(names("", Some(&link)), [&own, ""]);
-        assert_eq!(names("", None), [""]);
+        assert_eq!(names("", None, Some(&link)), [&own, ""]);
+        assert_eq!(names("", None, None), [""]);
         // One forwarded from another host is told by its own socket, and the
         // others only by the text.
         let other = text(real.canonicalize().unwrap().join("other.sock"));
         let named = [format!("unix://{other}"), other.clone()];
-        assert_eq!(names(&other, Some(&real)), named);
+        assert_eq!(names(&other, None, Some(&real)), named);
         for server in ["ssh://bert", "bert:7297", "unix://", "rex/server.sock"] {
-            assert_eq!(names(server, Some(&real)), [server]);
+            assert_eq!(names(server, None, Some(&real)), [server]);
         }
+        // Another default never goes by the empty name.
+        let moved = text(real.canonicalize().unwrap().join("server.sock"));
+        let own = format!("unix://{moved}");
+        assert_eq!(names("", Some(&link), Some(&real)), [&*own]);
+        assert_eq!(names(&own, Some(&link), Some(&real)), [&*own]);
+        assert_eq!(names(&moved, Some(&link), Some(&real)), [&*own, &*moved]);
     }
 
     #[test]
