@@ -14,7 +14,8 @@
 //! kept there so a restart picks up where the last run stopped.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,6 +37,13 @@ const SETTLE: u64 = 10;
 /// How long `events` goes on with nothing left that it knows of while a source
 /// is down or can't list its blocks: like a block whose records can't be read.
 const UNLISTED: Duration = Duration::from_secs(60);
+
+/// The most characters a line gives of a message, a task or a report.
+const MAX_TEXT: usize = 500;
+
+/// How much of a report is read for its first line, in bytes: more than
+/// [`MAX_TEXT`] characters can take.
+const MAX_READ: u64 = 4096;
 
 /// The file in the reports dir that keeps the tracker's state across
 /// restarts of `rexroster events`.
@@ -135,9 +143,29 @@ impl Seen {
 }
 
 fn display_name(host: Option<&str>, label: &str) -> String {
+    let label = plain(label);
     match host {
-        Some(host) => source::qualify(host, label),
-        None => label.to_owned(),
+        Some(host) => source::qualify(host, &label),
+        None => label,
+    }
+}
+
+/// `text` from outside, safe within a line: with a space for each control,
+/// bidi or line-separator character, which could end the line, fake its order
+/// or drive the lead's terminal.
+fn plain(text: &str) -> String {
+    let odd = |c: char| {
+        let bidi = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}');
+        bidi || c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    text.replace(odd, " ")
+}
+
+/// [`plain`], and cut at [`MAX_TEXT`] characters, which `…` shows.
+fn brief(text: &str) -> String {
+    match text.char_indices().nth(MAX_TEXT) {
+        Some((end, _)) => plain(&text[..end]) + "…",
+        None => plain(text),
     }
 }
 
@@ -405,13 +433,14 @@ fn stop_line(w: &mut Seen, reports: Option<&Path>) -> String {
 fn word(row: &Row) -> Option<String> {
     let name = display_name(row.host.as_deref(), &row.label);
     match row.state.as_str() {
-        "blocked" | "error" => Some(format!("{name} {}: {}", row.state, row.msg)),
+        "blocked" | "error" => Some(format!("{name} {}: {}", row.state, brief(&row.msg))),
         _ => None,
     }
 }
 
 /// When the newest `<dir>/<name>#*.md` was written, with its first line and
-/// path, if that was at or after `turn`.
+/// path, if that was at or after `turn`. Of two from the same second, it is the
+/// one with the higher number.
 fn report_line(dir: &Path, name: &str, turn: u64) -> Option<(u64, String)> {
     let prefix = format!("{name}#");
     let newest = std::fs::read_dir(dir)
@@ -420,20 +449,40 @@ fn report_line(dir: &Path, name: &str, turn: u64) -> Option<(u64, String)> {
         .flatten()
         .filter_map(|e| {
             let file = e.file_name().into_string().ok()?;
-            if !file.starts_with(&prefix) || !file.ends_with(".md") {
-                return None;
-            }
+            let number = file.strip_prefix(&prefix)?.strip_suffix(".md")?;
+            let number = number.parse::<u64>().ok();
             let mtime = e.metadata().ok()?.modified().ok()?;
             let secs = mtime.duration_since(UNIX_EPOCH).ok()?.as_secs();
-            (secs >= turn).then_some((secs, e.path()))
+            // A symlink to a regular file is one too.
+            let report = secs >= turn && std::fs::metadata(e.path()).is_ok_and(|m| m.is_file());
+            report.then(|| (secs, number, e.path()))
         })
         .max();
-    let (secs, path) = newest?;
-    let first = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| t.lines().next().map(str::to_owned))
-        .unwrap_or_default();
-    Some((secs, format!("{first} ({})", path.display())))
+    let (secs, _, path) = newest?;
+    let path_text = plain(&path.display().to_string());
+    Some((secs, format!("{} ({path_text})", first_line(&path))))
+}
+
+/// The first line of the report at `path`, or what is wrong with it.
+fn first_line(path: &Path) -> String {
+    let mut start = Vec::new();
+    // Should it have become a FIFO since it was found, this doesn't wait.
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+    if file
+        .and_then(|f| f.take(MAX_READ).read_to_end(&mut start))
+        .is_err()
+    {
+        return "can't read the report".to_owned();
+    }
+    let text = String::from_utf8_lossy(&start);
+    let first = brief(text.lines().next().unwrap_or_default());
+    if first.trim().is_empty() {
+        return "the report's first line is empty".to_owned();
+    }
+    first
 }
 
 fn now() -> u64 {
@@ -510,8 +559,9 @@ impl<'a> Follow<'a> {
             match res {
                 Err(err) if i == 0 => return Err(err),
                 Err(err) => out.push(format!(
-                    "rexroster events: {}: can't connect, retrying: {err:#}",
-                    feed.source.name()
+                    "rexroster events: {}: can't connect, retrying: {}",
+                    feed.source.name(),
+                    brief(&format!("{err:#}"))
                 )),
                 Ok(()) => {}
             }
@@ -1353,6 +1403,156 @@ mod tests {
             let got = t.diff(&waits(prompts), 10, None);
             assert_eq!(got.len(), lines, "{prompts:?}: {got:?}");
         }
+    }
+
+    /// The line for `a`'s stop, with the reports `write` puts in the directory.
+    fn stop_with(name: &str, write: impl FnOnce(&Path)) -> String {
+        let dir = reports_dir(name);
+        write(&dir);
+        let mut t = Tracker::default();
+        t.diff(&[row("a", "working", "")], 100, Some(&dir));
+        t.diff(&[row("a", "done", "")], 200, Some(&dir));
+        // In a thread, as a file that blocks would block the test.
+        let (tx, rx) = mpsc::channel();
+        let from = dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(t.diff(&[row("a", "done", "")], 210, Some(&from)));
+        });
+        let lines = rx.recv_timeout(Duration::from_secs(10));
+        let lines = lines.expect("a report holds everything up");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        lines[0].replace(&dir.display().to_string(), "D")
+    }
+
+    #[test]
+    fn outside_text_cannot_make_a_line_or_drive_the_terminal() {
+        let forged = "x\r\nother done: succeeded\u{1b}[2J\u{9b}1m\u{202e}\u{2066}\u{2028}y\u{7}";
+        let plain = "x  other done: succeeded [2J 1m   y ";
+        for state in ["blocked", "error"] {
+            let mut t = Tracker::default();
+            let mut row = row("a", state, forged);
+            row.label = "w\u{2029}a".to_owned();
+            assert_eq!(t.diff(&[row], 10, None), [format!("w a {state}: {plain}")]);
+        }
+        let line = stop_with("forged", |dir| {
+            write_report(&dir.join("w-a#\u{1b}\n1.md"), &forged[3..], 150);
+        });
+        assert_eq!(line, format!("w-a done: {} (D/w-a#  1.md)", &plain[3..]));
+        // Ordinary text stays as it is, up to 500 characters.
+        for (n, cut) in [(500, ""), (501, "\u{2026}")] {
+            let text = "\u{e9}\u{1f600} ".repeat(200);
+            let text: String = text.chars().take(n).collect();
+            let kept: String = text.chars().take(500).collect();
+            let mut t = Tracker::default();
+            let lines = t.diff(&[row("a", "blocked", &text)], 10, None);
+            assert_eq!(lines, [format!("w-a blocked: {kept}{cut}")]);
+            let line = stop_with("long", |dir| {
+                write_report(&dir.join("w-a#1.md"), &text, 150);
+            });
+            assert_eq!(line, format!("w-a done: {kept}{cut} (D/w-a#1.md)"));
+        }
+    }
+
+    #[test]
+    fn only_a_regular_file_is_a_report_and_little_of_it_is_read() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let line = stop_with("odd-files", |dir| {
+            let fifo = std::ffi::CString::new(dir.join("w-a#5.md").as_os_str().as_bytes());
+            // SAFETY: the path is a valid C string.
+            assert_eq!(unsafe { libc::mkfifo(fifo.unwrap().as_ptr(), 0o600) }, 0);
+            symlink("/dev/null", dir.join("w-a#4.md")).unwrap();
+            symlink(dir.join("gone"), dir.join("w-a#3.md")).unwrap();
+            std::fs::create_dir(dir.join("w-a#2.md")).unwrap();
+        });
+        assert_eq!(line, "w-a done: no report");
+        // A symlink to one is fine, and so is one of a terabyte.
+        let line = stop_with("odd-size", |dir| {
+            let real = dir.join("real");
+            std::fs::write(&real, "w-a#1 succeeded\nmore\n").unwrap();
+            let file = std::fs::File::options().write(true).open(&real).unwrap();
+            file.set_len(1 << 40).unwrap();
+            symlink(&real, dir.join("w-a#1.md")).unwrap();
+        });
+        assert_eq!(line, "w-a done: w-a#1 succeeded (D/w-a#1.md)");
+    }
+
+    #[test]
+    fn a_report_without_a_verdict_says_so() {
+        for (text, want) in [
+            (
+                &b"w-a#1 \xff failed\nmore \xff"[..],
+                "w-a#1 \u{fffd} failed",
+            ),
+            (b"w-a#1 failed\r\nmore", "w-a#1 failed"),
+            (b"", "the report's first line is empty"),
+            (b" \t\nw-a#1 failed", "the report's first line is empty"),
+        ] {
+            let line = stop_with("verdict", |dir| {
+                std::fs::write(dir.join("w-a#1.md"), text).unwrap();
+            });
+            assert_eq!(line, format!("w-a done: {want} (D/w-a#1.md)"));
+        }
+        assert_eq!(
+            first_line(Path::new("/nonexistent")),
+            "can't read the report"
+        );
+    }
+
+    #[test]
+    fn any_bytes_make_one_plain_short_line() {
+        const ROUNDS: u64 = 2000;
+        let dir = reports_dir("bytes");
+        let path = dir.join("w-a#1.md");
+        let odd = "\n\r\t\u{1b}\u{7f}\u{85}\u{9b}\u{61c}\u{200f}\u{2028}\u{202e}\u{2069}";
+        let odd: Vec<char> = odd.chars().collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed >> 32).unwrap() % below
+        };
+        for _ in 0..ROUNDS {
+            let len = [0, 3, 80, 600, 5000][next(5)];
+            let kind = next(3);
+            let bytes: Vec<u8> = (0..len)
+                .flat_map(|_| match (kind, next(8)) {
+                    (0, _) => vec![next(256).to_le_bytes()[0]],
+                    (1, 0) => odd[next(odd.len())].to_string().into_bytes(),
+                    (1, 1) => "\u{1f600}".into(),
+                    _ => vec![b' ' + next(95).to_le_bytes()[0]],
+                })
+                .collect();
+            std::fs::write(&path, &bytes).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            for line in [brief(&text), first_line(&path)] {
+                assert!(line.chars().count() <= MAX_TEXT + 1, "{bytes:?}");
+                let bad = |c: char| c.is_control() || odd.contains(&c);
+                assert!(!line.contains(bad), "{bytes:?}");
+                assert_eq!(
+                    brief(line.trim_end_matches('…')),
+                    line.trim_end_matches('…')
+                );
+            }
+            assert!(!first_line(&path).trim().is_empty(), "{bytes:?}");
+            if kind == 2 && (1..=MAX_TEXT).contains(&len) {
+                assert_eq!(brief(&text), text);
+                assert!(text.trim().is_empty() || first_line(&path) == text);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn of_two_reports_of_one_second_the_higher_number_wins() {
+        let line = stop_with("numbers", |dir| {
+            for n in ["9", "10", "x"] {
+                write_report(&dir.join(format!("w-a#{n}.md")), n, 150);
+            }
+        });
+        assert_eq!(line, "w-a done: 10 (D/w-a#10.md)");
     }
 
     #[test]

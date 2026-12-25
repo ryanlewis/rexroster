@@ -192,7 +192,11 @@ rexroster events "$REX_BLOCK" --reports <dir>
 working, so a long review is not a stop. With `--reports`, have each worker
 write its final report to `<dir>/<name>#<n>.md`, first line the verdict, and
 not send it as a message: the stop line then carries the verdict, and one
-turn wakes you once. Start it after your first `spawn`; it exits by itself,
+turn wakes you once. A line gives at most 500 characters of a verdict or a
+message, then `…`, with a space for each control character. Without a
+verdict the line says that the first line is empty or that it can't read the
+report. Only a regular file, or a symlink to one, counts as a report.
+Start it after your first `spawn`; it exits by itself,
 status 0, once you have no workers left. Just before, it asks Rex once more what
 blocks there are, and stays for up to a minute while a source is down or can't
 say. A detached block that isn't tagged as anyone's worker may be one still
