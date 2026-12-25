@@ -16,7 +16,7 @@
 --
 --   "none"   only float and sink (the default)
 --   "cases"  also open a "stuck" case with the prompt's message when a block
---            floats, and withdraw it when the block sinks. This needs the
+--            blocks, and withdraw it when the block moves on. This needs the
 --            `cases` CLI on PATH.
 
 local NOTIFY = NOTIFY or "none"
@@ -26,6 +26,8 @@ local TERMINAL = "com.superlogical.terminal"
 -- How long to wait before looking again after a call to Rex failed, like
 -- REREAD_SECS in src/watch.rs.
 local RESCAN_SECS = 30
+-- How often a case is tried to be withdrawn, like WITHDRAW_TRIES there.
+local WITHDRAW_TRIES = 20
 
 -- The state file, which `rexroster watch` names. Without it nothing is kept.
 local STATE = os.getenv("REXROSTER_WATCH_STATE")
@@ -37,14 +39,16 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 
 -- block_id -> { session = id, case = id, label = text, msg = text, asking = bool,
 --               moving = bool, ending = bool, unseen = bool, by_hand = bool,
---               check = bool, told = bool }
--- `case` is nil until `cases` was asked for one, and false if it gave none.
+--               check = bool, failed = bool, early = bool, told = bool }
+-- `case` is nil until `cases` opened one, and false if it may have.
 -- `msg` is the prompt it was floated for, which tells it from a later one.
 -- `asking` is set from before `cases` is asked until it gives an id.
 -- `moving` is set from before the block is moved into view until it floats.
 -- `ending` is set once the block moved on, until it is out of view.
 -- `unseen` marks a block that couldn't be floated yet.
 -- `by_hand` marks one that was placed by hand meanwhile. It isn't ours to hide.
+-- `failed` is set when `cases open` failed, until the scan tries it again.
+-- `early` marks one floated from the listing: events from before may still come.
 -- `told` is set once the log says that the session has no window.
 -- `check` marks a block the scan is to look at: one from the state file, or one
 -- a failed call left in doubt.
@@ -54,7 +58,7 @@ local floated = {}
 -- the server. No event moves them before that.
 local waiting = {}
 
--- The cases to withdraw, until `cases` was asked to.
+-- The cases to withdraw, until `cases` did: { id = id, tries = n, failed = bool }.
 local owed = {}
 
 -- A failed call says nothing about its block, so nothing is done on the
@@ -82,11 +86,13 @@ local function save()
       moving = f.moving, ending = f.ending, unseen = f.unseen, by_hand = f.by_hand,
     }
   end
+  local withdraw = {}
+  for i, o in ipairs(owed) do withdraw[i] = o.id end
   local tmp = STATE .. ".tmp"
   local file, err = io.open(tmp, "w")
   local ok = file
   if file then
-    ok, err = file:write(rex.json.encode{ run = RUN, blocks = blocks, withdraw = owed })
+    ok, err = file:write(rex.json.encode{ run = RUN, blocks = blocks, withdraw = withdraw })
     local closed, close_err = file:close()
     if ok and not closed then ok, err = nil, close_err end
   end
@@ -116,56 +122,104 @@ local function anchor(session_id)
   end
 end
 
--- The command that runs `cases` without the lock, which it would keep if it
--- outlived the watcher.
-local function cases(...)
-  if not LOCK_FD then return { "cases", ... } end
-  return { "sh", "-c", "exec " .. LOCK_FD .. '>&-; exec "$@"', "sh", "cases", ... }
+-- Start `cases` without the lock, which it would keep if it outlived the
+-- watcher. Rex stops it when the handler or timer returns.
+local function start_cases(...)
+  local argv = { "cases", ... }
+  if LOCK_FD then argv = { "sh", "-c", "exec " .. LOCK_FD .. '>&-; exec "$@"', "sh", unpack(argv) } end
+  return rex.exec.start(argv, { timeout = 10 })
 end
 
-local function open_case(label, msg)
-  local r = rex.exec(cases(
-    "open", "--json",
-    "--kind", "stuck", "--urgency", "blocking",
-    "--title", label .. " is waiting on a prompt",
-    "--body", (msg ~= nil and msg ~= "") and msg or "Blocked with no message.",
-    "--worker", label, "--label", "rex-watch"
-  ), { timeout = 10 })
-  if r and r.ok then
-    -- A bad reply must not stop the float from being recorded.
-    local ok, v = pcall(rex.json.decode, r.stdout)
-    if ok and type(v) == "table" then return v.id end
+-- Wait for a call from `start_cases`. No event comes meanwhile, so if the call
+-- is slow, look for other blocks to float.
+local float_blocked
+local function finish(call, err)
+  local r
+  while call do
+    r, err = call:wait(1)
+    if r or err ~= "timeout" then break end
+    float_blocked()
   end
-  rex.log("warn", "cases open failed: " .. ((r and r.stderr) or "did not run"))
+  local why = r and r.timed_out and "timed out" or r and r.stderr or err
+  return r, (tostring(why):gsub("%s+$", ""))
+end
+
+local function open_case(f)
+  f.asking = true
+  save()
+  -- With `=`, a text that starts with a dash isn't taken for a flag.
+  local r, why = finish(start_cases(
+    "open", "--json",
+    "--kind=stuck", "--urgency=blocking",
+    "--title=" .. f.label .. " is waiting on a prompt",
+    "--body=" .. ((f.msg ~= nil and f.msg ~= "") and f.msg or "Blocked with no message."),
+    "--worker=" .. f.label, "--label=rex-watch"
+  ))
+  local ok, v = pcall(rex.json.decode, r and r.ok and r.stdout or "")
+  if ok and type(v) == "table" and type(v.id) == "string" then
+    f.case, f.asking = v.id, nil
+  elseif r and (r.ok or r.timed_out or r.code < 0 or why:find("may or may not have been stored", 1, true)) then
+    -- Asked again, it could open one more each time.
+    f.case = false
+    rex.log("warn", "cases open gave no id, so a case may be open for " .. f.label .. ": " .. why)
+  else
+    f.failed, f.asking = true, nil
+    look_again("cases open failed: " .. why)
+  end
+  save()
+end
+
+-- Open the cases that are missing. More blocks may float during a call.
+local function open_missing_cases()
+  if NOTIFY ~= "cases" then return end
+  local f
+  repeat
+    f = nil
+    for _, g in pairs(floated) do
+      if g.case == nil and not g.failed and not g.check then
+        f = g
+        break
+      end
+    end
+    if f then open_case(f) end
+  until not f
 end
 
 -- Take the case off a block, to be withdrawn. Save after this.
 local function owe(f)
-  if f.case then owed[#owed + 1] = f.case end
+  if f.case then owed[#owed + 1] = { id = f.case, tries = 0 } end
   f.case = nil
 end
 
--- Withdraw the cases that are owed. A handler does this last, as `cases` can
--- be slow. Not detached: Rex would let the calls outlive the watcher.
-local function withdraw_owed()
-  if #owed == 0 then return end
-  local calls = {}
-  for i, id in ipairs(owed) do
-    calls[i] = rex.exec.start(cases("withdraw", id, "--reason", "No longer blocked"), { timeout = 10 })
+-- Bring the cases in line with the blocks: first those that someone is to
+-- see. A handler does this last, as `cases` can be slow. One that failed waits
+-- for the scan.
+local function call_cases()
+  open_missing_cases()
+  local calls, left = {}, {}
+  for _, o in ipairs(owed) do
+    if not o.failed then
+      calls[o] = { start_cases("withdraw", o.id, "--reason", "No longer blocked") }
+    end
   end
-  for _, call in ipairs(calls) do call:wait() end
-  owed = {}
-  save()
-end
-
-local function open_missing_case(f)
-  if NOTIFY ~= "cases" then return end
-  if f.case ~= nil then return end
-  f.asking = true
-  save()
-  f.case = open_case(f.label, f.msg) or false
-  if f.case then f.asking = nil end
-  save()
+  for _, o in ipairs(owed) do
+    if calls[o] then
+      local r, why = finish(unpack(calls[o], 1, 2))
+      -- With 3, `cases` says that this case can't be withdrawn any more.
+      if not r or not (r.ok or r.code == 3) then
+        o.tries, o.failed = o.tries + 1, true
+        if o.tries < WITHDRAW_TRIES then
+          look_again("cases withdraw failed: " .. why)
+        else
+          rex.log("warn", "case " .. o.id .. " may still be open; cases withdraw keeps failing: " .. why)
+        end
+      end
+    end
+    if o.failed and o.tries < WITHDRAW_TRIES then left[#left + 1] = o end
+  end
+  owed = left
+  if next(calls) then save() end
+  open_missing_cases()
 end
 
 -- Float a detached block that is blocked on `msg`. One that can't be floated
@@ -248,6 +302,31 @@ local function find(block_id)
   return hit.status == "resolved" and hit.target or false
 end
 
+-- A block's own record, {} if it has none, or nil and an error.
+local function root_record(session_id, block_id)
+  local st, err = rex.block.call(TERMINAL, "program_status", { session_id = session_id, block_id = block_id })
+  if not st then return nil, err end
+  for _, r in ipairs(st.records or {}) do
+    if r.id == nil or r.id == "" then return r end
+  end
+  return {}
+end
+
+-- An event says that the block moved on. It can be older than the float: then
+-- Rex still has the prompt that it floated for.
+local function moved_on(ctx)
+  local f = floated[ctx.block_id]
+  if f and f.early then
+    local root, err = root_record(ctx.session_id, ctx.block_id)
+    if not root then
+      f.check = true
+      return look_again(err)
+    end
+    if root.state == "blocked" and (root.msg or "") == (f.msg or "") then return end
+  end
+  sink(ctx.session_id, ctx.block_id)
+end
+
 rex.on("terminal.program_status_changed", function(ctx, ev)
   -- Only the program's own record (no id), not its sub-tasks. src/events.rs
   -- turns every record into a roster row, so it tracks each id; the watcher
@@ -259,15 +338,18 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
   -- src/events.rs, so it sinks the block like any state but blocked.
   local state = type(ev.record) == "table" and ev.record.state
   if state == "blocked" then
-    if not floated[ctx.block_id] and not waiting[ctx.block_id] then
-      local err = float(ctx.session_id, ctx.block_id, ev.record.msg)
+    local f, msg = floated[ctx.block_id], ev.record.msg
+    if f and not f.case and not f.check and (f.msg or "") ~= (msg or "") then
+      -- The case that didn't open was for another prompt.
+      f.msg, f.case, f.failed = msg, nil, nil
+    elseif not f and not waiting[ctx.block_id] then
+      local err = float(ctx.session_id, ctx.block_id, msg)
       if err then look_again(err) end
-      if floated[ctx.block_id] then open_missing_case(floated[ctx.block_id]) end
     end
   else
-    sink(ctx.session_id, ctx.block_id)
-    withdraw_owed()
+    moved_on(ctx)
   end
+  call_cases()
 end)
 
 -- Only the root record's removal sinks the block. A subagent's record goes
@@ -285,8 +367,8 @@ end
 
 local function removed(ctx, ev)
   if not removes_root(ev) then return end
-  sink(ctx.session_id, ctx.block_id)
-  withdraw_owed()
+  moved_on(ctx)
+  call_cases()
 end
 
 -- Rex sends program_status_removed (also when a program exits). Rex's events
@@ -301,7 +383,7 @@ rex.on("block_closed", function(_, ev)
   local now, err = find(ev.block_id)
   if now == false then
     sink(nil, ev.block_id)
-    return withdraw_owed()
+    return call_cases()
   end
   if not now then
     f.check = true
@@ -347,7 +429,7 @@ local function load()
       end
     end
   end
-  for _, case in ipairs(type(v.withdraw) == "table" and v.withdraw or {}) do owed[#owed + 1] = case end
+  for _, case in ipairs(type(v.withdraw) == "table" and v.withdraw or {}) do owe{ case = case } end
   return v.run
 end
 local saved_run = load()
@@ -372,16 +454,6 @@ local function take_over()
   save()
 end
 
--- A block's own record, {} if it has none, or nil and an error.
-local function root_record(session_id, block_id)
-  local st, err = rex.block.call(TERMINAL, "program_status", { session_id = session_id, block_id = block_id })
-  if not st then return nil, err end
-  for _, r in ipairs(st.records or {}) do
-    if r.id == nil or r.id == "" then return r end
-  end
-  return {}
-end
-
 -- Take up a float that is still blocked, at `now` (from `find`), on `msg`.
 -- Returns an error like `float`.
 local function keep(id, f, now, msg)
@@ -402,14 +474,10 @@ local function keep(id, f, now, msg)
   save()
 end
 
--- Float every detached block that is blocked now, and check each one the last
--- watcher floated. A call that fails skips only what it was for, and the scan
--- runs again later. `cases` can be slow, so it is called after the floats.
-function scan()
-  local err = take_over()
-  if err then look_again(err) end
-  local sessions
-  sessions, err = rex.call("session.list", {})
+-- Float every detached block that is blocked now. A call that fails skips only
+-- what it was for, and the scan runs again later.
+function float_blocked()
+  local sessions, err = rex.call("session.list", {})
   if not sessions then look_again(err) end
   for _, s in ipairs(sessions and sessions.sessions or {}) do
     local list, err = rex.session.list_blocks{ session_id = s.session_id }
@@ -418,15 +486,29 @@ function scan()
       if b.placement == "detached" and b.creator_name == TERMINAL
         and not floated[b.block_id] and not waiting[b.block_id] then
         local root, err = root_record(s.session_id, b.block_id)
-        if root and root.state == "blocked" then err = float(s.session_id, b.block_id, root.msg) end
+        if root and root.state == "blocked" then
+          err = float(s.session_id, b.block_id, root.msg)
+          if floated[b.block_id] then floated[b.block_id].early = true end
+        end
         if err then look_again(err) end
       end
     end
   end
+end
+
+-- Float what is blocked, check each block the last watcher floated or a failed
+-- call left in doubt, and call `cases` again where that failed. `cases` can be
+-- slow, so it comes after the floats.
+function scan()
+  local err = take_over()
+  if err then look_again(err) end
+  float_blocked()
   local check = {}
   for id, f in pairs(floated) do
+    f.failed = nil
     if f.check or f.unseen then check[id] = f end
   end
+  for _, o in ipairs(owed) do o.failed = nil end
   for id, f in pairs(check) do
     local now, err = find(id)
     local root
@@ -442,10 +524,7 @@ function scan()
       if err then look_again(err) end
     end
   end
-  for _, f in pairs(floated) do
-    if not f.check then open_missing_case(f) end
-  end
-  withdraw_owed()
+  call_cases()
 end
 
 -- A timer runs only once Rex sends this script its events, and those that come

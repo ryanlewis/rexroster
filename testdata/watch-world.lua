@@ -13,8 +13,9 @@ local open_cases, running = {}, 0
 -- The watcher is killed at this many steps from now: before or after a thing
 -- it does to Rex, `cases` or its state file.
 local die_in
--- session id -> true while it has no window.
-local no_window = {}
+-- session id -> true while it has no window; what happens while a slow `cases`
+-- runs, one entry for each second.
+local no_window, meanwhile = {}, {}
 
 local function note(s) log[#log + 1] = s end
 local function reply(call, v)
@@ -43,16 +44,29 @@ local function run_cases(argv)
   end
   if argv[2] == "withdraw" then
     note("withdraw " .. argv[3])
+    if broken.withdraw then return broken.withdraw end
     open_cases[argv[3]] = nil
-    return step()
+    step()
+    return { ok = true, code = 0 }
   end
-  -- cases open --json --kind K --urgency U --title T --body B --worker W …
-  note("open " .. argv[13] .. ": " .. argv[11])
-  if broken.cases then return { ok = false, stderr = "cases broke" } end
+  -- The value of a flag, as `cases` reads it: it takes a text that starts with
+  -- a dash only after a `=`.
+  local function flag(name)
+    for i = 3, #argv do
+      local v = argv[i]:match("^%-%-" .. name .. "=(.*)$")
+      if v then return v end
+      if argv[i] == "--" .. name and argv[i + 1]:sub(1, 1) ~= "-" then return argv[i + 1] end
+    end
+    return "NO " .. name
+  end
+  note("open " .. flag("worker") .. ": " .. flag("body"))
+  if flag("title") ~= flag("worker") .. " is waiting on a prompt" then note("title " .. flag("title")) end
+  if broken.cases == true then return { ok = false, code = 1, stderr = "cases broke\n" } end
+  if broken.cases then return broken.cases end
   cases = cases + 1
-  open_cases["case-" .. cases] = argv[11]
+  open_cases["case-" .. cases] = flag("body")
   step()
-  return { ok = true, stdout = '{"id":"case-' .. cases .. '"}' }
+  return { ok = true, code = 0, stdout = '{"id":"case-' .. cases .. '"}' }
 end
 
 -- A file whose last bytes don't fit on the disk, seen only when it closes.
@@ -80,9 +94,18 @@ rex = {
   exec = setmetatable({ start = function(argv, opts)
     -- Detached, it would keep the watcher's lock after the watcher.
     if opts.detach then note("detached") end
-    run_cases(argv)
+    local result = run_cases(argv)
     running = running + 1
-    return { wait = function() running = running - 1 end }
+    return { wait = function(_, seconds)
+      local happens = table.remove(meanwhile, 1)
+      if happens then
+        if not seconds then note("nothing else can float now") end
+        happens()
+        if seconds then return nil, "timeout" end
+      end
+      running = running - 1
+      return result
+    end }
   end }, { __call = function(_, argv) return run_cases(argv) end }),
   call = function(method, a)
     if method == "server.status" then return reply(method, { instance_id = run }) end
@@ -199,7 +222,7 @@ end
 local function fresh()
   kill()
   blocks, broken, run, cases, log = {}, {}, "run-1", 0, {}
-  open_cases, die_in, no_window = {}, nil, {}
+  open_cases, die_in, no_window, meanwhile = {}, nil, {}, {}
   os.remove(STATE)
 end
 
