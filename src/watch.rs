@@ -2735,6 +2735,43 @@ exit {code}"#,
     }
 
     #[test]
+    fn a_pane_that_is_no_worker_is_none_for_the_next_watcher() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-no-worker");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        records(&rex, &[("", "blocked")]);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&[""], Removal::Evicted));
+        drop(n);
+        rex.fail("block:w program_status");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        n.apply(root("block:w", "blocked"));
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_removal_counts_before_a_late_read() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        rex.fail("block:w program_status");
+        n.refresh(true).unwrap();
+        rex.heal();
+        records(&rex, &[]);
+        n.blocks.get_mut("block:w").unwrap().retry_after = None;
+        n.apply(removed(&[""], Removal::Cleared));
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
+    #[test]
     fn the_next_watcher_knows_of_an_evicted_record() {
         use crate::rex::fake::Fake;
         let dir = lock::temp_dir("watch-evicted-restart");
