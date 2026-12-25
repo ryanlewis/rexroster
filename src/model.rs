@@ -59,6 +59,9 @@ const STUCK_SECS: u64 = 20;
 /// CPU, it nearly always loads for longer than this, so that a look this long
 /// before finds no dialog. Where it loads faster, that is no proof.
 const SURE_SECS: u64 = 2;
+/// How much longer that look may take than the one before. Its answers can be
+/// from any time until its end, so a slower one may miss that Claude Code loaded.
+const SURE_SLACK: Duration = Duration::from_secs(1);
 /// How long a worker without a status is looked at for a dialog each time Rex
 /// is asked about it. After that it is once every [`LOOK_RARE_SECS`].
 const LOOK_OFTEN_SECS: u64 = 600;
@@ -263,8 +266,9 @@ struct Ask {
     dialog: Option<u64>,
     /// The title when a look last found one.
     title: Option<String>,
-    /// When the last look began that found that it was long enough.
-    long: Option<u64>,
+    /// When the last look began that found that it was long enough, and how
+    /// long that look took.
+    long: Option<(u64, Duration)>,
     /// See [`Row::stuck`].
     stuck: Option<bool>,
     /// Whether Claude Code was in front when last asked.
@@ -304,11 +308,13 @@ impl Ask {
 
     /// Whether a look at `now` makes sure of the last one: see [`SURE_SECS`].
     fn sure(&self, now: u64) -> bool {
-        self.long == Some(now.saturating_sub(SURE_SECS))
+        self.long
+            .is_some_and(|(at, _)| at == now.saturating_sub(SURE_SECS))
     }
 
-    /// Take what a look at `now` found: the title, if it was in a dialog.
-    fn looked(&mut self, title: Option<String>, now: u64) {
+    /// Take what a look at `now` that `took` so long found: the title, if it was
+    /// in a dialog.
+    fn looked(&mut self, title: Option<String>, now: u64, took: Duration) {
         let Some(title) = title else {
             (self.dialog, self.long, self.stuck) = (None, None, Some(false));
             return;
@@ -316,12 +322,13 @@ impl Ask {
         // One found later than now means that the clock was set back.
         let since = self.dialog.filter(|at| *at <= now).unwrap_or(now);
         let long = now - since >= STUCK_SECS;
-        if long && self.sure(now) {
+        let even = self.long.is_some_and(|(_, t)| took <= t + SURE_SLACK);
+        if long && even && self.sure(now) {
             self.stuck = Some(true);
         } else if long && self.stuck != Some(true) {
             self.at = now + SURE_SECS;
         }
-        (self.dialog, self.long) = (Some(since), long.then_some(now));
+        (self.dialog, self.long) = (Some(since), long.then_some((now, took)));
         self.title = Some(title);
     }
 }
@@ -864,7 +871,8 @@ impl Model {
                 continue;
             };
             let looks = self.dialogs && !block.records.contains_key("") && ask.looks(now);
-            let (mut process, mut shown, mut began) = (None, None, now);
+            let (mut process, mut shown) = (None, None);
+            let (mut began, mut look) = (now, Instant::now());
             if !(looks && ask.claude) {
                 process = rex.block_call(session, &id, "process").ok();
                 ask.claude = process.as_ref().is_some_and(rex::claude_in_front);
@@ -875,7 +883,7 @@ impl Model {
                 }
             }
             if looks && ask.claude {
-                began = now + start.elapsed().as_secs();
+                (began, look) = (now + start.elapsed().as_secs(), Instant::now());
                 (process, shown) = rex::look(rex, session, &id);
             }
             if is_gone(process.as_ref(), pid) == Some(true) {
@@ -885,7 +893,7 @@ impl Model {
             ask = ask.again(now + start.elapsed().as_secs());
             if let (Some(process), Some(shown)) = (process, shown) {
                 let found = in_dialog(&process, &shown, ask.title.as_deref());
-                ask.looked(found.then_some(shown.title), began);
+                ask.looked(found.then_some(shown.title), began, look.elapsed());
             }
             let stuck = ask.stuck == Some(true);
             block.ask = Some(ask);

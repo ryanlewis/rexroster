@@ -227,13 +227,13 @@ The `no status yet` line is only for Claude Code, started as `claude`: a shell,
 a build or a script under `tag` never gets it, nor does a worker that runs
 inside a shell script or a Claude Code that npm installed, which runs as a
 script. A dialog is known by the keys on its last lines, such as "enter to
-confirm", so one that names other keys gets no line. Nor does any if Rex takes
-three seconds or more to answer. The line comes once per dialog, unless one
-follows another so fast that `events` sees no gap: it looks every 10 s for the
-first minute, every 30 s until ten minutes are over, and then every 2 minutes.
-If a worker that got the line is started again in the same terminal while
-`events` is down, and waits in a dialog again, an `events` restarted with the
-same `--reports` takes it for the same wait: no line comes.
+confirm", so one that names other keys gets no line. Nor does any while each
+look takes Rex three seconds or more. The line comes once per dialog, unless
+one follows another so fast that `events` sees no gap: it looks every 10 s for
+the first minute, every 30 s until ten minutes are over, and then every 2
+minutes. If a worker that got the line is started again in the same terminal
+while `events` is down, and waits in a dialog again, an `events` restarted with
+the same `--reports` takes it for the same wait: no line comes.
 
 An `events` or roster started fresh after the prompt was answered can't tell
 and leaves the worker out, so start `events` before you answer it. If someone

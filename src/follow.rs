@@ -2064,6 +2064,22 @@ mod tests {
         }
 
         #[test]
+        fn a_look_answered_much_later_than_the_last_does_not_make_sure() {
+            // Claude Code may have loaded between its start and its answers.
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..131).is_empty());
+            rex.on_call(MODES, |_| std::thread::sleep(Duration::from_millis(1300)));
+            assert!(ticks(&mut f, 131..133).is_empty());
+            // From then on each takes as long, and that is no reason to wait.
+            assert_eq!(ticks(&mut f, 133..160).len(), 1);
+        }
+
+        #[test]
         fn a_title_the_shell_sets_late_does_not_hide_a_stuck_worker() {
             let rex = server("block:a", "fix");
             records_by(&rex, 8, true, None);
