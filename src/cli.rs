@@ -11,8 +11,8 @@ use crate::source::Source;
 /// More sessions to follow, besides the lead's own.
 #[derive(Debug, Clone, Default, Args)]
 pub struct Sources {
-    /// Also follow the lead's workers in this session, usually on another
-    /// Rex server: `<host>:<session_id>`, where `<host>` is what `rex -S`
+    /// Also follow the workers in this session, usually on another Rex
+    /// server: `<host>:<session_id>`, where `<host>` is what `rex -S`
     /// takes, or empty for the local server. Repeatable. Replaces the config
     /// file's `sources`.
     #[arg(long = "source", value_name = "HOST:SESSION_ID", value_parser = Source::parse)]
@@ -155,8 +155,8 @@ pub enum Command {
     },
     /// Float detached workers that are blocked on a prompt into view, and
     /// sink them when they move on. One runs per user per Rex server; open
-    /// and spawn start it. Workers in other sources can't float here: with
-    /// notify = "cases" they get a case, otherwise nothing.
+    /// and spawn start it. Workers on other Rex servers can't float here:
+    /// with notify = "cases" they get a case, otherwise nothing.
     Watch {
         #[command(flatten)]
         sources: Sources,
