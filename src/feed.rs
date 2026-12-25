@@ -203,6 +203,7 @@ impl<'a> Feed<'a> {
         if !self.live || self.fetching.is_some() {
             return None;
         }
+        self.model.patient = true;
         let due = Some(self.model.failed(now)).filter(|due| !due.is_empty())?;
         (self.fetching, self.listed) = (Some(Vec::new()), false);
         Some(due)
@@ -210,17 +211,23 @@ impl<'a> Feed<'a> {
 
     /// Take the answers to [`Feed::start_fetch`]'s calls into the model. What
     /// events told of meanwhile stands. A listing is left out if an event
-    /// had a newer one made.
+    /// had a newer one made, and so is a block that closed, though it may be
+    /// back.
     pub fn take_answers(&mut self, answers: &Answers, now: u64) {
         if !self.current(answers.generation) {
             return;
         }
         let since = self.fetching.take().unwrap_or_default();
         let session = &self.source.session;
+        let closed = |id: &str| {
+            let mut events = since.iter().map(|(event, _)| event);
+            events.any(|e| matches!(e, Event::BlockClosed(block, _) if block == id))
+        };
         for id in &answers.made {
             match id {
                 None if self.listed => {}
                 None => self.model.list_again(answers, session, now),
+                Some(id) if closed(id) => {}
                 Some(id) => self.model.read_again(answers, session, id, now, &since),
             }
         }
@@ -487,6 +494,44 @@ mod tests {
         let answers = fetch(&mut feed, &rex, 40);
         feed.take_answers(&answers, 40);
         assert_eq!(states(&feed, 40), ["blocked"]);
+    }
+
+    #[test]
+    fn a_source_whose_reads_keep_failing_is_done_after_five_minutes() {
+        let rex = Fake::default();
+        worker(&rex, "done");
+        rex.fail("block:w program_status");
+        let mut feed = feed(&rex);
+        for now in 1..300 {
+            if let Some(due) = feed.start_fetch(now) {
+                let answers = Answers::fetch(&rex, "session:away", feed.generation, due);
+                feed.take_answers(&answers, now);
+            }
+            assert!(!feed.done(now), "done at {now}");
+        }
+        assert!(feed.done(300));
+    }
+
+    #[test]
+    fn an_answer_for_a_block_that_closed_is_not_taken_for_one_that_came_back() {
+        let rex = Fake::default();
+        worker(&rex, "blocked");
+        rex.fail("block:w program_status");
+        let mut feed = feed(&rex);
+        rex.heal();
+        let answers = fetch(&mut feed, &rex, 1);
+        // Its window moves to another session and back, and it goes on.
+        assert!(!feed.take(1, Some(set("", "working")), 1));
+        assert!(!feed.take(1, Some(Event::BlockClosed("block:w".into(), None)), 1));
+        worker(&rex, "done");
+        rex.fail("block:w program_status");
+        assert!(!feed.take(1, Some(Event::BlockCreated("block:w".into(), None)), 1));
+        rex.heal();
+        feed.take_answers(&answers, 1);
+        assert!(states(&feed, 1).is_empty());
+        let answers = fetch(&mut feed, &rex, 2);
+        feed.take_answers(&answers, 2);
+        assert_eq!(states(&feed, 2), ["done"]);
     }
 
     #[test]
