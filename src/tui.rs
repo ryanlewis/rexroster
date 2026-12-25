@@ -159,9 +159,7 @@ struct App<'a> {
     /// Why `open` or `spawn` couldn't start the watcher. Like `config_error`,
     /// it goes on the next key press only.
     watch_error: Option<String>,
-    /// The watcher's lock file, and the time up to which its failures to start
-    /// are old news.
-    watch_lock: PathBuf,
+    /// Their notes up to then are old news.
     watch_seen: SystemTime,
     fit: Fit,
     row_scale: size::RowScale,
@@ -218,8 +216,6 @@ pub struct Settings {
     pub error: Option<String>,
     /// The lead's pin file.
     pub pin: PathBuf,
-    /// The watcher's lock file.
-    pub watch_lock: PathBuf,
     /// Sources besides the lead's own session.
     pub sources: Vec<Source>,
 }
@@ -429,7 +425,6 @@ impl<'a> App<'a> {
             config_error: settings.error,
             pin_error: None,
             watch_error: None,
-            watch_lock: settings.watch_lock,
             // `open` starts the watcher while the roster it opened starts.
             watch_seen: SystemTime::now() - Duration::from_secs(2),
             fit: Fit::default(),
@@ -685,9 +680,9 @@ impl App<'_> {
 
     /// Say once that a watcher couldn't be started.
     fn check_watcher(&mut self) {
-        if let Some((at, why)) = watch::failure(&self.watch_lock, self.watch_seen) {
+        if let Some((at, note)) = watch::noted(&self.pin, self.watch_seen) {
             self.watch_seen = at;
-            self.watch_error = Some(format!("couldn't start the watcher: {why}"));
+            self.watch_error = Some(note);
         }
     }
 
@@ -2117,7 +2112,6 @@ mod tests {
             config_error: None,
             pin_error: None,
             watch_error: None,
-            watch_lock: own_dir().join("watch.lock"),
             watch_seen: UNIX_EPOCH,
             fit: Fit::default(),
             row_scale: size::RowScale::default(),
@@ -4383,13 +4377,10 @@ mod tests {
     #[test]
     fn says_once_that_a_watcher_could_not_be_started() {
         let dir = crate::lock::temp_dir("tui-watcher");
-        let lock = dir.join("watch.lock");
-        let start = || watch::start(std::path::Path::new("/nonexistent/x"), &[], &lock);
         let rex = Fake::default();
         // One from before the roster is old news.
-        start().unwrap_err();
         let mut a = starting(&rex, &dir);
-        a.watch_lock.clone_from(&lock);
+        watch::note(&a.pin, &Err(anyhow::anyhow!("couldn't start the watcher")));
         a.watch_seen = SystemTime::now() + Duration::from_secs(60);
         a.check_watcher();
         assert_eq!(a.shown_error(), None);
@@ -4400,7 +4391,7 @@ mod tests {
         send_later(&tx, Duration::from_millis(300), Msg::Rex(None));
         let mut t = Terminal::new(TestBackend::new(60, 4)).unwrap();
         a.run(&mut t, &rx).unwrap_err();
-        assert!(screen(&t).contains("couldn't start the watcher: starting /non"));
+        assert!(screen(&t).contains("couldn't start the watcher"));
         a.on_terminal_event(&press('j'), &[]);
         a.check_watcher();
         assert_eq!(a.shown_error(), None);
@@ -4900,7 +4891,6 @@ mod tests {
             path: None,
             error: None,
             pin: own_dir().join("pin"),
-            watch_lock: own_dir().join("watch.lock"),
             sources: Vec::new(),
         }
     }

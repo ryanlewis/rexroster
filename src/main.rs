@@ -150,15 +150,6 @@ fn lua(loader: bool) -> String {
 
 /// `rexroster watch`.
 fn run_watch(flagged: &[Source]) -> Result<()> {
-    if let Some(free) = watch::wait_for_lock(&watch::lock_path())? {
-        if free {
-            // Reads the config again: it may be off by now.
-            let list = flagged.to_vec();
-            let exe = std::env::current_exe().context("finding rexroster's own path")?;
-            start_watcher(&exe, &cli::Sources { list }.to_args());
-        }
-        return Ok(());
-    }
     let path = config::path();
     let (opts, file) = config::load_strict_with_sources(path.as_deref())?;
     // The local server's sessions are heard already.
@@ -196,7 +187,6 @@ fn run_roster(
             path,
             error,
             pin,
-            watch_lock: watch::lock_path(),
             sources,
         },
     )
@@ -216,7 +206,7 @@ fn run_open(session: &str, lead: &str, display: Display, flagged: Vec<Source>) -
     if let Some(err) = out.pin_error {
         eprintln!("rexroster: the roster opened, but the session name isn't pinned: {err}");
     }
-    start_watcher(&exe, &source_flags);
+    start_watcher(&exe, &source_flags, session, lead);
     Ok(())
 }
 
@@ -240,7 +230,7 @@ fn run_spawn(session: &str, spec: &launch::Spawn) -> Result<()> {
     if let Some(err) = out.open_error {
         eprintln!("rexroster: the worker started, but the roster didn't open: {err}");
     }
-    start_watcher(&exe, &[]);
+    start_watcher(&exe, &[], session, spec.lead);
     Ok(())
 }
 
@@ -292,9 +282,9 @@ fn events_sources(
 }
 
 /// Start the watcher in the background when the config wants one. A failure
-/// is a warning: the roster and the worker don't depend on it.
-/// `args` are passed on to `watch`: `open`'s `--source` flags.
-fn start_watcher(exe: &std::path::Path, args: &[String]) {
+/// is a warning, here and on the lead's roster: the roster and the worker
+/// don't depend on it. `args` are passed on to `watch`: `open`'s `--source` flags.
+fn start_watcher(exe: &Path, args: &[String], session: &str, lead: &str) {
     let opts = match config::load_strict(config::path().as_deref()) {
         Ok(opts) => opts,
         Err(err) => {
@@ -305,8 +295,10 @@ fn start_watcher(exe: &std::path::Path, args: &[String]) {
     if !opts.watch {
         return;
     }
-    if let Err(err) = watch::start(exe, args, &watch::lock_path()) {
-        eprintln!("rexroster: couldn't start the watcher: {err:#}");
+    let started = watch::start(exe, args, &watch::lock_path());
+    watch::note(&pin::path(&lock::dir(), session, lead), &started);
+    if let Err(err) = started {
+        eprintln!("rexroster: {err:#}");
     }
 }
 

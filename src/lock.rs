@@ -9,7 +9,6 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -164,18 +163,6 @@ pub fn temp_dir(name: &str) -> TempDir {
     TempDir(dir)
 }
 
-/// Whether the lock at `path` can be taken within `time`. It isn't kept.
-pub fn free_within(path: &Path, time: Duration) -> Result<bool> {
-    let deadline = Instant::now() + time;
-    while Lock::try_acquire(path)?.is_none() {
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Ok(true)
-}
-
 /// Whether the lock at `path` can be taken within half a second. A process
 /// another test forks while a lock's fd is open shares the lock until it
 /// execs, so a lock just released may still be held for a moment. Fork to
@@ -183,7 +170,13 @@ pub fn free_within(path: &Path, time: Duration) -> Result<bool> {
 /// should still fail.
 #[cfg(test)]
 pub fn freed(path: &Path) -> bool {
-    free_within(path, Duration::from_millis(500)).unwrap()
+    (0..50).any(|_| {
+        let free = Lock::try_acquire(path).unwrap().is_some();
+        if !free {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        free
+    })
 }
 
 #[cfg(test)]
@@ -197,7 +190,6 @@ mod tests {
         let first = Lock::try_acquire(&path).unwrap().expect("first gets it");
         // A separate open file description, as another process would have.
         assert!(Lock::try_acquire(&path).unwrap().is_none());
-        assert!(!free_within(&path, Duration::from_millis(60)).unwrap());
         drop(first);
         assert!(freed(&path));
     }
