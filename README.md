@@ -190,9 +190,11 @@ rex do roster_show_worker block=fix-login   # a block id or label
 
 It watches every session on the Rex server, including ones created later. Workers on other servers can't float; see [Remote sources](#remote-sources). The work is done by a Lua script built into the binary ([`lua/blocked-float.lua`](lua/blocked-float.lua)). The watcher replaces itself with `rex do -e <script> --all`, so in a process list it shows as `rex do`.
 
-`open` and `spawn` start the watcher in the background, in its own session with no terminal, so closing the shell or the roster does not stop it. Set `watch = false` in the config to turn this off.
+`open` and `spawn` start the watcher in the background, in its own session with no terminal, so closing the shell or the roster does not stop it. If the watcher can't start, ends at once or isn't up within 2 seconds, they say so on stderr, and the lead's roster shows it on its bottom line until you press a key. Set `watch = false` in the config to turn this off.
 
 Only one watcher runs per user per Rex server. It holds a lock file in `$XDG_RUNTIME_DIR/rexroster/`, or in `rexroster-<uid>/` under the temp directory when `XDG_RUNTIME_DIR` is not set, for as long as it runs. A second watcher finds the lock taken and exits. The lock goes when the process ends, however it ends. rexroster refuses a lock directory that another user owns or can open.
+
+What a watcher in the background prints on stderr goes to `watch-….log` beside the lock, and the next one that starts clears it.
 
 Beside the lock, the watcher keeps a `watch-….json` file of the blocks it floated and the cases it opened, and one more file for each remote source. The next watcher on the same Rex server starts from those files:
 
@@ -206,7 +208,7 @@ The cases of a remote source wait until a watcher follows that source again. Wit
 
 If the config file can't be parsed, `open` and `spawn` print a warning and don't start the watcher, and `rexroster watch` stops with the error.
 
-The watcher runs until the Rex server goes away or the process is killed. It reads `notify` and `sources` when it starts, so restart it after changing either: kill the `rex do` process, and the next `open` or `spawn` starts a new one. With `notify = "cases"` and remote sources, the watcher is a `rexroster watch` process with `rex do` as its child; kill the `rexroster watch` one (on Linux its children end with it; elsewhere kill its `rex do` and `rex … events` children too).
+The watcher runs until the Rex server goes away or the process is killed. It reads `notify` and `sources` when it starts, so restart it after changing either: kill the `rex do` process, and once it has ended, the next `open` or `spawn` starts a new one. It ends within a moment, or after up to 10 seconds if a `cases` call is running (on Linux, `tail --pid=<pid> -f /dev/null` waits for it). With `notify = "cases"` and remote sources, the watcher is a `rexroster watch` process with `rex do` as its child; kill the `rexroster watch` one (on Linux its children end with it; elsewhere kill its `rex do` and `rex … events` children too).
 
 ### Notifications
 

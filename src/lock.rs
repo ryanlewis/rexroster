@@ -9,6 +9,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -67,6 +68,18 @@ impl Lock {
             Err(TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("locking {}", path.display()))
             }
+        }
+    }
+
+    /// Take the lock, waiting up to `time` for it; `None` if it is still held.
+    pub fn acquire_within(path: &Path, time: Duration) -> Result<Option<Lock>> {
+        let deadline = Instant::now() + time;
+        loop {
+            let lock = Lock::try_acquire(path)?;
+            if lock.is_some() || Instant::now() >= deadline {
+                return Ok(lock);
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -170,13 +183,8 @@ pub fn temp_dir(name: &str) -> TempDir {
 /// should still fail.
 #[cfg(test)]
 pub fn freed(path: &Path) -> bool {
-    (0..50).any(|_| {
-        let free = Lock::try_acquire(path).unwrap().is_some();
-        if !free {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        free
-    })
+    let lock = Lock::acquire_within(path, Duration::from_millis(500));
+    lock.unwrap().is_some()
 }
 
 #[cfg(test)]

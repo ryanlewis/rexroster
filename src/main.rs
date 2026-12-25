@@ -206,7 +206,7 @@ fn run_open(session: &str, lead: &str, display: Display, flagged: Vec<Source>) -
     if let Some(err) = out.pin_error {
         eprintln!("rexroster: the roster opened, but the session name isn't pinned: {err}");
     }
-    start_watcher(&exe, &source_flags);
+    start_watcher(&exe, &source_flags, session, lead);
     Ok(())
 }
 
@@ -230,7 +230,7 @@ fn run_spawn(session: &str, spec: &launch::Spawn) -> Result<()> {
     if let Some(err) = out.open_error {
         eprintln!("rexroster: the worker started, but the roster didn't open: {err}");
     }
-    start_watcher(&exe, &[]);
+    start_watcher(&exe, &[], session, spec.lead);
     Ok(())
 }
 
@@ -282,9 +282,9 @@ fn events_sources(
 }
 
 /// Start the watcher in the background when the config wants one. A failure
-/// is a warning: the roster and the worker don't depend on it.
-/// `args` are passed on to `watch`: `open`'s `--source` flags.
-fn start_watcher(exe: &std::path::Path, args: &[String]) {
+/// is a warning, here and on the lead's roster: the roster and the worker
+/// don't depend on it. `args` are passed on to `watch`: `open`'s `--source` flags.
+fn start_watcher(exe: &Path, args: &[String], session: &str, lead: &str) {
     let opts = match config::load_strict(config::path().as_deref()) {
         Ok(opts) => opts,
         Err(err) => {
@@ -295,8 +295,10 @@ fn start_watcher(exe: &std::path::Path, args: &[String]) {
     if !opts.watch {
         return;
     }
-    if let Err(err) = watch::start(exe, args, &watch::lock_path()) {
-        eprintln!("rexroster: couldn't start the watcher: {err:#}");
+    let started = watch::start(exe, args, &watch::lock_path());
+    watch::note(&pin::path(&lock::dir(), session, lead), &started);
+    if let Err(err) = started {
+        eprintln!("rexroster: {err:#}");
     }
 }
 
