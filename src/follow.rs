@@ -1474,8 +1474,8 @@ mod tests {
             assert_eq!(rex.params(STATUS).len(), 1 + 7);
             assert!(f.done(6500));
             rex.heal();
-            let first = (6500..).find(|now| !f.tick(&mut ok, *now).is_empty());
-            assert!(first <= Some(6530), "{first:?}");
+            let first = (6500..7000).find(|now| !f.tick(&mut ok, *now).is_empty());
+            assert!(first.is_some_and(|t| t <= 6530), "{first:?}");
         }
 
         #[test]

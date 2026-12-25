@@ -1476,9 +1476,28 @@ mod tests {
         m.rest(start, 100, 1);
         assert!(m.retry(&rex, "s", from - 1).is_none());
         assert!(m.retry(&rex, "s", from).is_some());
-        // Nor is one from before the clock was set back waited out.
-        m.rest(start, 10_000, 1);
-        assert!(m.retry(&rex, "s", 200).is_some());
+    }
+
+    #[test]
+    fn only_a_wait_too_long_to_be_one_means_the_clock_was_set_back() {
+        let mut retry = Retry::after(None, 100);
+        for _ in 0..10 {
+            retry = Retry::after(Some(retry), retry.at);
+        }
+        assert_eq!(retry.wait, RETRY_MAX_SECS);
+        let failed = retry.at - RETRY_MAX_SECS;
+        assert!(!retry.due(failed));
+        assert!(retry.due(failed - 1));
+        assert!(!retry.due(retry.at - 1));
+        assert!(retry.due(retry.at));
+        // The same for a rest, which adds 2 s for what rounding cuts off.
+        let rex = Fake::default();
+        rex.fail("session.list_blocks");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        assert!(m.refresh(&rex, "s", 100).is_err());
+        m.retry_from = 200 + RETRY_MAX_SECS + 2;
+        assert!(m.retry(&rex, "s", 200).is_none());
+        assert!(m.retry(&rex, "s", 199).is_some());
     }
 
     #[test]
