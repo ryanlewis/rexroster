@@ -212,7 +212,14 @@ The watcher runs until the Rex server goes away or the process is killed. It rea
 
 Notifications are optional and off by default. With `notify = "none"` (the default) the watcher only floats and sinks.
 
-With `notify = "cases"`, the watcher also runs a separate `cases` CLI: it opens a "stuck" case with the prompt's message when it floats a worker (`cases open --kind stuck …`), and withdraws the case when the worker sinks (`cases withdraw`). A worker that is still blocked on the same prompt when the watcher restarts keeps its case. If the watcher is stopped while `cases withdraw` runs, the next watcher runs it again. If the watcher is stopped while `cases open` runs, or that call gives no id, the next watcher can't tell whether a case opened: it logs that one may still be open, and opens a case if the worker is still blocked, so you can get two. rexroster does not provide `cases`; leave this off unless you have a tool by that name that takes those commands.
+With `notify = "cases"`, the watcher also runs a separate `cases` CLI: it opens a "stuck" case with the prompt's message when it floats a worker (`cases open --kind=stuck …`), and withdraws the case when the worker sinks (`cases withdraw`). A worker that is still blocked on the same prompt when the watcher restarts keeps its case. If the watcher is stopped while `cases open` runs, or that call gives no id, the next watcher can't tell whether a case opened: it logs that one may still be open, and opens a case if the worker is still blocked, so you can get two.
+
+A `cases` call that fails is logged, and made again within about 30 seconds:
+
+- `cases open`, for as long as the worker is blocked on that prompt. One that may have worked is logged, and this watcher doesn't make it again for that prompt, as each could open one more case: it ran into its time limit (10 seconds, or 30 for a remote worker), was killed, gave no id, or said that the case "may or may not have been stored".
+- `cases withdraw`, up to 20 times, also by the next watcher if this one is stopped. Then the log says that the case may still be open. Exit status 3 means that the case can't be withdrawn any more, for example because you answered it, so the watcher lets it go.
+
+While `cases` is slow, the watcher goes on floating other workers. Once its calls to `cases` took a second, it finishes the one in progress and pauses for 2 seconds, so a worker that moved on is hidden within about one call. With many workers blocked, a call that failed can then take longer than 30 seconds to come round again. Each text is passed as `--body=<text>`, so one that starts with a dash is not taken for a flag. rexroster does not provide `cases`; leave this off unless you have a tool by that name that takes those commands.
 
 ## Options
 

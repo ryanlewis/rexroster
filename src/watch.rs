@@ -47,6 +47,15 @@ const SCRIPT: &str = include_str!("../lua/blocked-float.lua");
 /// again, so a block that always fails doesn't stall the event stream.
 const REREAD_SECS: u64 = 30;
 
+/// How often a case is tried to be withdrawn before the watcher gives up, so
+/// that one `cases` no longer takes doesn't go round for ever.
+const WITHDRAW_TRIES: u32 = 20;
+
+/// No event is handled during a `cases` call. So once calls took this long,
+/// `cases` is left alone for [`PAUSE`].
+const SLOW: Duration = Duration::from_secs(1);
+const PAUSE: Duration = Duration::from_secs(2);
+
 /// The script to run: a line that sets `NOTIFY`, then the built-in script.
 pub fn script(notify: Notify) -> String {
     format!("NOTIFY = \"{notify}\"\n{SCRIPT}")
@@ -312,11 +321,23 @@ fn term(pid: u32) {
     }
 }
 
+/// What came of asking for a case.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opened {
+    /// It opened, with this id.
+    Case(String),
+    /// It didn't open, so it can be tried again.
+    Failed,
+    /// It may have opened. Asked again, one more could open each time.
+    Unknown,
+}
+
 /// Opens and withdraws cases, as the script does with the `cases` CLI.
 pub trait Cases {
-    /// Open a "stuck" case for `worker`; its id, if it opened.
-    fn open(&self, worker: &str, msg: Option<&str>) -> Option<String>;
-    fn withdraw(&self, id: &str);
+    /// Open a "stuck" case for `worker`.
+    fn open(&self, worker: &str, msg: Option<&str>) -> Opened;
+    /// Withdraw the case. Whether that is settled, so not to be tried again.
+    fn withdraw(&self, id: &str) -> bool;
 }
 
 /// How long `cases open` may take before the watcher ends it. Long, as
@@ -346,58 +367,72 @@ impl Default for CasesCli {
 }
 
 impl Cases for CasesCli {
-    fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+    fn open(&self, worker: &str, msg: Option<&str>) -> Opened {
+        let body = msg.filter(|m| !m.is_empty());
+        let body = body.unwrap_or("Blocked with no message.");
         let mut cmd = Command::new(&self.bin);
-        cmd.args(["open", "--json", "--kind", "stuck", "--urgency", "blocking"])
-            .args(["--title", &format!("{worker} is waiting on a prompt")])
-            .args([
-                "--body",
-                msg.filter(|m| !m.is_empty())
-                    .unwrap_or("Blocked with no message."),
-            ])
-            .args(["--worker", worker, "--label", "rex-watch"]);
-        let out = match run_for(&mut cmd, self.open_timeout) {
-            Ran::Out(out) => out,
-            Ran::Failed => return None,
-            Ran::TimedOut => {
-                eprintln!("rexroster: cases open timed out for {worker}; a case may be left open");
-                return None;
+        // With `=`, a text that starts with a dash isn't taken for a flag.
+        cmd.args(["open", "--json", "--kind=stuck", "--urgency=blocking"])
+            .arg(format!("--title={worker} is waiting on a prompt"))
+            .arg(format!("--body={body}"))
+            .arg(format!("--worker={worker}"))
+            .arg("--label=rex-watch");
+        let why = match run_for(&mut cmd, self.open_timeout) {
+            Ran::Out(out) => {
+                let v: Value = serde_json::from_slice(&out).unwrap_or_default();
+                match v["id"].as_str() {
+                    Some(id) => return Opened::Case(id.to_owned()),
+                    None => "it gave no id".to_owned(),
+                }
             }
+            // `cases` says this when a remote store gave it no answer.
+            Ran::Failed(_, why) if why.contains("may or may not have been stored") => why,
+            Ran::Failed(None, _) => "it was killed".to_owned(),
+            Ran::Failed(Some(_), why) => {
+                eprintln!("rexroster: cases open failed for {worker}: {why}");
+                return Opened::Failed;
+            }
+            Ran::TimedOut => "it timed out".to_owned(),
         };
-        let v: Value = serde_json::from_slice(&out).ok()?;
-        v["id"].as_str().map(str::to_owned)
+        eprintln!("rexroster: cases open: {why}; a case may be left open for {worker}");
+        Opened::Unknown
     }
 
-    fn withdraw(&self, id: &str) {
+    fn withdraw(&self, id: &str) -> bool {
         let mut cmd = Command::new(&self.bin);
         cmd.args(["withdraw", id, "--reason", "No longer blocked"]);
-        run_for(&mut cmd, self.withdraw_timeout);
+        // With 3, `cases` says that this case can't be withdrawn any more.
+        matches!(
+            run_for(&mut cmd, self.withdraw_timeout),
+            Ran::Out(_) | Ran::Failed(Some(3), _)
+        )
     }
 }
 
 /// How a [`run_for`] call ended.
 enum Ran {
-    /// It exited 0, printing this.
+    /// It exited 0, printing this: nothing if that couldn't be read.
     Out(Vec<u8>),
-    /// It didn't start, exited non-zero, or its output couldn't be read.
-    Failed,
+    /// It exited non-zero with this code, or by a signal with none, saying
+    /// this on stderr. One that didn't start has the code 127, as in a shell.
+    Failed(Option<i32>, String),
     /// It was still running at the timeout, so it was ended.
     TimedOut,
 }
 
 /// Run `cmd` for up to `timeout`, in a process group of its own, with
-/// stdin and stderr null. One still running then is killed with its group,
-/// and reaped.
+/// stdin null. One still running then is killed with its group, and reaped.
 fn run_for(cmd: &mut Command, timeout: Duration) -> Ran {
     let deadline = Instant::now() + timeout;
-    let Ok(mut child) = cmd
+    let spawned = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0)
-        .spawn()
-    else {
-        return Ran::Failed;
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(err) => return Ran::Failed(Some(127), err.to_string()),
     };
     let group = libc::pid_t::try_from(child.id()).ok();
     let kill_group = || {
@@ -406,16 +441,7 @@ fn run_for(cmd: &mut Command, timeout: Duration) -> Ran {
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
     };
-    // Read on a thread, so a full pipe can't stall the child.
-    let Some(mut stdout) = child.stdout.take() else {
-        return Ran::Failed;
-    };
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
-        let _ = tx.send(buf);
-    });
+    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -429,16 +455,33 @@ fn run_for(cmd: &mut Command, timeout: Duration) -> Ran {
             }
         }
     };
-    if !status.success() {
-        return Ran::Failed;
-    }
-    // A process it left behind may hold stdout open: end it, as the output
+    // A process it left behind may hold its output open: end it, as the output
     // it gave as it exited is all there is.
-    let out = rx.recv_timeout(READ_GRACE).or_else(|_| {
-        kill_group();
-        rx.recv_timeout(READ_GRACE)
+    let read = |rx: mpsc::Receiver<Vec<u8>>| {
+        let out = rx.recv_timeout(READ_GRACE).or_else(|_| {
+            kill_group();
+            rx.recv_timeout(READ_GRACE)
+        });
+        out.unwrap_or_default()
+    };
+    if status.success() {
+        return Ran::Out(read(stdout));
+    }
+    let why = String::from_utf8_lossy(&read(stderr)).trim().to_owned();
+    Ran::Failed(status.code(), why)
+}
+
+/// Read `pipe` to its end on a thread, so a full pipe can't stall the child.
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
     });
-    out.map_or(Ran::Failed, Ran::Out)
+    rx
 }
 
 #[derive(Default)]
@@ -455,8 +498,11 @@ struct Watched {
     /// Whether the case is the last watcher's, and its prompt is still to be
     /// compared with the one the worker is on now.
     restored: bool,
-    /// The name a case was asked for with, until `cases` gives its id.
+    /// The name a case was asked for with, until `cases` gives its id or says
+    /// that none opened. While it is set, no other is asked for that prompt.
     asking: Option<String>,
+    /// When a case that didn't open, or had to wait, may be tried.
+    reopen_at: Option<Instant>,
     /// Whether its records have been read since it was listed.
     read: bool,
     /// When a block whose read failed may be read again.
@@ -470,6 +516,25 @@ impl Watched {
             self.worker = record.app == "rexlead";
         } else if id.is_empty() {
             self.root = Some(record);
+        }
+    }
+}
+
+/// A case to withdraw.
+struct Owed {
+    case: String,
+    /// How often that failed.
+    tries: u32,
+    /// When it may be tried again.
+    at: Option<Instant>,
+}
+
+impl From<String> for Owed {
+    fn from(case: String) -> Self {
+        Self {
+            case,
+            tries: 0,
+            at: None,
         }
     }
 }
@@ -500,8 +565,18 @@ pub struct Notifier<'a> {
     streams: Option<&'a Streams>,
     /// The file that keeps the open cases for the next watcher.
     state: Option<PathBuf>,
-    /// The cases to withdraw, until `cases` was asked to.
-    owed: Vec<String>,
+    /// The cases to withdraw, until `cases` did.
+    owed: Vec<Owed>,
+    /// How long calls to `cases` may take before a pause.
+    slow: Duration,
+    /// How long they took since `cases` was last left alone, and when the
+    /// last one ended.
+    spent: Duration,
+    last_call: Option<Instant>,
+    /// After that, until when `cases` is left alone.
+    paused: Option<Instant>,
+    /// Whether withdrawing goes first after the pause. The two take turns.
+    withdraw_first: bool,
 }
 
 impl<'a> Notifier<'a> {
@@ -518,6 +593,11 @@ impl<'a> Notifier<'a> {
             streams: None,
             state: None,
             owed: Vec::new(),
+            slow: SLOW,
+            spent: Duration::ZERO,
+            last_call: None,
+            paused: None,
+            withdraw_first: false,
         }
     }
 
@@ -538,7 +618,7 @@ impl<'a> Notifier<'a> {
         match saved(&path) {
             Ok(saved) => {
                 self.blocks.extend(saved.blocks);
-                self.owed = saved.owed;
+                self.owed = saved.owed.into_iter().map(Owed::from).collect();
             }
             Err(err) => eprintln!("rexroster: starting with no saved cases: {err:#}"),
         }
@@ -564,7 +644,8 @@ impl<'a> Notifier<'a> {
             })
             .collect();
         let tmp = path.with_extension("tmp");
-        let state = json!({ "blocks": blocks, "withdraw": self.owed });
+        let owed: Vec<_> = self.owed.iter().map(|o| &o.case).collect();
+        let state = json!({ "blocks": blocks, "withdraw": owed });
         let written =
             std::fs::write(&tmp, state.to_string()).and_then(|()| std::fs::rename(&tmp, path));
         if let Err(err) = written {
@@ -574,22 +655,47 @@ impl<'a> Notifier<'a> {
 
     /// Withdraw `case`, which its block no longer has, and forget it.
     fn withdraw(&mut self, case: String) {
-        self.owed.push(case);
+        self.owed.push(case.into());
         self.withdraw_owed();
     }
 
-    /// Withdraw the cases that are owed. They are saved as such first: if the
+    /// Withdraw the cases that are owed, until a call is slow, but for those
+    /// that failed a short while ago. They are saved as such first: if the
     /// watcher is killed meanwhile, the next one withdraws them, and doesn't
     /// take one for the case of a later prompt.
     fn withdraw_owed(&mut self) {
-        if self.owed.is_empty() {
+        let now = Instant::now();
+        let due = |o: &Owed| o.at.is_none_or(|at| now >= at);
+        if !self.owed.iter().any(due) {
             return;
         }
         self.save();
-        for case in &self.owed {
-            self.cases.withdraw(case);
+        // The one that waited longest goes first.
+        self.owed.sort_by_key(|o| o.at);
+        for mut o in std::mem::take(&mut self.owed) {
+            if self.is_paused() || !due(&o) {
+                self.owed.push(o);
+                continue;
+            }
+            let start = Instant::now();
+            let settled = self.cases.withdraw(&o.case);
+            if self.called(start) {
+                self.withdraw_first = false;
+            }
+            if settled {
+                continue;
+            }
+            o.tries += 1;
+            o.at = Some(Instant::now() + self.reread_after);
+            if o.tries < WITHDRAW_TRIES {
+                self.owed.push(o);
+            } else {
+                eprintln!(
+                    "rexroster: cases withdraw keeps failing; case {} may still be open",
+                    o.case
+                );
+            }
         }
-        self.owed.clear();
         self.save();
     }
 
@@ -614,7 +720,7 @@ impl<'a> Notifier<'a> {
         self.blocks.retain(|id, w| {
             let keep = list.iter().any(|b| &b.id == id);
             if !keep {
-                owed.extend(w.case.take());
+                owed.extend(w.case.take().map(Owed::from));
             }
             keep
         });
@@ -744,7 +850,8 @@ impl<'a> Notifier<'a> {
 
     /// List the blocks again if the wait after a failed listing is over, and
     /// read and settle every block whose wait after a failed read is over,
-    /// for when no event about them comes.
+    /// for when no event about them comes. Then call `cases` again where that
+    /// failed.
     pub fn reread_due(&mut self) {
         if self.relist_at.is_some_and(|at| Instant::now() >= at) {
             let _ = self.refresh(false);
@@ -758,11 +865,56 @@ impl<'a> Notifier<'a> {
         for block in due {
             self.reread(&block);
         }
+        let now = Instant::now();
+        let unopened = self
+            .blocks
+            .iter()
+            .filter(|(_, w)| w.reopen_at.is_some_and(|at| now >= at));
+        let mut unopened: Vec<_> = unopened.map(|(id, w)| (w.reopen_at, id.clone())).collect();
+        unopened.sort();
+        if self.withdraw_first {
+            self.withdraw_owed();
+        }
+        for (_, block) in unopened {
+            self.settle(&block);
+        }
+        self.withdraw_owed();
     }
 
-    /// How long a failed read waits before it is tried again.
-    pub fn reread_after(&self) -> Duration {
-        self.reread_after
+    /// Whether `cases` is left alone now. Not once the watcher is stopping:
+    /// a case that opened meanwhile has to go.
+    fn is_paused(&self) -> bool {
+        self.paused.is_some_and(|at| Instant::now() < at)
+            && !self.streams.is_some_and(Streams::stopping)
+    }
+
+    /// Take note of a call to `cases` made at `start`. Whether `cases` is to
+    /// be left alone now.
+    fn called(&mut self, start: Instant) -> bool {
+        let now = Instant::now();
+        if self.last_call.is_none_or(|at| start >= at + PAUSE) {
+            self.spent = Duration::ZERO;
+        }
+        self.spent += now - start;
+        self.last_call = Some(now);
+        let slow = self.spent >= self.slow;
+        if slow {
+            self.paused = Some(now + PAUSE);
+        }
+        slow
+    }
+
+    /// How long to wait for an event before [`Self::reread_due`] has something
+    /// to do.
+    fn next_due(&self) -> Duration {
+        let now = Instant::now();
+        let opens = self.blocks.values().filter_map(|w| w.reopen_at);
+        let withdraws = self.owed.iter().map(|o| o.at.unwrap_or(now));
+        let next = opens.chain(withdraws).min();
+        next.map_or(self.reread_after, |at| {
+            let at = self.paused.map_or(at, |paused| at.max(paused));
+            at.saturating_duration_since(now).min(self.reread_after)
+        })
     }
 
     /// Ignore `block`'s events for a while, forgetting any whose time is up.
@@ -806,11 +958,26 @@ impl<'a> Notifier<'a> {
         {
             self.withdraw(case);
         }
+        let paused = self.paused.filter(|_| self.is_paused());
         let Some(w) = self.blocks.get_mut(block) else {
             return;
         };
         match (&w.case, blocked) {
             (None, true) => {
+                // One that may have opened for this prompt is not asked for
+                // again, and one that failed only after a while.
+                let waits = w.asking.is_some() || w.reopen_at.is_some_and(|at| Instant::now() < at);
+                if waits && w.msg == msg {
+                    if w.asking.is_some() {
+                        w.reopen_at = None;
+                    }
+                    return;
+                }
+                if let Some(at) = paused {
+                    // One that is due already keeps its place.
+                    w.reopen_at = Some(w.reopen_at.map_or(at, |due| due.min(at)));
+                    return;
+                }
                 // None once the watcher is stopping; it waits for this one,
                 // up to STOP_WAIT: an open slower than that is not withdrawn.
                 let busy = match streams.map(Streams::start) {
@@ -821,14 +988,19 @@ impl<'a> Notifier<'a> {
                 w.asking = Some(worker.clone());
                 w.msg.clone_from(&msg);
                 self.save();
-                // A case that didn't open is tried again on the next change.
-                let case = cases.open(&worker, msg.as_deref());
+                let start = Instant::now();
+                let opened = cases.open(&worker, msg.as_deref());
+                self.withdraw_first |= self.called(start);
+                let reopen_at = Instant::now() + self.reread_after;
                 let Some(w) = self.blocks.get_mut(block) else {
                     return;
                 };
-                w.case = case;
-                if w.case.is_some() {
+                w.reopen_at = (opened == Opened::Failed).then_some(reopen_at);
+                if opened != Opened::Unknown {
                     w.asking = None;
+                }
+                if let Opened::Case(case) = opened {
+                    w.case = Some(case);
                 }
                 // Stopped while it opened: take it back before letting go.
                 if streams.is_some_and(Streams::stopping)
@@ -846,7 +1018,13 @@ impl<'a> Notifier<'a> {
                     self.withdraw(case);
                 }
             }
-            _ => {}
+            (None, false) => {
+                w.reopen_at = None;
+                if w.asking.take().is_some() {
+                    self.save();
+                }
+            }
+            (Some(_), true) => {}
         }
     }
 }
@@ -879,9 +1057,9 @@ fn follow_remote_with(streams: &Streams, cli: &rex::Cli, mut notifier: Notifier,
             }
             // No case opens once the watcher is stopping.
             if !streams.stopping() && notifier.refresh(true).is_ok() {
-                // A quiet stream still retries the blocks whose read failed.
+                // A quiet stream still retries what failed.
                 loop {
-                    let next = rx.recv_timeout(notifier.reread_after());
+                    let next = rx.recv_timeout(notifier.next_due());
                     if streams.stopping() {
                         break;
                     }
@@ -902,6 +1080,8 @@ fn follow_remote_with(streams: &Streams, cli: &rex::Cli, mut notifier: Notifier,
         if streams.wait_stop(retry) {
             return;
         }
+        // The source may stay away for long; its cases needn't wait for it.
+        notifier.withdraw_owed();
     }
 }
 
@@ -966,17 +1146,23 @@ mod tests {
     #[derive(Default)]
     struct FakeCases {
         log: std::cell::RefCell<Vec<String>>,
+        /// What comes of each open, unless it works.
+        open: std::cell::RefCell<Option<Opened>>,
+        /// Whether withdrawing fails.
+        stuck: std::cell::Cell<bool>,
     }
 
     impl Cases for FakeCases {
-        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Opened {
             let mut log = self.log.borrow_mut();
             log.push(format!("open {worker}: {}", msg.unwrap_or_default()));
-            Some(format!("case-{}", log.len()))
+            let case = Opened::Case(format!("case-{}", log.len()));
+            self.open.borrow().clone().unwrap_or(case)
         }
 
-        fn withdraw(&self, id: &str) {
+        fn withdraw(&self, id: &str) -> bool {
             self.log.borrow_mut().push(format!("withdraw {id}"));
+            !self.stuck.get()
         }
     }
 
@@ -1181,15 +1367,15 @@ mod tests {
     struct SentCases(mpsc::Sender<String>);
 
     impl Cases for SentCases {
-        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Opened {
             let _ = self
                 .0
                 .send(format!("open {worker}: {}", msg.unwrap_or_default()));
-            Some("case-1".into())
+            Opened::Case("case-1".into())
         }
 
-        fn withdraw(&self, id: &str) {
-            let _ = self.0.send(format!("withdraw {id}"));
+        fn withdraw(&self, id: &str) -> bool {
+            self.0.send(format!("withdraw {id}")).is_ok()
         }
     }
 
@@ -1567,50 +1753,59 @@ exit {code}"#,
         let dir = lock::temp_dir("watch-cases-open");
         lock::make_dir(&dir).unwrap();
         let cases = fake_cases(&dir, "ok", r#"{"id":"c-1"}"#, 0);
-        assert_eq!(
-            cases.open("bert/docs", Some("Allow push?")).as_deref(),
-            Some("c-1")
-        );
+        let opened = Opened::Case("c-1".into());
+        // Neither text is taken for a flag.
+        assert_eq!(cases.open("-v/docs", Some("--help")), opened);
         assert_eq!(
             args_of(&cases),
-            "open\n--json\n--kind\nstuck\n--urgency\nblocking\n\
-             --title\nbert/docs is waiting on a prompt\n--body\nAllow push?\n\
-             --worker\nbert/docs\n--label\nrex-watch\n"
+            "open\n--json\n--kind=stuck\n--urgency=blocking\n\
+             --title=-v/docs is waiting on a prompt\n--body=--help\n\
+             --worker=-v/docs\n--label=rex-watch\n"
         );
         for msg in [None, Some("")] {
-            assert_eq!(cases.open("w", msg).as_deref(), Some("c-1"));
+            assert_eq!(cases.open("w", msg), opened);
             assert!(
-                args_of(&cases).contains("\n--body\nBlocked with no message.\n"),
+                args_of(&cases).contains("\n--body=Blocked with no message.\n"),
                 "{msg:?}"
             );
         }
     }
 
     #[test]
-    fn the_cases_cli_gives_no_id_when_open_fails() {
+    fn the_cases_cli_tells_a_failed_open_from_one_that_may_have_worked() {
         let dir = lock::temp_dir("watch-cases-fail");
         lock::make_dir(&dir).unwrap();
-        for (name, out, code) in [
-            ("exit1", r#"{"id":"c-1"}"#, 1),
-            ("garbage", "not json", 0),
-            ("noid", r#"{"id":7}"#, 0),
+        for (name, body, want) in [
+            ("exit1", "echo '{\"id\":\"c-1\"}'; exit 1", Opened::Failed),
+            ("garbage", "echo not json", Opened::Unknown),
+            ("noid", "echo '{\"id\":7}'", Opened::Unknown),
+            ("killed", "kill -9 $$", Opened::Unknown),
+            (
+                "noanswer",
+                "echo 'Error: gone; the write may or may not have been stored: check' >&2; exit 1",
+                Opened::Unknown,
+            ),
         ] {
-            let cases = fake_cases(&dir, name, out, code);
-            assert_eq!(cases.open("w", None), None, "{name}");
+            let bin = dir.join(name);
+            sh_script(&bin, body);
+            let cases = cases_for(bin, Duration::from_secs(5));
+            assert_eq!(cases.open("w", None), want, "{name}");
         }
-        let missing = CasesCli {
-            bin: dir.join("missing"),
-            ..CasesCli::default()
-        };
-        assert_eq!(missing.open("w", None), None);
-        missing.withdraw("c-1");
+        let missing = cases_for(dir.join("missing"), Duration::from_secs(5));
+        assert_eq!(missing.open("w", None), Opened::Failed);
+        assert!(!missing.withdraw("c-1"));
     }
 
     #[test]
     fn the_cases_cli_withdraws_a_case() {
         let dir = lock::temp_dir("watch-cases-withdraw");
         lock::make_dir(&dir).unwrap();
-        let cases = fake_cases(&dir, "withdraw", "", 1);
+        // With 3, `cases` says that the case is past withdrawing.
+        for (code, settled) in [(0, true), (1, false), (3, true), (4, false)] {
+            let cases = fake_cases(&dir, &format!("exit{code}"), "", code);
+            assert_eq!(cases.withdraw("c-1"), settled, "{code}");
+        }
+        let cases = fake_cases(&dir, "withdraw", "", 0);
         cases.withdraw("c-1");
         assert_eq!(
             args_of(&cases),
@@ -1630,7 +1825,7 @@ exit {code}"#,
         sh_script(&bin, "echo '{\"id\":\"c-9\"}'\nsleep 30 &");
         let cases = cases_for(bin, Duration::from_secs(5));
         let t = Instant::now();
-        assert_eq!(cases.open("w", None).as_deref(), Some("c-9"));
+        assert_eq!(cases.open("w", None), Opened::Case("c-9".into()));
         assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
     }
 
@@ -1674,8 +1869,8 @@ exit {code}"#,
             sh_script(&bin, body);
             let cases = cases_for(bin.clone(), Duration::from_secs(1));
             let t = Instant::now();
-            assert_eq!(cases.open("w", None), None, "{name}");
-            cases.withdraw("c-1");
+            assert_eq!(cases.open("w", None), Opened::Unknown, "{name}");
+            assert!(!cases.withdraw("c-1"));
             assert!(
                 t.elapsed() < Duration::from_secs(4),
                 "{name}: {:?}",
@@ -2097,15 +2292,15 @@ exit {code}"#,
     }
 
     impl Cases for StopDuringOpen<'_> {
-        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Opened {
             // kill_all would wait for this open: it is still held.
             assert_eq!(self.streams.list().starting, 1);
             self.streams.list().stopping = true;
             self.cases.open(worker, msg)
         }
 
-        fn withdraw(&self, id: &str) {
-            self.cases.withdraw(id);
+        fn withdraw(&self, id: &str) -> bool {
+            self.cases.withdraw(id)
         }
     }
 
@@ -2120,6 +2315,8 @@ exit {code}"#,
             streams: &streams,
         };
         let mut n = Notifier::new(away(), &rex, &cases).with_streams(&streams);
+        // A slow open doesn't keep the withdraw waiting.
+        n.slow = Duration::ZERO;
         n.refresh(true).unwrap();
         // Withdrawn before kill_all could return, and block:b never opens.
         assert_eq!(
@@ -2168,6 +2365,316 @@ exit {code}"#,
         n.reread_after = Duration::ZERO;
         let _ = n.refresh(true);
         then(&mut n);
+    }
+
+    /// Lets `n`'s waits run out.
+    fn wait_is_over(n: &mut Notifier) {
+        let earlier = |at: Instant| at.checked_sub(n.reread_after);
+        for w in n.blocks.values_mut() {
+            w.reopen_at = w.reopen_at.and_then(earlier);
+        }
+        for o in &mut n.owed {
+            o.at = o.at.and_then(earlier);
+        }
+        n.paused = None;
+    }
+
+    #[test]
+    fn a_failed_open_is_tried_again_while_the_worker_is_on_that_prompt() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        *cases.open.borrow_mut() = Some(Opened::Failed);
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        let opens = || cases.log.borrow().len();
+        // Neither an event nor a reconnect tries it before the wait is over.
+        n.apply(root("block:w", "blocked"));
+        n.refresh(true).unwrap();
+        n.reread_due();
+        assert_eq!(opens(), 1);
+        wait_is_over(&mut n);
+        n.reread_due();
+        n.reread_due();
+        assert_eq!(opens(), 2);
+        // It works, so that was the last one.
+        *cases.open.borrow_mut() = None;
+        wait_is_over(&mut n);
+        n.reread_due();
+        wait_is_over(&mut n);
+        n.reread_due();
+        assert_eq!(opens(), 3);
+        // Another prompt doesn't wait for the last one's retry.
+        n.apply(root("block:w", "working"));
+        *cases.open.borrow_mut() = Some(Opened::Failed);
+        n.apply(root("block:w", "blocked"));
+        n.apply(root("block:w", "working"));
+        n.apply(root("block:w", "blocked"));
+        assert_eq!(opens(), 6);
+        // Nor is one tried again once the worker moved on.
+        n.apply(root("block:w", "working"));
+        wait_is_over(&mut n);
+        n.reread_due();
+        assert_eq!(opens(), 6);
+    }
+
+    #[test]
+    fn another_prompt_does_not_wait_for_the_last_ones_retry() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        *cases.open.borrow_mut() = Some(Opened::Failed);
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        *cases.open.borrow_mut() = None;
+        n.apply(prompt("Allow rm?"));
+        assert_eq!(
+            *cases.log.borrow(),
+            ["open bert/docs: Allow push?", "open bert/docs: Allow rm?"]
+        );
+    }
+
+    /// `block:w` blocks on `msg`.
+    fn prompt(msg: &str) -> Event {
+        let mut event = root("block:w", "blocked");
+        if let Event::Status { record, .. } = &mut event {
+            record.msg = Some(msg.into());
+        }
+        event
+    }
+
+    #[test]
+    fn a_slow_cases_gets_one_call_at_a_time() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        let ids = ["a", "b", "c", "d", "e"];
+        let list = ids.map(|id| json!({"block_id": format!("block:{id}"), "label": id}));
+        rex.on("session.list_blocks", json!({"blocks": list}));
+        let blocked = json!({"records": [
+            {"id": "meta", "app": "rexlead", "state": "idle", "msg": "{}"},
+            {"app": "claude-code", "state": "blocked", "msg": "Allow push?"},
+        ]});
+        for id in ids {
+            rex.on(&format!("block:{id} program_status"), blocked.clone());
+        }
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.slow = Duration::ZERO;
+        let calls = || cases.log.borrow().len();
+        n.refresh(true).unwrap();
+        assert_eq!(calls(), 1);
+        // Events go on, and nothing is called before the pause is over.
+        assert!(n.next_due() <= PAUSE);
+        n.apply(root("block:a", "working"));
+        n.apply(root("block:e", "working"));
+        n.reread_due();
+        assert_eq!(calls(), 1);
+        // From now on all fail. Each gets its turn, and so does withdrawing.
+        *cases.open.borrow_mut() = Some(Opened::Failed);
+        cases.stuck.set(true);
+        for turn in 2..=25 {
+            // Two turns take as long as a failed call has to wait.
+            for w in n.blocks.values_mut() {
+                w.reopen_at = w
+                    .reopen_at
+                    .and_then(|at| at.checked_sub(Duration::from_secs(REREAD_SECS / 2)));
+            }
+            for o in &mut n.owed {
+                o.at =
+                    o.at.and_then(|at| at.checked_sub(Duration::from_secs(REREAD_SECS / 2)));
+            }
+            n.paused = None;
+            n.reread_due();
+            assert_eq!(calls(), turn);
+        }
+        let log = cases.log.borrow();
+        let count = |what: &str| log.iter().filter(|l| l.contains(what)).count();
+        for what in ["/b:", "/c:", "/d:", "withdraw"] {
+            assert!(count(what) >= 3, "{what} in {log:?}");
+        }
+        assert_eq!(count("/e:"), usize::from(log[0].contains("/e:")));
+    }
+
+    #[test]
+    fn short_calls_add_up_to_a_slow_cases() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        let mut n = Notifier::new(away(), &rex, &cases);
+        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
+        assert!(!n.called(ago(600).unwrap()));
+        assert!(n.called(ago(600).unwrap()));
+        assert!(n.is_paused());
+        // Left alone for a while since: it starts again from nothing.
+        n.last_call = ago(5000);
+        assert!(!n.called(ago(600).unwrap()));
+    }
+
+    #[test]
+    fn withdraws_that_fail_take_turns() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        cases.stuck.set(true);
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
+        n.slow = Duration::ZERO;
+        n.owed = ["case-1", "case-2", "case-3"]
+            .map(|c| c.to_owned().into())
+            .into();
+        for _ in 0..6 {
+            n.paused = None;
+            n.withdraw_owed();
+        }
+        let turns = [1, 2, 3, 1, 2, 3].map(|c| format!("withdraw case-{c}"));
+        assert_eq!(*cases.log.borrow(), turns);
+    }
+
+    #[test]
+    fn a_quiet_follower_goes_on_after_the_pause() {
+        let dir = lock::temp_dir("watch-follower-pause");
+        lock::make_dir(&dir).unwrap();
+        let cli = rex_script(
+            &dir,
+            r#"  events) exec sleep 60 ;;
+  api) echo '{"blocks":[{"block_id":"block:a","label":"a","placement":"detached"},{"block_id":"block:b","label":"b","placement":"detached"}]}' ;;
+  block) echo '{"records":[{"id":"meta","app":"rexlead","state":"idle","msg":"{}"},{"app":"claude-code","state":"blocked","msg":"Allow push?"}]}' ;;"#,
+        );
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (cases_tx, cases) = mpsc::channel();
+        let follower = streams.clone();
+        std::thread::spawn(move || {
+            let sent = SentCases(cases_tx);
+            let mut notifier = Notifier::new(away(), &cli, &sent).with_streams(&follower);
+            notifier.slow = Duration::ZERO;
+            follow_remote_with(&follower, &cli, notifier, RETRY);
+        });
+        // Long before a failed read would be tried again.
+        for _ in 0..2 {
+            cases
+                .recv_timeout(Duration::from_secs(REREAD_SECS / 2))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_came_and_went_in_a_pause_leaves_nothing_due() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        *cases.open.borrow_mut() = Some(Opened::Unknown);
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.slow = Duration::ZERO;
+        n.refresh(true).unwrap();
+        n.apply(prompt("Allow rm?"));
+        assert!(n.next_due() <= PAUSE);
+        n.apply(prompt("Allow push?"));
+        assert!(n.next_due() > PAUSE);
+        assert_eq!(cases.log.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_withdraw_is_tried_again_while_the_source_is_away() {
+        /// Withdrawing fails once; the second time the watcher is stopped.
+        struct Second(std::cell::Cell<bool>, Streams);
+        impl Cases for Second {
+            fn open(&self, _: &str, _: Option<&str>) -> Opened {
+                Opened::Failed
+            }
+            fn withdraw(&self, _: &str) -> bool {
+                if self.0.replace(true) {
+                    self.1.kill_all();
+                }
+                false
+            }
+        }
+        let dir = lock::temp_dir("watch-withdraw-away");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, r#"{"blocks": {}, "withdraw": ["case-1"]}"#).unwrap();
+        let cli = crate::rex::Cli::with_bin(dir.join("missing"));
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (done_tx, done_rx) = mpsc::channel();
+        let follower = streams.clone();
+        std::thread::spawn(move || {
+            let cases = Second(false.into(), follower.clone());
+            let mut notifier = Notifier::new(away(), &cli, &cases).with_streams(&follower);
+            notifier.reread_after = Duration::ZERO;
+            let notifier = notifier.with_state(path);
+            follow_remote_with(&follower, &cli, notifier, Duration::from_millis(1));
+            let _ = done_tx.send(());
+        });
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn an_open_that_may_have_worked_is_not_tried_again_for_that_prompt() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        *cases.open.borrow_mut() = Some(Opened::Unknown);
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
+        n.refresh(true).unwrap();
+        n.reread_due();
+        n.apply(root("block:w", "blocked"));
+        n.refresh(true).unwrap();
+        assert_eq!(cases.log.borrow().len(), 1);
+        n.apply(root("block:w", "working"));
+        n.apply(root("block:w", "blocked"));
+        assert_eq!(cases.log.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_withdraw_is_tried_again_but_not_for_ever() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-withdraw-again");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        two_blocked_workers(&rex);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        let calls = |id: &str| {
+            let call = format!("withdraw {id}");
+            cases.log.borrow().iter().filter(|c| **c == call).count()
+        };
+        cases.stuck.set(true);
+        n.apply(root("block:a", "working"));
+        n.reread_due();
+        n.withdraw_owed();
+        assert_eq!(calls("case-1"), 1);
+        // Another case doesn't hurry it.
+        n.apply(root("block:b", "working"));
+        assert_eq!((calls("case-1"), calls("case-2")), (1, 1));
+        for _ in 0..30 {
+            wait_is_over(&mut n);
+            n.reread_due();
+        }
+        let tries = WITHDRAW_TRIES as usize;
+        assert_eq!((calls("case-1"), calls("case-2")), (tries, tries));
+        assert_eq!(saved(&path).unwrap().owed, Vec::<String>::new());
+        // The next watcher takes one over that still fails.
+        cases.log.borrow_mut().clear();
+        n.apply(root("block:a", "blocked"));
+        n.apply(root("block:a", "working"));
+        restarted(&path, &rex, &cases, |_| cases.stuck.set(false));
+        assert_eq!(calls("case-1"), 2);
+        restarted(&path, &rex, &cases, |_| {});
+        restarted(&path, &rex, &cases, |_| {});
+        assert_eq!(calls("case-1"), 3);
+    }
+
+    #[test]
+    fn a_root_record_that_went_unheard_is_missed_at_the_next_read() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        let meta = json!({"id": "meta", "app": "rexlead", "state": "idle", "msg": "{}"});
+        rex.on("block:w program_status", json!({"records": [meta]}));
+        n.refresh(true).unwrap();
+        assert_eq!(cases.log.borrow()[1..], ["withdraw case-1"]);
     }
 
     #[test]
@@ -2284,12 +2791,12 @@ exit {code}"#,
     }
 
     impl Cases for KilledIn<'_> {
-        fn open(&self, worker: &str, msg: Option<&str>) -> Option<String> {
+        fn open(&self, worker: &str, msg: Option<&str>) -> Opened {
             self.run("open", || self.cases.open(worker, msg))
         }
 
-        fn withdraw(&self, id: &str) {
-            self.run("withdraw", || self.cases.withdraw(id));
+        fn withdraw(&self, id: &str) -> bool {
+            self.run("withdraw", || self.cases.withdraw(id))
         }
     }
 
@@ -2392,15 +2899,20 @@ exit {code}"#,
     struct SeesState<'a>(&'a Path, std::cell::RefCell<Vec<Value>>);
 
     impl Cases for SeesState<'_> {
-        fn open(&self, _: &str, _: Option<&str>) -> Option<String> {
+        fn open(&self, _: &str, _: Option<&str>) -> Opened {
             let text = std::fs::read(self.0).unwrap();
             self.1
                 .borrow_mut()
                 .push(serde_json::from_slice(&text).unwrap());
-            (self.1.borrow().len() > 1).then(|| "case-2".into())
+            match self.1.borrow().len() {
+                1 => Opened::Unknown,
+                _ => Opened::Case("case-2".into()),
+            }
         }
 
-        fn withdraw(&self, _: &str) {}
+        fn withdraw(&self, _: &str) -> bool {
+            true
+        }
     }
 
     #[test]
@@ -2755,6 +3267,7 @@ for _, line in ipairs(json.decode([==[{lines}]==])) do
     watcher()
     block(ctx.block_id, "s1", "working")
     if floated then set(ctx.block_id, "blocked") end
+    blocks[ctx.block_id].records = {{ type(ev.record) == "table" and ev.record or nil }}
     if name == "block_closed" then blocks[ctx.block_id] = nil end
     log = {{}}
     if handlers[name] then handlers[name](ctx, ev) end
@@ -2925,6 +3438,149 @@ end
             "log: looking again in 30 s: reply to move a broke|open a: p|floating|sank a|withdraw case-1|a is detached",
         ),
         (
+            "a failed open is tried again, at the scan's pace, until it works",
+            r#"block("a", "s1", "blocked", "p"); block("b", "s1", "working"); broken = { cases = true }; start()
+               set("b", "blocked", "q"); set("b", "working"); tick(); broken = {}; tick(); tick()"#,
+            "floated a: p|open a: p|log: cases open failed for a, trying again within 30 s: cases broke|floated b: q|open b: q|log: cases open failed for b, trying again within 30 s: cases broke|sank b\
+             |open a: p|log: cases open failed for a, trying again within 30 s: cases broke|open a: p",
+        ),
+        (
+            "a failed open is not tried again once the worker moved on",
+            r#"block("a", "s1", "blocked", "p"); broken = { cases = true }; start(); set("a", "working"); broken = {}; tick(); start()"#,
+            "floated a: p|open a: p|log: cases open failed for a, trying again within 30 s: cases broke|sank a",
+        ),
+        (
+            "nor is one that may have worked",
+            r#"for i, r in ipairs{ { ok = false, code = -1, stderr = "", timed_out = true }, { ok = true, code = 0, stdout = "?", stderr = "" },
+                 { ok = false, code = 1, stderr = "it may or may not have been stored" } } do
+                 fresh(); write_state('{"run":"run-1","blocks":{}}'); block("a", "s1", "blocked", "p" .. i)
+                 broken = { cases = r, ["list s2"] = true }; start(); broken = { cases = true }; tick()
+                 kept = kept or {}; for _, l in ipairs(log) do kept[#kept + 1] = l end
+               end; log, kept = kept, nil"#,
+            "log: looking again in 30 s: list s2 broke|floated a: p1|open a: p1|log: cases open gave no id, so a case may be open for a: timed out\
+             |log: looking again in 30 s: list s2 broke|floated a: p2|open a: p2|log: cases open gave no id, so a case may be open for a: \
+             |log: looking again in 30 s: list s2 broke|floated a: p3|open a: p3|log: cases open gave no id, so a case may be open for a: it may or may not have been stored",
+        ),
+        (
+            "a failed withdraw is tried again, also by the next watcher",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { withdraw = { ok = false, code = 1, stderr = "locked" } }
+               set("a", "working"); block("b", "s1", "blocked", "q"); set("b", "blocked", "q"); start(); broken = {}; tick(); tick(); start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|log: cases withdraw failed for case-1, trying again within 30 s: locked\
+             |floated b: q|open b: q|withdraw case-1|log: cases withdraw failed for case-1, trying again within 30 s: locked|withdraw case-1",
+        ),
+        (
+            "one that failed to withdraw is kept while another is withdrawn",
+            r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); start(); broken = { withdraw = { ok = false, code = 1, stderr = "locked" } }
+               set("a", "working"); broken = {}; set("b", "working"); tick()"#,
+            "floated a: p|floated b: q|open a: p|open b: q|sank a|withdraw case-1|log: cases withdraw failed for case-1, trying again within 30 s: locked\
+             |sank b|withdraw case-2|withdraw case-1",
+        ),
+        (
+            "a case that is past withdrawing is let go",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { withdraw = { ok = false, code = 3, stderr = "answered" } }
+               set("a", "working"); tick(); start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "a failed open, then straight on to another prompt",
+            r#"block("a", "s1", "blocked", "p"); broken = { cases = true }; start(); set("a", "blocked", "q"); broken = {}; tick()
+               set("a", "blocked", "r"); set("a", "working")"#,
+            "floated a: p|open a: p|log: cases open failed for a, trying again within 30 s: cases broke|open a: q|log: cases open failed for a, trying again within 30 s: cases broke|open a: q|sank a|withdraw case-1",
+        ),
+        (
+            "old events don't bring back a prompt that is over, nor ask for a case again",
+            r#"block("a", "s1", "blocked", "r"); broken = { cases = { ok = false, code = -1, timed_out = true, stderr = "" } }; start(); broken = {}
+               local changed, ctx = handlers["terminal.program_status_changed"], { session_id = "s1", block_id = "a" }
+               run_handler(changed, ctx, { record = { state = "blocked", msg = "p" } }); run_handler(changed, ctx, { record = { state = "working" } })
+               run_handler(changed, ctx, { record = { state = "blocked", msg = "r" } }); start()"#,
+            "floated a: r|open a: r|log: cases open gave no id, so a case may be open for a: timed out|log: a case opened earlier for a may still be open|open a: r",
+        ),
+        (
+            "nor do they float a worker that has moved on",
+            r#"block("a", "s1", "working"); start()
+               run_handler(handlers["terminal.program_status_changed"], { session_id = "s1", block_id = "a" }, { record = { state = "blocked", msg = "p" } })
+               where("a")"#,
+            "a is detached",
+        ),
+        (
+            "a prompt that can't be confirmed is floated later",
+            r#"block("a", "s1", "working"); start(); broken = { ["status a"] = true }; set("a", "blocked", "p"); broken = {}; tick()"#,
+            "log: looking again in 30 s: status a broke|floated a: p|open a: p",
+        ),
+        (
+            "nor do they on a worker that floated on an event",
+            r#"block("a", "s1", "working"); start(); set("a", "blocked", "p"); block("b", "s1", "working"); broken = { cases = true }; set("b", "blocked", "p")
+               run_handler(handlers["terminal.program_status_changed"], { session_id = "s1", block_id = "b" }, { record = { state = "working" } })
+               broken = {}; tick(); where("b")"#,
+            "floated a: p|open a: p|floated b: p|open b: p|log: cases open failed for b, trying again within 30 s: cases broke|open b: p|b is placed",
+        ),
+        (
+            "each failure is logged, also when a call to Rex keeps failing",
+            r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); broken = { cases = true, ["list s2"] = true }; start()"#,
+            "log: looking again in 30 s: list s2 broke|floated a: p|floated b: q|open a: p|log: cases open failed for a, trying again within 30 s: cases broke\
+             |open b: q|log: cases open failed for b, trying again within 30 s: cases broke",
+        ),
+        (
+            "an open that may have worked, then straight on to another prompt",
+            r#"block("a", "s1", "blocked", "p"); broken = { cases = { ok = false, code = 1, timed_out = true, stderr = "" } }
+               start(); broken = {}; set("a", "blocked", "p"); set("a", "blocked", "q")"#,
+            "floated a: p|open a: p|log: cases open gave no id, so a case may be open for a: timed out|open a: q",
+        ),
+        (
+            "another prompt before the last watcher's float is checked",
+            r#"block("a", "s1", "blocked", "p"); write_state('{"run":"run-1","blocks":{"a":{"msg":"p"}}}'); broken = { ["target.resolve"] = true }
+               start(); set("a", "blocked", "q"); broken = {}; tick()"#,
+            "log: looking again in 30 s: target.resolve broke|floated a: q|open a: q",
+        ),
+        (
+            "events from before a float are not taken for news",
+            r#"block("a", "s1", "blocked", "p"); block("b", "s1", "idle"); meanwhile = { function()
+                 blocks.b.records = { { state = "blocked", msg = "q" } }
+               end }; start(); tick()
+               local changed, ctx = handlers["terminal.program_status_changed"], { session_id = "s1", block_id = "b" }
+               run_handler(changed, ctx, { record = { state = "working" } }); run_handler(changed, ctx, { record = { state = "blocked", msg = "q" } })
+               where("b"); set("b", "working")"#,
+            "floated a: p|open a: p|floated b: q|open b: q|b is placed|sank b|withdraw case-2",
+        ),
+        (
+            "an open that was killed may have worked too",
+            r#"block("a", "s1", "blocked", "p"); broken = { cases = { ok = false, code = -1, signal = 9, stderr = "" } }; start(); tick()"#,
+            "floated a: p|open a: p|log: cases open gave no id, so a case may be open for a: ",
+        ),
+        (
+            "moved on, but Rex can't say whether that is old news",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["status a"] = true }; set("a", "working"); where("a")
+               broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: status a broke|a is placed|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "on to another prompt before the news of the first one's end is read",
+            r#"block("a", "s1", "blocked", "p"); start(); blocks.a.records = { { state = "blocked", msg = "q" } }
+               run_handler(handlers["terminal.program_status_changed"], { session_id = "s1", block_id = "a" }, { record = { state = "working" } })
+               set("a", "blocked", "q")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|floated a: q|open a: q",
+        ),
+        (
+            "a slow withdraw doesn't hold up the case of the next prompt",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); set("a", "blocked", "q")
+               meanwhile = { function() note(open_cases["case-2"] or "nobody was told") end }; start(); tick()"#,
+            "floated a: p|open a: p|open a: q|q|withdraw case-1",
+        ),
+        (
+            "others float while cases is slow, and get their cases",
+            r#"block("a", "s1", "working"); block("b", "s2", "working"); block("c", "s2", "working"); start()
+               meanwhile = { function() blocks.b.records = { { state = "blocked", msg = "q" } } end, function() where("b") end }
+               set("a", "blocked", "p"); set("b", "blocked", "q"); tick()
+               meanwhile = { function() blocks.c.records = { { state = "blocked", msg = "r" } } end, function() where("c") end }
+               set("a", "working"); tick()"#,
+            "floated a: p|open a: p|floated b: q|b is placed|open b: q|sank a|withdraw case-1|floated c: r|c is placed|open c: r",
+        ),
+        (
+            "messages and names that start with a dash",
+            r#"block("-v", "s1", "blocked", "--help"); start()"#,
+            "floated -v: --help|open -v: --help",
+        ),
+        (
             "placed by hand while no watcher ran, then hidden by hand",
             r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); kill(); blocks.a.placement = "placed"; no_window.s1 = nil
                start(); blocks.a.placement = "detached"; window("s1", true); where("a")"#,
@@ -2964,13 +3620,13 @@ end
             "log: a is blocked, and floats once its session has a window|open a: p|a is detached|withdraw case-1|a is placed",
         ),
         (
-            "closed while the watcher runs",
+            "closed, with no other watcher after that",
             r#"block("a", "s1", "blocked", "p"); start(); close("a")"#,
             "floated a: p|open a: p|sank a|withdraw case-1",
         ),
         (
             "its record removed while the watcher runs",
-            r#"block("a", "s1", "blocked", "p"); start()
+            r#"block("a", "s1", "blocked", "p"); start(); blocks.a.records = {}
                run_handler(handlers["terminal.program_status_removed"], { session_id = "s1", block_id = "a" }, { ids = { "" } })"#,
             "floated a: p|open a: p|sank a|withdraw case-1",
         ),
@@ -3110,7 +3766,7 @@ end
             "a saved float without a case gets one once it is checked",
             r#"block("a", "s1", "blocked", "p"); broken = { cases = true }; start()
                broken = { ["target.resolve"] = true }; start(); broken = {}; tick(); set("a", "working")"#,
-            "floated a: p|open a: p|log: cases open failed: cases broke|log: a case opened earlier for a may still be open|log: looking again in 30 s: target.resolve broke|open a: p|sank a|withdraw case-1",
+            "floated a: p|open a: p|log: cases open failed for a, trying again within 30 s: cases broke|log: looking again in 30 s: target.resolve broke|open a: p|sank a|withdraw case-1",
         ),
         (
             "a saved float whose check fails is kept until it can be checked",
@@ -3119,10 +3775,11 @@ end
             "floated a: p|open a: p|log: looking again in 30 s: target.resolve broke|log: looking again in 30 s: status a broke|a is placed|sank a|withdraw case-1|a is detached",
         ),
         (
-            "a case that doesn't open holds up nobody, and is asked for once",
+            "a case that doesn't open holds up nobody, and is asked for again",
             r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); broken = { cases = true, ["list s2"] = true }
                start(); tick(); where("a"); where("b")"#,
-            "floated a: p|floated b: q|open a: p|log: cases open failed: cases broke|open b: q|log: cases open failed: cases broke|log: looking again in 30 s: list s2 broke|log: looking again in 30 s: list s2 broke|a is placed|b is placed",
+            "floated a: p|floated b: q|log: looking again in 30 s: list s2 broke|log: looking again in 30 s: list s2 broke|a is placed|b is placed\
+             |open a: p|log: cases open failed for a, trying again within 30 s: cases broke|open b: q|log: cases open failed for b, trying again within 30 s: cases broke|open a: p|log: cases open failed for a, trying again within 30 s: cases broke|open b: q|log: cases open failed for b, trying again within 30 s: cases broke",
         ),
     ];
 
@@ -3182,6 +3839,102 @@ table.sort(out)
         assert_eq!(got, want.join("|"));
     }
 
+    #[test]
+    #[ignore = "needs rex and a running Rex server: cargo test -- --ignored"]
+    fn the_lua_watcher_gives_up_on_a_case_that_never_goes() {
+        let body = r#"
+fresh() block("a", "s1", "blocked", "p") watcher() tick()
+broken = { withdraw = { ok = false, code = 1, stderr = "no case" } }
+set("a", "working")
+for _ = 1, 40 do tick() end
+local n, last = 0, log[#log]
+for _, line in ipairs(log) do if line == "withdraw case-1" then n = n + 1 end end
+out = { tostring(n), last }
+kill() log = {} watcher() tick()
+out[3] = tostring(#log)
+"#;
+        let tries = WITHDRAW_TRIES.to_string();
+        let last = "log: case case-1 may still be open; cases withdraw keeps failing: no case";
+        assert_eq!(in_world(body), [tries.as_str(), last, "0"]);
+    }
+
+    /// While `cases` is slow, a turn of the script makes one call: no event is
+    /// handled during a turn. Every worker and every withdraw gets its turn.
+    #[test]
+    #[ignore = "needs rex and a running Rex server: cargo test -- --ignored"]
+    fn a_slow_cases_gets_one_call_at_a_time_from_the_lua_watcher() {
+        let body = r#"
+fresh()
+for i = 1, 6 do block("w" .. i, "s1", "blocked", "p") end
+watcher() tick()
+broken = { cases = true, withdraw = { ok = false, code = 1, stderr = "locked" } }
+slow_cases = 1.5
+for i = 1, 3 do set("w" .. i, "working") end
+for i = 7, 9 do block("w" .. i, "s1", "blocked", "p") set("w" .. i, "blocked", "p") end
+log = {}
+local made, most, opens, withdraws = 0, 0, {}, 0
+for turn = 1, 40 do
+  local before = #log
+  if turn == 20 then set("w7", "working") note(blocks.w7.placement) else tick() end
+  local opened, withdrew = 0, 0
+  for i = before + 1, #log do
+    local w = log[i]:match("^open (w%d)")
+    if w then opens[w] = (opens[w] or 0) + 1 opened = opened + 1 end
+    if log[i]:find("^withdraw") then withdrew = 1 end
+  end
+  withdraws = withdraws + withdrew
+  most = math.max(most, opened + withdrew)
+end
+out = { "at most " .. most, opens.w7 > 2 and opens.w8 > 5 and opens.w9 > 5 and "all are asked for" or json.encode(opens),
+  withdraws > 5 and "and withdrawn" or tostring(withdraws), blocks.w7.placement }
+-- Short calls add up: in one turn, and over the turns of several events.
+local function opened()
+  local n = 0
+  for _, l in ipairs(log) do if l:find("^open") then n = n + 1 end end
+  log = {}
+  return n
+end
+fresh()
+for i = 1, 9 do block("w" .. i, "s1", "blocked", "p") end
+broken.cases, slow_cases = true, 0.4
+watcher() tick()
+local turns = { opened() }
+for i = 2, 4 do tick() turns[i] = opened() end
+out[#out + 1] = table.concat(turns, " ")
+fresh()
+for i = 1, 5 do block("w" .. i, "s1", "working") end
+watcher() tick()
+broken.cases, slow_cases = true, 0.6
+for i = 1, 5 do set("w" .. i, "blocked", "p") end
+out[#out + 1] = opened() .. " for five events"
+-- A new prompt waits for those that were due before it, and no longer.
+fresh()
+for i = 1, 3 do block("w" .. i, "s1", "blocked", "p") end
+broken.cases, slow_cases = true, 1.5
+watcher() for _ = 1, 6 do tick() end
+block("new", "s1", "blocked", "p") set("new", "blocked", "p")
+local asked
+for turn = 1, 4 do
+  log = {}
+  tick()
+  for _, l in ipairs(log) do if l:find("^open new") then asked = asked or turn end end
+end
+out[#out + 1] = asked and asked > 1 and "in turn" or tostring(asked)
+"#;
+        assert_eq!(
+            in_world(body),
+            [
+                "at most 1",
+                "all are asked for",
+                "and withdrawn",
+                "detached",
+                "3 3 3 3",
+                "2 for five events",
+                "in turn"
+            ]
+        );
+    }
+
     /// Kills a watcher before and after each thing it does to Rex, `cases` or
     /// its state file, changes the worker, and starts the next watcher, which
     /// has to leave the pane and the cases as the worker now needs them.
@@ -3203,6 +3956,16 @@ local doing = {
     function() set("a", "blocked", "p") end },
   ["getting a window"] = { function() no_window.s1 = true; floated() end, function() window("s1", true) end },
   ["moving on with no window"] = { function() no_window.s1 = true; floated() end, function() set("a", "working") end },
+  ["failing to open"] = { function() block("a", "s1", "working"); start(); broken.cases = true end,
+    function() set("a", "blocked", "p") end },
+  ["opening again"] = { function() broken.cases = true; floated(); broken = {} end, tick },
+  ["failing to withdraw"] = { function() floated(); broken.withdraw = { ok = false, code = 1, stderr = "" } end,
+    function() set("a", "working") end },
+  ["withdrawing again"] = { function()
+    floated(); broken.withdraw = { ok = false, code = 1, stderr = "" }; set("a", "working"); broken = {}
+  end, tick },
+  ["moving on after a slow open"] = { function() slow_cases = 1.5; floated() end, function() set("a", "working") end },
+  ["withdrawing after the pause"] = { function() slow_cases = 1.5; floated(); set("a", "working") end, tick },
   ["starting on another prompt"] = { function() floated("m"); kill(); set("a", "blocked", "o") end, start },
   ["starting on another prompt, hidden"] = { function()
     floated("m"); kill(); set("a", "blocked", "o"); blocks.a.placement, blocks.a.layer = "detached", nil
@@ -3247,6 +4010,7 @@ for name, d in pairs(doing) do
       die_in = nil
       if not done and err ~= "killed" then error(err) end
       kill()
+      broken, slow_cases = {}, 0
       if blocks.a then block_now(want and "blocked" or "working", want or nil) end
       start()
       window("s1", true)
