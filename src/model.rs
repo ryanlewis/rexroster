@@ -701,7 +701,7 @@ impl Model {
     fn ask(&mut self, rex: &dyn Rex, session: &str, now: u64, start: Instant) {
         let blocks = self.blocks.iter();
         let mut due: Vec<(u64, String)> = blocks
-            .filter(|(_, b)| b.recalled.is_some() || self.is_ours(b, now))
+            .filter(|(_, b)| self.is_awaited(b) || self.is_ours(b, now))
             .filter_map(|(id, b)| Some((b.ask?, id.clone())))
             .filter(|(at, _)| due(*at, now, RETRY_MAX_SECS))
             .collect();
@@ -837,6 +837,12 @@ impl Model {
         b.meta.as_ref().is_some_and(|m| m.lead == self.lead) && !b.forgotten(now)
     }
 
+    /// Whether a block may turn out to be our worker still: see
+    /// [`Block::recalled`], which may also name another lead.
+    fn is_awaited(&self, b: &Block) -> bool {
+        b.recalled.as_ref().is_some_and(|m| m.lead == self.lead)
+    }
+
     /// Whether any of our workers is live.
     pub fn has_workers(&self, now: u64) -> bool {
         self.workers(now).next().is_some()
@@ -915,10 +921,10 @@ impl Model {
     }
 
     /// The blocks that may be workers for all we know: see [`Block::unread`]
-    /// and [`Block::recalled`].
+    /// and [`Model::is_awaited`].
     pub fn unsure(&self) -> impl Iterator<Item = &str> {
         let blocks = self.blocks.iter();
-        let unsure = blocks.filter(|(_, b)| b.unread() || b.recalled.is_some());
+        let unsure = blocks.filter(|(_, b)| b.unread() || self.is_awaited(b));
         unsure.map(|(id, _)| id.as_str())
     }
 
@@ -930,7 +936,7 @@ impl Model {
     /// it never got one within the startup grace. Either way, a block created
     /// within the grace that hasn't sent a meta record yet may be a worker
     /// still starting, so it keeps the roster open. So does one that may turn
-    /// out to be a worker still, see [`Block::recalled`], and a block whose
+    /// out to be a worker still, see [`Model::is_awaited`], and a block whose
     /// records can't be read, for a while: see [`Retry::holds`].
     pub fn should_exit(&self, now: u64) -> bool {
         let starting = self.blocks.values().any(|b| {
@@ -945,8 +951,8 @@ impl Model {
         } else {
             now.saturating_sub(self.started) >= STARTUP_GRACE_SECS
         };
-        let recalled = self.blocks.values().any(|b| b.recalled.is_some());
-        done && !starting && !unread && !recalled
+        let awaited = self.blocks.values().any(|b| self.is_awaited(b));
+        done && !starting && !unread && !awaited
     }
 }
 

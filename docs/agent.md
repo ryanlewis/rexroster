@@ -183,7 +183,7 @@ rexroster events "$REX_BLOCK" --reports <dir>
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
 | `<name> error: <msg>` | Claude Code reported an error, or the worker's command couldn't be started (`running <command>: …`) |
-| `<name> exited` | its program exited, or was suspended with Ctrl-Z; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported, unless a suspended program goes on |
+| `<name> exited` | its program exited, or was suspended with Ctrl-Z; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported, unless a suspended program goes on while `events` still runs. If it was your only worker, `events` ends 10 s after this line, and nobody reports it after `fg` |
 | `<name> closed` | its block closed. It can follow `exited` by up to 10 s. After a restart of `events` it can also mean that the block, though open, has no status left: the program ended meanwhile, or Rex restarted (see [Traps](#traps)) |
 
 `idle` may stand in for `done`. A worker waiting on its own subagent counts as

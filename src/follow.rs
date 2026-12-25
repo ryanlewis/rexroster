@@ -1799,6 +1799,51 @@ mod tests {
         }
 
         #[test]
+        fn another_leads_worker_without_records_holds_nothing_open() {
+            // Its window moves to another session and back, or the source is
+            // lost for a while. Its program is still in front.
+            for moves in [true, false] {
+                let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+                let listed = json!({"blocks": [{"block_id": "block:b", "label": "docs"}]});
+                let status = "block:b program_status";
+                let theirs = json!({"id": "meta", "app": "rexlead", "state": "idle",
+                    "msg": json!({"lead": "block:other-lead"}).to_string()});
+                bert.on(status, json!({ "records": [theirs] }));
+                let claude = json!({"pid": 8, "name": "2.1.358", "argv0": "claude"});
+                bert.on(
+                    "block:b process",
+                    json!({"child": claude, "foreground": claude}),
+                );
+                let mut f = follow(&local, &bert);
+                f.start(&mut ok, 100).unwrap();
+                let cleared = Event::StatusRemoved {
+                    block: "block:b".into(),
+                    ids: vec![String::new(), "meta".into()],
+                    why: crate::events::Removal::Cleared,
+                };
+                f.message((1, 1, Some(cleared)), 105).unwrap();
+                bert.on(status, json!({"records": []}));
+                if moves {
+                    bert.on("session.list_blocks", json!({"blocks": []}));
+                    f.message((1, 1, Some(Event::ViewChanged)), 110).unwrap();
+                    bert.on("session.list_blocks", listed);
+                    f.message((1, 1, Some(Event::ViewChanged)), 111).unwrap();
+                } else {
+                    f.message((1, 1, None), 110).unwrap();
+                    let lines = f.tick(&mut ok, 115);
+                    assert_eq!(lines, ["rexroster events: bert: reconnected"]);
+                }
+                assert_eq!(f.message(closed(), 120).unwrap(), ["fix closed"]);
+                for now in 121..160 {
+                    assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+                }
+                assert_eq!(f.feeds[1].model.unsure().count(), 0, "{moves}");
+                assert!(bert.params("block:b process").is_empty(), "{moves}");
+                assert!(f.done(160), "{moves}");
+            }
+        }
+
+        #[test]
         fn a_reconnect_does_not_wait_for_a_worker_that_exited() {
             let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
             let mut f = follow(&local, &bert);
@@ -1861,6 +1906,20 @@ mod tests {
                 }
                 assert!(f.tracker.seen.is_empty() && f.done(6_440), "{reason}");
             }
+        }
+
+        #[test]
+        fn a_fresh_run_does_not_take_a_pane_whose_program_ended_for_a_worker() {
+            // Rex keeps the meta record when only the program is gone.
+            let rex = server("block:a", "fix");
+            let meta = json!({"lead": LEAD, "task": "t"}).to_string();
+            let meta = json!({"id": "meta", "app": "rexlead", "state": "idle", "msg": meta});
+            rex.on(STATUS, json!({ "records": [meta] }));
+            at_prompt(&rex);
+            let mut f = alone(&rex);
+            assert!(f.start(&mut ok, 100).unwrap().is_empty());
+            assert!((101..140).all(|now| f.tick(&mut ok, now).is_empty()));
+            assert!(f.done(140));
         }
 
         #[test]
