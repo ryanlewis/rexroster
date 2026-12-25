@@ -55,10 +55,10 @@ struct Seen {
     since: u64,
     /// When its program last set its root record: see [`Row::at`].
     at: Option<u64>,
-    /// See [`Row::prompt`].
-    prompt: Option<String>,
-    /// The process that set its root record.
-    pid: Option<u64>,
+    /// See [`Row::prompts`]. `None` if an older build saw it blocked.
+    prompts: Option<Vec<String>>,
+    /// The last report printed: its first line and path.
+    told: Option<String>,
     /// Whether its current stop was printed. A stop not yet printed is held.
     printed: bool,
     /// Whether its current stop is a new worker's first: worded `ready`.
@@ -74,7 +74,7 @@ struct Seen {
 
 impl Seen {
     /// A worker as the state file holds it: `None` if a field is missing or
-    /// of the wrong type. `host`, `at`, `prompt`, `pid`, `meta` and
+    /// of the wrong type. `host`, `at`, `prompts`, `told`, `meta` and
     /// `exited` are optional, and a malformed one is none.
     fn from_json(w: &Value) -> Option<Seen> {
         let s = |k: &str| w.get(k)?.as_str().map(str::to_owned);
@@ -90,8 +90,10 @@ impl Seen {
             turn: n("turn")?,
             since,
             at,
-            prompt: s("prompt"),
-            pid: n("pid"),
+            prompts: w
+                .get("prompts")
+                .and_then(|p| serde_json::from_value(p.clone()).ok()),
+            told: s("told"),
             printed: b("printed")?,
             ready: b("ready")?,
             meta: w.get("meta").and_then(Meta::from_json),
@@ -108,16 +110,22 @@ impl Seen {
     /// after the one last seen: what it did in between was missed.
     fn missed(&self, row: &Row, secs: u64) -> bool {
         let times = self.at.zip(row.at);
-        row.late && times.is_some_and(|(was, at)| at > was + secs)
+        row.late && times.is_some_and(|(was, at)| at > was.saturating_add(secs))
     }
 
     /// Whether `row` shows a later stop than this one, whose turn was missed.
     /// Within the settle it is the same: Claude Code says `done` twice, 1.5 to
-    /// 2.7 s apart. So is the `idle` of a new program: Rex resumed it.
+    /// 2.7 s apart. `idle` is no stop: `/clear` and a restarted Rex leave
+    /// Claude Code so.
     fn stopped_again(&self, row: &Row) -> bool {
-        let same = self.pid.is_some() && self.pid == row.meta.pid;
-        let again = row.state == "done" || (row.state == "idle" && same);
-        stopped(&self.state) && again && self.missed(row, SETTLE)
+        stopped(&self.state) && row.state == "done" && self.missed(row, SETTLE)
+    }
+
+    /// The report of its turn, and when that was written. Once told, neither it
+    /// nor an older one is a later turn's, also if its time has changed since.
+    fn report(&self, dir: &Path) -> Option<(u64, String)> {
+        let report = report_line(dir, &self.label, self.turn);
+        report.filter(|(_, r)| self.told.as_ref() != Some(r))
     }
 
     /// The name lines give: the label, after `<host>/` for another source.
@@ -196,11 +204,11 @@ impl Tracker {
                 if let Some(at) = w.at {
                     v["at"] = at.into();
                 }
-                if let Some(prompt) = &w.prompt {
-                    v["prompt"] = prompt.clone().into();
+                if let Some(prompts) = &w.prompts {
+                    v["prompts"] = prompts.clone().into();
                 }
-                if let Some(pid) = w.pid {
-                    v["pid"] = pid.into();
+                if let Some(told) = &w.told {
+                    v["told"] = told.clone().into();
                 }
                 if let Some(meta) = &w.meta {
                     v["meta"] = meta.to_json();
@@ -261,8 +269,8 @@ impl Tracker {
                 turn: if late { self.started } else { now },
                 since: now,
                 at: None,
-                prompt: None,
-                pid: None,
+                prompts: None,
+                told: None,
                 printed: true,
                 ready: false,
                 meta: None,
@@ -272,10 +280,15 @@ impl Tracker {
             w.restored = false;
             w.label.clone_from(&row.label);
             w.meta = Some(row.meta.clone());
-            let another = w.prompt.is_some() && w.prompt != row.prompt || w.missed(row, 0);
+            let known = w.prompts.as_ref();
+            let another = known.is_some_and(|p| row.prompts.iter().any(|new| !p.contains(new)))
+                || w.missed(row, 0);
             if w.stopped_again(row) {
                 // Its turn is over, so a report since the last stop is its own.
-                w.turn = w.turn.max(w.since + 1);
+                // One held yet had none, and becomes one with it.
+                if w.printed {
+                    w.turn = w.turn.max(w.since + 1);
+                }
                 (w.since, w.printed, w.ready) = (now, false, false);
                 w.state.clone_from(&row.state);
             } else if was.as_deref() != Some(row.state.as_str()) {
@@ -312,8 +325,7 @@ impl Tracker {
                 out.extend(word(row));
             }
             w.at = row.at.or(w.at);
-            w.prompt.clone_from(&row.prompt);
-            w.pid = row.meta.pid.or(w.pid);
+            w.prompts = Some(row.prompts.clone());
             if row.exited == Some(true) && w.exited != Some(true) {
                 out.push(format!("{} exited", w.name()));
             }
@@ -348,7 +360,7 @@ impl Tracker {
             }
             // A worker that closed while no watcher ran may have reported.
             let report = (w.restored && w.state == "working")
-                .then(|| reports.and_then(|dir| report_line(dir, &w.label, w.turn)))
+                .then(|| reports.and_then(|dir| w.report(dir)))
                 .flatten()
                 .map(|(_, report)| report);
             out.push(match report {
@@ -378,12 +390,11 @@ fn stop_line(w: &mut Seen, reports: Option<&Path>) -> String {
     let s = &w.state;
     match reports {
         Some(dir) => {
-            let Some((secs, report)) = report_line(dir, &w.label, w.turn) else {
+            let Some((secs, report)) = w.report(dir) else {
                 return format!("{name} {s}: no report");
             };
             let line = format!("{name} {s}: {report}");
-            // Told once, neither it nor an older one is a later turn's.
-            w.turn = secs + 1;
+            (w.turn, w.told) = (secs.saturating_add(1), Some(report));
             line
         }
         None => format!("{name} {s}"),
@@ -728,7 +739,7 @@ mod tests {
             changed: None,
             at: None,
             late: false,
-            prompt: (state == "blocked").then(|| msg.to_owned()),
+            prompts: Vec::from_iter((state == "blocked").then(|| msg.to_owned())),
             msg: msg.to_owned(),
             task: None,
             meta: Meta::default(),
@@ -1165,23 +1176,80 @@ mod tests {
     }
 
     #[test]
-    fn a_program_that_rex_resumed_has_not_stopped_again() {
-        let by = |pid: Option<u64>, state: &str, at: u64| {
+    fn a_clear_in_a_gap_is_no_stop() {
+        // `/clear` leaves Claude Code idle, and so does Rex when it resumes it.
+        let by = |pid: u64, state: &str, at: u64| {
             let mut row = row_at("a", state, at);
-            row.meta.pid = pid;
+            row.meta.pid = Some(pid);
             row
         };
-        for state in ["idle", "done"] {
-            for (pid, want) in [(7, &["w-a idle: no report"][..]), (8, &[])] {
-                let was = [
-                    by(Some(7), "working", 190),
-                    by(Some(7), state, 200),
-                    by(Some(7), state, 200 + SETTLE),
-                ];
-                let is = by(Some(pid), "idle", 250);
-                assert_eq!(after_a_gap("gap-pid", &was, 1, is), want, "{state} {pid}");
-            }
+        for (state, pid) in [("done", 7), ("done", 8), ("idle", 7), ("idle", 8)] {
+            let was = [
+                by(7, "working", 190),
+                by(7, state, 200),
+                by(7, state, 200 + SETTLE),
+            ];
+            let lines = after_a_gap("gap-clear", &was, 1, by(pid, "idle", 250));
+            assert!(lines.is_empty(), "{state} {pid}: {lines:?}");
         }
+    }
+
+    #[test]
+    fn a_held_stop_keeps_its_report_when_the_next_turn_is_missed() {
+        let was = [row_at("a", "working", 190), row_at("a", "done", 200)];
+        let lines = after_a_gap("gap-held", &was, 199, row_at("a", "done", 250));
+        assert_eq!(lines, ["w-a done: w-a#1 failed"]);
+    }
+
+    #[test]
+    fn a_report_already_told_is_not_told_again_when_its_time_changes() {
+        let dir = reports_dir("told");
+        let (old, path) = (dir.join("w-a#0.md"), dir.join("w-a#1.md"));
+        write_report(&path, "w-a#1 failed\n", 199);
+        let mut t = Tracker::default();
+        t.diff(&[row_at("a", "working", 190)], 190, Some(&dir));
+        t.diff(&[row_at("a", "done", 200)], 200, Some(&dir));
+        let told = |text: &str| [format!("w-a done: {text} ({})", path.display())];
+        let lines = t.diff(&[row_at("a", "done", 200)], 210, Some(&dir));
+        assert_eq!(lines, told("w-a#1 failed"));
+        // An older one doesn't take its place.
+        write_report(&old, "w-a#0 succeeded\n", 230);
+        write_report(&path, "w-a#1 failed\n", 240);
+        let mut t = restart(&t, &dir);
+        t.diff(&[row_at("a", "done", 300)], 400, Some(&dir));
+        let lines = t.diff(&[row_at("a", "done", 300)], 410, Some(&dir));
+        assert_eq!(lines, ["w-a done: no report"]);
+        // Nor as it closes.
+        let mut t2 = restart(&t, &dir);
+        t2.diff(&[row_at("a", "working", 420)], 1, Some(&dir));
+        let mut t2 = restart(&t2, &dir);
+        assert_eq!(t2.diff(&[], 430, Some(&dir)), ["w-a closed"]);
+        // Written again with another verdict, it is new.
+        write_report(&path, "w-a#1 succeeded\n", 450);
+        t.diff(&[row_at("a", "done", 500)], 600, Some(&dir));
+        let lines = t.diff(&[row_at("a", "done", 500)], 610, Some(&dir));
+        assert_eq!(lines, told("w-a#1 succeeded"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_without_a_time_keeps_the_last_one_known() {
+        let was = [
+            row_at("a", "working", 190),
+            row_at("a", "done", 200),
+            row_at("a", "done", 200 + SETTLE),
+        ];
+        let dir = reports_dir("no-time");
+        let mut t = Tracker::default();
+        for row in was {
+            t.diff(std::slice::from_ref(&row), row.at.unwrap(), Some(&dir));
+        }
+        t.diff(&[row("a", "done", "")], 220, Some(&dir));
+        let mut t = restart(&t, &dir);
+        t.diff(&[row_at("a", "done", 300)], 400, Some(&dir));
+        let lines = t.diff(&[row_at("a", "done", 300)], 410, Some(&dir));
+        assert_eq!(lines, ["w-a done: no report"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1265,6 +1333,26 @@ mod tests {
         assert!(t.diff(&ask("three?"), 40, None).is_empty());
         assert_eq!(t.diff(&ask("four?"), 41, None), ["w-a blocked: four?"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_answered_prompt_brings_no_line_for_the_others() {
+        let mut t = Tracker::default();
+        let waits = |prompts: &[&str]| {
+            [Row {
+                prompts: prompts.iter().map(|&p| p.into()).collect(),
+                ..row("a", "blocked", "x")
+            }]
+        };
+        for (prompts, lines) in [
+            (&["b one?"][..], 1),
+            (&["a two?", "b one?"], 1),
+            (&["b one?"], 0),
+            (&["b three?"], 1),
+        ] {
+            let got = t.diff(&waits(prompts), 10, None);
+            assert_eq!(got.len(), lines, "{prompts:?}: {got:?}");
+        }
     }
 
     #[test]

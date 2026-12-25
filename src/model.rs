@@ -366,16 +366,22 @@ impl Block {
         )
     }
 
-    /// See [`Row::prompt`].
-    fn prompt(&self) -> Option<String> {
-        let app = &self.records.get("")?.app;
+    /// See [`Row::prompts`].
+    fn prompts(&self) -> Vec<String> {
+        let Some(root) = self
+            .records
+            .get("")
+            .filter(|_| self.state() == Some("blocked"))
+        else {
+            return Vec::new();
+        };
         let blocked = self
             .records
             .iter()
-            .filter(|(id, r)| *id != "meta" && r.app == *app && r.state == "blocked");
-        let (id, record) = blocked.min_by_key(|(id, _)| *id)?;
-        let msg = record.msg.as_deref().unwrap_or_default();
-        (self.state() == Some("blocked")).then(|| format!("{id} {msg}").trim().to_owned())
+            .filter(|(id, r)| *id != "meta" && r.app == root.app && r.state == "blocked");
+        blocked
+            .map(|(id, r)| format!("{id} {}", r.msg.as_deref().unwrap_or_default()))
+            .collect()
     }
 
     /// Run `change` and restart the age at `at` if the effective state
@@ -517,9 +523,9 @@ pub struct Row {
     /// Whether that record may have come late, with others missed before it:
     /// a call brought it, or an event while the calls fail.
     pub late: bool,
-    /// The prompt it is blocked on: its own, or a subagent's with that one's
-    /// id.
-    pub prompt: Option<String>,
+    /// The prompts it is blocked on, its own and its subagents', each after
+    /// the id of its record.
+    pub prompts: Vec<String>,
     /// The root record's message, falling back to the task.
     pub msg: String,
     /// The task from the meta record.
@@ -964,7 +970,7 @@ impl Model {
                     changed: b.changed,
                     at: root.and_then(|r| r.updated_at),
                     late: b.late,
-                    prompt: b.prompt(),
+                    prompts: b.prompts(),
                     msg: {
                         let msg = root
                             .and_then(|r| r.msg.clone())
@@ -1966,7 +1972,7 @@ mod tests {
                 changed: Some(10),
                 at: Some(10),
                 late: true,
-                prompt: None,
+                prompts: Vec::new(),
                 msg: "Reading".into(),
                 task: Some("t".into()),
                 host: None,
@@ -2168,22 +2174,24 @@ mod tests {
         let row = &m.rows(30)[0];
         assert_eq!(row.state, "blocked");
         assert_eq!(row.age, Some(10));
-        // Which prompt it is doesn't change with the root's message.
-        let prompt = |m: &Model| m.rows(30)[0].prompt.clone();
+        // Which prompts they are doesn't change with the root's message.
+        let prompts = |m: &Model| {
+            let mut prompts = m.rows(30)[0].prompts.clone();
+            prompts.sort();
+            prompts
+        };
         let app = "claude-code";
-        assert_eq!(prompt(&m).as_deref(), Some("sub2"));
+        assert_eq!(prompts(&m), ["sub2 "]);
         m.apply(status("block:a", "", app, "done", Some("All done")), 21);
-        assert_eq!(prompt(&m).as_deref(), Some("sub2"));
-        m.apply(
-            status("block:a", "sub2", app, "blocked", Some("Allow?")),
-            22,
-        );
-        assert_eq!(prompt(&m).as_deref(), Some("sub2 Allow?"));
-        // Its own comes first, and at work it has none.
+        assert_eq!(prompts(&m), ["sub2 "]);
+        let ask = Some("Allow?");
+        m.apply(status("block:a", "sub", app, "blocked", ask), 22);
+        assert_eq!(prompts(&m), ["sub Allow?", "sub2 "]);
+        // Its own is one too, and at work it has none.
         m.apply(status("block:a", "", app, "blocked", Some("Mine?")), 23);
-        assert_eq!(prompt(&m).as_deref(), Some("Mine?"));
+        assert_eq!(prompts(&m), [" Mine?", "sub Allow?", "sub2 "]);
         m.apply(status("block:a", "", app, "working", None), 24);
-        assert_eq!(prompt(&m), None);
+        assert!(prompts(&m).is_empty());
     }
 
     #[test]
