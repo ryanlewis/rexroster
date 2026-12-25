@@ -2877,6 +2877,93 @@ end
             "floated a: |open a: Blocked with no message.",
         ),
         (
+            "no window to float in, then one",
+            r#"block("a", "s1", "working"); window("s1", false); start(); set("a", "blocked", "p"); window("s2", true); where("a")
+               window("s1", true); where("a"); set("a", "working"); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|a is detached\
+             |floated a: p|a is placed|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "no window to float in, over a restart",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); start(); no_window.s1 = nil; start(); where("a"); start()"#,
+            "log: a is blocked, and floats once its session has a window\
+             |log: a is blocked, and floats once its session has a window|open a: p|floated a: p|a is placed",
+        ),
+        (
+            "moved on before there was a window",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); set("a", "working"); window("s1", true); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|withdraw case-1|a is detached",
+        ),
+        (
+            "placed by hand once there was a window, so not hidden",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); no_window.s1 = nil; blocks.a.placement = "placed"
+               window("s1", true); start(); set("a", "working"); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|withdraw case-1|a is placed",
+        ),
+        (
+            "a window comes, but the pane can't be moved into it at once",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); broken = { ["move a"] = true }; window("s1", true)
+               broken = {}; tick(); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|log: looking again in 30 s: move a broke|floated a: p|a is placed",
+        ),
+        (
+            "one that couldn't be moved and was then placed by hand stays as it was placed",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["move a"] = true }; start(); kill(); broken = {}
+               blocks.a.placement, blocks.a.layer = "placed", "tiled"; start(); note(blocks.a.layer)"#,
+            "log: looking again in 30 s: move a broke|open a: p|tiled",
+        ),
+        (
+            "a window comes before it is known whether the worker moved on",
+            r#"block("a", "s1", "working"); write_state('{"run":"run-1","blocks":{"a":{"session":"s1","msg":"p","unseen":true}}}')
+               broken = { ["target.resolve"] = true }; start(); window("s1", true); broken = {}; tick(); where("a")"#,
+            "log: looking again in 30 s: target.resolve broke|a is detached",
+        ),
+        (
+            "moved, but Rex didn't say so in time",
+            r#"block("a", "s1", "blocked", "p"); broken = { ["reply to move a"] = true, after_move = true }; start(); broken = {}; tick()
+               note(blocks.a.layer); set("a", "working"); where("a")"#,
+            "log: looking again in 30 s: reply to move a broke|open a: p|floating|sank a|withdraw case-1|a is detached",
+        ),
+        (
+            "placed by hand while no watcher ran, then hidden by hand",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); kill(); blocks.a.placement = "placed"; no_window.s1 = nil
+               start(); blocks.a.placement = "detached"; window("s1", true); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|a is detached",
+        ),
+        (
+            "placed by hand while no watcher ran, so not hidden",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); kill(); blocks.a.placement = "placed"; no_window.s1 = nil
+               start(); set("a", "working"); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|withdraw case-1|a is placed",
+        ),
+        (
+            "not known to be in view when the watcher was killed, then placed by hand",
+            r#"block("a", "s1", "blocked", "p"); write_state('{"run":"run-1","blocks":{"a":{"msg":"p","case":"case-9","moving":true}}}')
+               broken = { ["describe a"] = true }; start(); kill(); broken = {}; blocks.a.placement, blocks.a.layer = "placed", "tiled"
+               start(); note(blocks.a.layer); set("a", "working"); where("a")"#,
+            "log: looking again in 30 s: describe a broke|tiled|withdraw case-9|a is placed",
+        ),
+        (
+            "moved to another session, which then gets a window",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1, no_window.s2 = true, true; start(); transfer("a", "s2")
+               window("s1", true); where("a"); window("s2", true); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|a is detached|floated a: p|a is placed",
+        ),
+        (
+            "placed and hidden by hand, then on another prompt while no watcher ran",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); blocks.a.placement = "placed"; window("s1", true)
+               kill(); blocks.a.placement = "detached"; start(); where("a"); kill(); set("a", "blocked", "q"); start(); set("a", "working"); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|a is detached\
+             |withdraw case-1|floated a: q|open a: q|sank a|withdraw case-2|a is detached",
+        ),
+        (
+            "placed by hand before it could float, then hidden by hand",
+            r#"block("a", "s1", "blocked", "p"); no_window.s1 = true; start(); blocks.a.placement = "placed"; window("s1", true)
+               start(); blocks.a.placement = "detached"; window("s1", true); start(); where("a"); blocks.a.placement = "placed"
+               set("a", "working"); where("a")"#,
+            "log: a is blocked, and floats once its session has a window|open a: p|a is detached|withdraw case-1|a is placed",
+        ),
+        (
             "closed while the watcher runs",
             r#"block("a", "s1", "blocked", "p"); start(); close("a")"#,
             "floated a: p|open a: p|sank a|withdraw case-1",
@@ -2895,16 +2982,16 @@ end
         ),
         (
             "a pane that couldn't be moved and was then placed by hand is left there",
-            r#"block("a", "s1", "blocked", "p"); broken = { ["move a"] = true }; start(); kill(); broken = {}
+            r#"block("a", "s1", "blocked", "p"); broken = { ["move a"] = true }; start(); tick(); kill(); broken = {}
                blocks.a.placement = "placed"; set("a", "working"); start(); where("a")"#,
-            "log: looking again in 30 s: move a broke|a is placed",
+            "log: looking again in 30 s: move a broke|log: looking again in 30 s: move a broke|open a: p|withdraw case-1|a is placed",
         ),
         (
             "nor is one that was being moved, and then couldn't be read",
             r#"block("a", "s1", "blocked", "p"); write_state('{"run":"run-1","blocks":{"a":{"msg":"p","moving":true}}}')
                broken = { ["describe a"] = true }; start(); kill(); broken = {}
                blocks.a.placement = "placed"; set("a", "working"); start(); where("a")"#,
-            "log: looking again in 30 s: describe a broke|a is placed",
+            "log: looking again in 30 s: describe a broke|open a: p|withdraw case-1|a is placed",
         ),
         (
             "a worker that couldn't be hidden and blocked again gets one new case",
@@ -3052,10 +3139,14 @@ end
                 "fresh() write_state('{{\"run\":\"run-1\",\"blocks\":{{}}}}')\n{steps}\nout[#out + 1] = table.concat(log, '|')"
             );
         }
+        let mut wrong = String::new();
         for ((name, _, want), got) in RESTARTS.iter().zip(in_world(&body)) {
             // Each table's blocks come in any order, so its cases do too.
-            assert_eq!(sorted(&got), sorted(want), "{name}");
+            if sorted(&got) != sorted(want) {
+                let _ = writeln!(wrong, "{name}\n   got {got}\n  want {want}");
+            }
         }
+        assert!(wrong.is_empty(), "{wrong}");
     }
 
     #[test]
@@ -3108,6 +3199,10 @@ local doing = {
   ["hiding"] = { floated, function() set("a", "working") end },
   ["closing"] = { floated, function() close("a") end },
   ["starting on one that moved on"] = { function() floated(); kill(); set("a", "working") end, start },
+  ["blocking with no window"] = { function() block("a", "s1", "working"); no_window.s1 = true; start() end,
+    function() set("a", "blocked", "p") end },
+  ["getting a window"] = { function() no_window.s1 = true; floated() end, function() window("s1", true) end },
+  ["moving on with no window"] = { function() no_window.s1 = true; floated() end, function() set("a", "working") end },
   ["starting on another prompt"] = { function() floated("m"); kill(); set("a", "blocked", "o") end, start },
   ["starting on another prompt, hidden"] = { function()
     floated("m"); kill(); set("a", "blocked", "o"); blocks.a.placement, blocks.a.layer = "detached", nil
@@ -3154,6 +3249,7 @@ for name, d in pairs(doing) do
       kill()
       if blocks.a then block_now(want and "blocked" or "working", want or nil) end
       start()
+      window("s1", true)
       if blocks.a or not want then
         runs = runs + 1
         check(name .. ", killed at step " .. n .. ", then " .. (want or "working"), want)
