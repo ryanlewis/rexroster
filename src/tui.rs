@@ -825,10 +825,12 @@ impl App<'_> {
     /// Put the pinned label back if a worker renamed the session.
     fn on_label(&mut self, label: &str) {
         let pinned = pin::read(&self.pin);
-        match self
-            .guard
-            .decide(label, pinned.as_deref(), self.model.has_workers(), now())
-        {
+        match self.guard.decide(
+            label,
+            pinned.as_deref(),
+            self.model.has_workers(now()),
+            now(),
+        ) {
             Decision::Keep => {}
             Decision::Revert(to) => {
                 if let Err(err) = pin::rename(self.rex, &self.session, &to) {
@@ -1401,7 +1403,7 @@ impl App<'_> {
 
     /// Show a detached worker as a centred float beside the lead, or hide a shown one.
     fn toggle(&mut self, block: &str) {
-        if let Some(feed) = self.remotes.iter().find(|f| f.model.holds(block)) {
+        if let Some(feed) = self.remotes.iter().find(|f| f.model.holds(block, now())) {
             self.error = Some(format!(
                 "this worker runs on {}; show it there",
                 feed.source.name()
@@ -1410,7 +1412,7 @@ impl App<'_> {
         }
         // Gone since the rows were drawn, as when it closed earlier in the
         // same batch of events: nothing to show or hide.
-        if !self.model.holds(block) {
+        if !self.model.holds(block, now()) {
             return;
         }
         let s = &self.session;
@@ -1446,7 +1448,7 @@ impl App<'_> {
     /// pass finds nothing left to do. Returns the first error.
     fn hide_minimized(&self, view: &Value) -> Result<()> {
         let mut res = Ok(());
-        for block in self.model.to_detach(view) {
+        for block in self.model.to_detach(view, now()) {
             let detached = self.rex.call(
                 "session.detach_block",
                 json!({ "session_id": self.session, "block_id": block }),
@@ -1955,7 +1957,7 @@ pub fn glyph(state: &str, elapsed: Duration) -> (&'static str, Style) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Row;
+    use crate::model::{Meta, Row};
     use crate::rex::fake::Fake;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1972,6 +1974,8 @@ mod tests {
             msg: "Running tests".into(),
             task: None,
             host: None,
+            meta: Meta::default(),
+            exited: None,
         }
     }
 
@@ -2121,6 +2125,7 @@ mod tests {
             state: "idle".into(),
             msg: Some(r#"{"lead":"block:lead"}"#.into()),
             updated_at: None,
+            pid: None,
         };
         a.model.apply(
             Event::Status {
@@ -2146,6 +2151,7 @@ mod tests {
             state: "idle".into(),
             msg: Some(r#"{"lead":"block:lead"}"#.into()),
             updated_at: None,
+            pid: None,
         };
         a.model.apply(
             Event::Status {
@@ -2472,6 +2478,7 @@ mod tests {
             state: "idle".into(),
             msg: Some(r#"{"lead":"block:lead"}"#.into()),
             updated_at: None,
+            pid: None,
         };
         tx.send(Msg::Rex(Some(Event::Status {
             block: "block:w2".into(),
@@ -2554,6 +2561,8 @@ mod tests {
             msg: msg.into(),
             task: None,
             host: None,
+            meta: Meta::default(),
+            exited: None,
         }
     }
 
@@ -2656,6 +2665,38 @@ mod tests {
         assert_eq!(a.remotes[0].generation, 2);
         a.on_feed((0, 2, Some(Event::BlockClosed("block:b".into(), None))));
         assert!(a.done(now()));
+    }
+
+    #[test]
+    fn a_worker_that_clears_its_records_keeps_its_row_and_the_roster() {
+        let (local, bert) = (Fake::default(), Fake::default());
+        let mut a = with_remote(&local, &bert);
+        a.on_feed((0, 1, Some(Event::BlockClosed("block:b".into(), None))));
+        let line = json!({"type": "session_event", "payload": {"event": {
+            "type": "block_event", "payload": {
+                "block_id": "block:a", "name": "program_status_removed",
+                "payload": {"ids": ["", "meta"], "reason": "clear"}}}}});
+        let cleared = crate::events::parse(&line.to_string());
+        a.handle(Msg::Rex(cleared), &[], &mut Needs::default())
+            .unwrap();
+        assert!(!a.done(now()));
+        let rows = a.rows(now());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, "starting");
+        assert_eq!(rows[0].task.as_deref(), Some("t"));
+        a.model.refresh(&local, "s", now()).unwrap();
+        assert!(!a.done(now()));
+        // It goes once Rex says that its program is gone.
+        a.model.retry(&local, "s", now() + 11);
+        assert!(!a.done(now() + 11));
+        let shell = json!({"pid": 7, "name": "zsh", "argv0": "-zsh"});
+        local.on(
+            "block:a process",
+            json!({"child": shell, "foreground": shell}),
+        );
+        a.model.retry(&local, "s", now() + 42);
+        assert!(a.rows(now() + 42).is_empty());
+        assert!(a.done(now() + 42));
     }
 
     #[test]
@@ -2945,6 +2986,7 @@ mod tests {
                 state: "idle".into(),
                 msg: Some(r#"{"lead":"block:lead"}"#.into()),
                 updated_at: None,
+                pid: None,
             };
             a.model.apply(
                 Event::Status {
@@ -5335,6 +5377,7 @@ mod tests {
             state: "idle".into(),
             msg: Some(r#"{"lead":"block:lead"}"#.into()),
             updated_at: None,
+            pid: None,
         };
         let (tx, rx) = mpsc::channel();
         // A worker starts while every listing fails; Enter and q wait behind it.

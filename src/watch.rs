@@ -533,7 +533,7 @@ impl<'a> Notifier<'a> {
             }
             Event::BlockClosed(block, _) => self.closed(block),
             Event::Status { block, id, record } => self.status(block, &id, record),
-            Event::StatusRemoved { block, ids } => self.status_removed(&block, &ids),
+            Event::StatusRemoved { block, ids, .. } => self.status_removed(&block, &ids),
             Event::ViewChanged | Event::SessionLabel(_) => {}
         }
     }
@@ -811,6 +811,7 @@ mod tests {
                 state: state.into(),
                 msg: Some("Allow push?".into()),
                 updated_at: None,
+                pid: None,
             },
         }
     }
@@ -1539,6 +1540,7 @@ exit {code}"#,
                 state: "working".into(),
                 msg: None,
                 updated_at: None,
+                pid: None,
             },
         }
     }
@@ -1689,6 +1691,7 @@ exit {code}"#,
         n.apply(Event::StatusRemoved {
             block: "block:w".into(),
             ids: vec!["sub".into()],
+            why: crate::events::Removal::Ended,
         });
         assert_eq!(*cases.log.borrow(), ["open bert/docs: Allow push?"]);
     }
@@ -1805,6 +1808,7 @@ exit {code}"#,
         n.apply(Event::StatusRemoved {
             block: "block:w".into(),
             ids: vec!["sub".into()],
+            why: crate::events::Removal::Ended,
         });
         n.apply(Event::BlockChanged("block:x".into()));
         assert_eq!(rex.params("block:w program_status").len(), 1);
@@ -2002,6 +2006,7 @@ exit {code}"#,
         n.apply(Event::StatusRemoved {
             block: "block:w".into(),
             ids: vec!["meta".into()],
+            why: crate::events::Removal::Ended,
         });
         n.apply(root("block:w", "blocked"));
         assert!(cases.log.borrow().is_empty());
@@ -2018,12 +2023,14 @@ exit {code}"#,
         let removed = |ids: &[&str]| Event::StatusRemoved {
             block: "block:w".into(),
             ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+            why: crate::events::Removal::Ended,
         };
         // Other records going doesn't unblock it; unknown blocks are ignored.
         n.apply(removed(&["sub"]));
         n.apply(Event::StatusRemoved {
             block: "block:x".into(),
             ids: vec![String::new()],
+            why: crate::events::Removal::Ended,
         });
         n.apply(Event::ViewChanged);
         n.apply(Event::SessionLabel("away".into()));

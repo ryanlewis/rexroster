@@ -130,7 +130,8 @@ rex api call block.close "$(jq -nc --arg s "$REX_SESSION" --arg b <block_id> \
 ```
 
 This ends the program in the block. The roster keeps `done` workers listed
-until their block closes, and exits by itself once its list is empty.
+until their block closes or their program exits, and exits by itself once its
+list is empty.
 
 ## Bring the roster back
 
@@ -148,7 +149,7 @@ Your workers are blocks in your session, so a worker that renames "its"
 session renames yours. `spawn` pins your session's name before your first
 worker starts, and while you have live workers the roster puts that name back
 whenever the session is renamed. The pin is released when your last worker's
-block closes. To change the name on purpose during a run:
+program exits or its block closes. To change the name on purpose during a run:
 
 ```sh
 rexroster pin "$REX_BLOCK" '<new name>'   # pin it and rename the session
@@ -182,8 +183,8 @@ rexroster events "$REX_BLOCK" --reports <dir>
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
 | `<name> error: <msg>` | Claude Code reported an error, or the worker's command couldn't be started (`running <command>: …`) |
-| `<name> exited` | its program exited; the block is still open |
-| `<name> closed` | its block closed |
+| `<name> exited` | its program exited, or was suspended with Ctrl-Z; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported, unless a suspended program goes on while `events` still runs. If it was your only worker, `events` ends 10 s after this line, and nobody reports it after `fg` |
+| `<name> closed` | its block closed. It can follow `exited` by up to 10 s. After a restart of `events` it can also mean that the block, though open, has no status left: the program ended meanwhile, or Rex restarted (see [Traps](#traps)) |
 
 `idle` may stand in for `done`. A worker waiting on its own subagent counts as
 working, so a long review is not a stop. With `--reports`, have each worker
@@ -202,6 +203,24 @@ finishing does not wake you. With `--reports`, it keeps what it knew in
 prints the stops and closes it missed, once, and repeats no line it already
 printed, a worker still blocked included. Without `--reports`, a restart
 reports only the workers already blocked or in error.
+
+Claude Code clears a worker's status, the record that names you included, when
+its "trust this folder" prompt is answered and when it exits. A running
+`events` or roster still knows the worker is yours, and so does an `events`
+restarted with the same `--reports`. As the worker may run on, `<name> exited`
+comes at least 10 s late then, once Rex shows that its program is gone (asked
+every 10 s for a minute, then every 30 s). If its block closes first, both
+lines come at once. No `exited` comes for a worker started as
+`bash -c '(<worker>); exec bash'`: Rex shows the same process before and after,
+so close its block yourself.
+
+Claude Code can ask more before it is ready, such as whether to use the
+project's MCP servers, and sets no status for that: no line tells you, so read
+the screen of a worker that doesn't get to `ready`.
+
+An `events` or roster started fresh after the prompt was answered can't tell
+and leaves the worker out, so start `events` before you answer it. If someone quits a worker's Claude Code and starts their own in the
+same pane while `events` is down, the next `events` takes it for the worker.
 
 ## The watcher
 
@@ -285,13 +304,27 @@ rexroster events "$REX_BLOCK" --reports <dir> --source <host>:<session id>
 
 - Closing a shown worker's pane ends the worker. Hide it with
   `session.detach_block`, or let the watcher do it.
-- A Rex server restart ends every worker, and the roster with them. Rex brings
-  their blocks back with the same ids and labels, but each runs a plain shell
-  and has no status records, so `events` and the roster no longer list them. A
-  server that was killed may not bring back the newest ones. Close each block
-  (see [Close a worker](#close-a-worker)) and spawn the work again; `spawn` or
-  `open` opens a new roster. The old roster's pane stays open, as a shell
-  labelled `shell`.
+- A Rex server restart stops every worker, the roster and `events`. Rex brings
+  the blocks back with the same ids and labels, each running a shell, and then
+  resumes Claude Code in those where it had taken a turn. A server that was
+  killed may not bring back the newest blocks.
+  - Trust `events` restarted with the same `--reports`. It prints
+    `<name> closed` within about 10 s for each worker that wasn't resumed, and
+    follows the others as before.
+  - A resumed worker that was cut off in the middle of a turn waits at its
+    prompt and doesn't go on by itself. That `events` prints
+    `<name> idle: no report` for it after about 10 s, or a report's first line
+    if it wrote one this turn. Read its screen, then send it a message to
+    continue.
+  - Don't trust the roster, or `events` without `--reports`: a resumed worker no
+    longer has the record that names you, so they leave it out.
+  - Without such an `events`, read a block's screen before you close it or start
+    its work again. It may hold your worker, and a second one would do the same
+    work twice.
+  - Close the block of each worker that wasn't resumed (see
+    [Close a worker](#close-a-worker)) and spawn its work again. `spawn` or
+    `open` opens a new roster. The old roster's pane stays open, as a shell
+    labelled `shell`.
 - A pane has no real size until a client draws it. A detached block's `size`
   reports 80×24 with an empty `desired` list; don't trust it.
 - `session.float_block` and `session.focus_block` fail on a detached block.
