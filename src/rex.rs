@@ -42,12 +42,49 @@ pub fn die_with_parent(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// How long each part of a [`Rex::repeat`] may take: connecting, and each
+/// request.
+const REPEAT_TIMEOUT: &str = "5s";
+
+/// A `rex` command that ran and failed.
+#[derive(Debug)]
+struct Failed {
+    code: Option<i32>,
+    text: String,
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Failed {}
+
+/// Whether the call that failed with `err` surely changed nothing: `rex`
+/// didn't start, was misused (it exits 2), couldn't connect (it exits 4), or
+/// printed the 4xx status Rex refused the call with. A timeout or a
+/// connection lost during the call leaves that open.
+pub fn did_nothing(err: &anyhow::Error) -> bool {
+    let cause = err.root_cause();
+    match cause.downcast_ref::<Failed>() {
+        Some(failed) => matches!(failed.code, Some(2 | 4)) || failed.text.contains("(status=4"),
+        None => cause.is::<std::io::Error>(),
+    }
+}
+
 /// One-off requests to the Rex server.
 pub trait Rex {
     /// `rex api call <method> <params>`.
     fn call(&self, method: &str, params: Value) -> Result<Value>;
     /// `rex block call -s <session> -b <block> <method> '{}'`.
     fn block_call(&self, session: &str, block: &str, method: &str) -> Result<Value>;
+    /// Make a call again whose first reply was lost, with the same
+    /// `idempotency_key` in `params`, so Rex does nothing twice. `None`, and
+    /// no call, unless the server is known to take the key for `method`.
+    fn repeat(&self, _method: &str, _params: Value) -> Option<Result<Value>> {
+        None
+    }
 }
 
 /// The real `rex` CLI, on the default Rex server or, with a server, on that
@@ -95,11 +132,13 @@ impl Cli {
             .output()
             .with_context(|| format!("running {}", self.bin.display()))?;
         if !out.status.success() {
-            bail!(
+            let text = format!(
                 "rex {} failed: {}",
                 args.first().copied().unwrap_or_default(),
                 String::from_utf8_lossy(&out.stderr).trim()
             );
+            let code = out.status.code();
+            return Err(Failed { code, text }.into());
         }
         if out.stdout.iter().all(u8::is_ascii_whitespace) {
             return Ok(Value::Null);
@@ -117,6 +156,20 @@ impl Rex for Cli {
     fn block_call(&self, session: &str, block: &str, method: &str) -> Result<Value> {
         self.run(&["block", "call", "-s", session, "-b", block, method, "{}"])
             .with_context(|| format!("calling {method} on {block}"))
+    }
+
+    fn repeat(&self, method: &str, params: Value) -> Option<Result<Value>> {
+        let limit = ["--timeout", REPEAT_TIMEOUT];
+        // The connected server's own description, not this CLI's.
+        let about = self
+            .run(&["api", "describe", method, "--json", limit[0], limit[1]])
+            .ok()?;
+        about.pointer("/input_schema/properties/idempotency_key")?;
+        let params = params.to_string();
+        Some(
+            self.run(&["api", "call", method, &params, limit[0], limit[1]])
+                .with_context(|| format!("calling {method}")),
+        )
     }
 }
 
@@ -412,6 +465,25 @@ pub mod fake {
 mod tests {
     use super::*;
     use fake::Fake;
+
+    #[test]
+    fn a_call_did_nothing_only_if_rex_refused_it_or_it_was_never_sent() {
+        let missing = Cli::with_bin("/nonexistent/rex".into());
+        assert!(did_nothing(&missing.call("m", json!({})).unwrap_err()));
+        for (code, text, want) in [
+            (Some(1), "bad label (status=400 code=bad_request)", true),
+            (Some(3), "gone (status=404 code=session_not_found)", true),
+            (Some(2), "invalid session_id", true),
+            (Some(4), "connection refused", true),
+            (Some(1), "broke (status=500 code=internal)", false),
+            (Some(1), "m request timed out after 10s", false),
+            (None, "", false),
+        ] {
+            let text = text.to_owned();
+            let err = anyhow::Error::from(Failed { code, text }).context("calling m");
+            assert_eq!(did_nothing(&err), want, "{err:#}");
+        }
+    }
 
     #[test]
     fn a_listing_without_blocks_is_an_error() {

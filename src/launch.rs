@@ -1,7 +1,9 @@
 //! `rexroster open` and `rexroster spawn`.
 
 use std::ffi::{OsStr, OsString};
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -312,6 +314,45 @@ fn pin_label(
     }
 }
 
+/// Create the worker's block. Rex can make it and the reply still get lost,
+/// so unless the first call surely made nothing, ask once more with the same
+/// key: Rex answers a repeat with the block it already made. Once only, as
+/// the open lock may be held meanwhile.
+fn new_block(rex: &dyn Rex, session: &str, name: &str, options: &Value) -> Result<Value> {
+    let method = "session.new_block";
+    let params = json!({
+        "session_id": session,
+        "flavor": SHELL_FLAVOR,
+        "label": name,
+        "options": options,
+        "idempotency_key": unique_key(),
+    });
+    match rex.call(method, params.clone()) {
+        Err(err) if !rex::did_nothing(&err) => rex
+            .repeat(method, params)
+            .unwrap_or(Err(err))
+            .with_context(|| {
+                format!(
+                    "the worker may have started: look for a new block labelled {name:?} in \
+                     `rex block ls -s {session} --short=false` before you spawn it again"
+                )
+            }),
+        done => done,
+    }
+}
+
+/// A key no other `spawn` uses, on this machine or another: two workers
+/// under one key would be one. Rex takes up to 128 bytes.
+fn unique_key() -> String {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |t| t.as_nanos());
+    // The standard library seeds each process's hashers from the system's
+    // random source.
+    let random = RandomState::new().hash_one(time);
+    format!("rexroster-{}-{time}-{random:016x}", std::process::id())
+}
+
 /// Start a detached worker block, then open the roster. A `--cwd` the worker
 /// can't start in is refused before anything is made. The open lock is held
 /// from there on, so a roster deciding to exit either sees the new worker
@@ -360,15 +401,7 @@ pub fn spawn(
     if let Some(cwd) = cwd {
         options["cwd"] = json!(cwd);
     }
-    let out = rex.call(
-        "session.new_block",
-        json!({
-            "session_id": session,
-            "flavor": SHELL_FLAVOR,
-            "label": spec.name,
-            "options": options,
-        }),
-    )?;
+    let out = new_block(rex, session, spec.name, &options)?;
     let block = out["block_id"]
         .as_str()
         .context("session.new_block returned no block id")?;
@@ -396,6 +429,8 @@ fn utf8(s: &std::ffi::OsStr) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use crate::rex::fake::Fake;
 
@@ -868,6 +903,13 @@ mod tests {
             worker_command(Path::new("/bin/rr"), "L", None, &cmd[..1]).unwrap(),
             ["/bin/rr", "tag", "L", "--", "claude"]
         );
+    }
+
+    #[test]
+    fn keys_differ_and_fit_what_rex_takes() {
+        let keys: HashSet<String> = (0..1000).map(|_| unique_key()).collect();
+        assert_eq!(keys.len(), 1000);
+        assert!(keys.iter().all(|key| key.len() <= 128), "{keys:?}");
     }
 
     #[test]

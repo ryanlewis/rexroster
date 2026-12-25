@@ -18,7 +18,8 @@ const ROSTER: &str = "roster-a1b2c3";
 const SESSION: &str = "session:test";
 
 /// A fake `rex`. It logs each call to `$FAKE_REX/log`, one line per call:
-/// `api <server> <method> <params>` for `rex api call`, otherwise
+/// `api <server> <method> <params>` for `rex api call` (`describe.<method>`
+/// for `rex api describe`, and either's `--timeout` goes in `timeouts`), otherwise
 /// `<subcommand> <server> <last arg> REX_SESSION=<value or unset>`. The nth
 /// call of a method (or subcommand), from 0, prints `<key>.<n>.json` or fails
 /// with `<key>.<n>.fail` as stderr, falling back to `<key>.json` and
@@ -30,7 +31,9 @@ server=
 if [ "$1" = -S ]; then server=$2; shift 4; fi
 if [ "$1" = api ]; then
   key=$3
-  printf 'api %s %s %s\n' "$server" "$3" "$4" >> "$dir/log"
+  if [ "$2" = describe ]; then key=describe.$3; fi
+  if [ "$5" = --timeout ]; then echo "$key $6" >> "$dir/timeouts"; fi
+  printf 'api %s %s %s\n' "$server" "$key" "$4" >> "$dir/log"
 else
   key=$1
   eval "last=\${$#}"
@@ -755,19 +758,110 @@ fn spawn_warns_when_the_pin_and_the_roster_fail() {
     );
 }
 
-#[test]
-fn spawn_fails_when_the_block_cannot_be_made() {
-    let rig = Rig::new("spawn-fails");
+/// What `rex` prints when the reply to a request never comes.
+const TIMED_OUT: &str = "Error: session.new_block request timed out after 10s; increase --timeout: context deadline exceeded";
+
+/// What `spawn` prints when it can't tell whether the block was made.
+fn may_have_started(why: &str) -> String {
+    format!(
+        "rexroster: the worker may have started: look for a new block labelled \"w1\" in \
+         `rex block ls -s {SESSION} --short=false` before you spawn it again: \
+         calling session.new_block: rex api failed: {why}\n"
+    )
+}
+
+/// A rig whose server says whether it takes an `idempotency_key`.
+fn rig_with_key(name: &str, takes_key: bool) -> Rig {
+    let rig = Rig::new(name);
     rig.reply("session.list_blocks", &json!({ "blocks": [] }));
     rig.view("lead");
-    rig.fail("session.new_block", "nope");
+    rig.reply("session.new_layer", &json!({ "layer_id": "layer:9" }));
+    let mut properties = json!({ "label": {} });
+    if takes_key {
+        properties["idempotency_key"] = json!({ "type": "string" });
+    }
+    rig.reply(
+        "describe.session.new_block",
+        &json!({ "input_schema": { "properties": properties } }),
+    );
+    rig
+}
+
+#[test]
+fn spawn_fails_at_once_when_no_block_was_made() {
+    for (code, why) in [
+        (1, "bad label (status=400 code=bad_request)"),
+        (2, "Error: invalid session_id: invalid session ID UUID"),
+        (
+            4,
+            "Error: REX_SERVER: connecting to Rex server: connection refused",
+        ),
+    ] {
+        let rig = rig_with_key("spawn-refused", true);
+        std::fs::write(
+            rig.root.join("fake/session.new_block.sh"),
+            format!("echo '{why}' >&2; exit {code}"),
+        )
+        .unwrap();
+        let out = rig.run(&["spawn", LEAD, "w1", "--", "true"]);
+        assert_eq!(out.code, Some(1));
+        assert_eq!(
+            out.stderr,
+            format!("rexroster: calling session.new_block: rex api failed: {why}\n")
+        );
+        assert_eq!(out.stdout, "");
+        assert_eq!(rig.calls("session.new_block").len(), 1);
+    }
+}
+
+#[test]
+fn spawn_asks_again_with_the_same_key_when_the_reply_is_lost() {
+    let rig = rig_with_key("spawn-lost-reply", true);
+    rig.fail("session.new_block.0", TIMED_OUT);
+    rig.reply("session.new_block", &json!({ "block_id": "block:w1" }));
+    let out = rig.run(&["spawn", LEAD, "w1", "--", "true"]);
+    assert_eq!((out.code, out.stderr.as_str()), (Some(0), ""));
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        v,
+        json!({ "block_id": "block:w1", "roster_layer_id": "layer:9" })
+    );
+    let calls = rig.calls("session.new_block");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert!(calls[0]["idempotency_key"].is_string(), "{}", calls[0]);
+    // The open lock is held meanwhile, so both extra calls are short.
+    assert_eq!(
+        std::fs::read_to_string(rig.root.join("fake/timeouts")).unwrap(),
+        "describe.session.new_block 5s\nsession.new_block 5s\n"
+    );
+}
+
+#[test]
+fn spawn_says_the_worker_may_have_started_when_no_reply_comes() {
+    let rig = rig_with_key("spawn-no-reply", true);
+    rig.fail("session.new_block", TIMED_OUT);
     let out = rig.run(&["spawn", LEAD, "w1", "--", "true"]);
     assert_eq!(out.code, Some(1));
-    assert_eq!(
-        out.stderr,
-        "rexroster: calling session.new_block: rex api failed: nope\n"
-    );
+    assert_eq!(out.stderr, may_have_started(TIMED_OUT));
     assert_eq!(out.stdout, "");
+    assert_eq!(rig.calls("session.new_block").len(), 2);
+}
+
+#[test]
+fn spawn_asks_only_once_unless_the_server_is_known_to_take_the_key() {
+    let old = rig_with_key("spawn-no-key", false);
+    let unknown = rig_with_key("spawn-key-unknown", true);
+    unknown.fail("describe.session.new_block", "gone");
+    for rig in [old, unknown] {
+        rig.fail("session.new_block.0", TIMED_OUT);
+        rig.reply("session.new_block", &json!({ "block_id": "block:second" }));
+        let out = rig.run(&["spawn", LEAD, "w1", "--", "true"]);
+        assert_eq!(out.code, Some(1));
+        assert_eq!(out.stderr, may_have_started(TIMED_OUT));
+        assert_eq!(out.stdout, "");
+        assert_eq!(rig.calls("session.new_block").len(), 1);
+    }
 }
 
 // --- events ----------------------------------------------------------------
