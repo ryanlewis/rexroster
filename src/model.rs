@@ -52,11 +52,12 @@ const ASK_OFTEN_SECS: u64 = 60;
 /// How long after the first look that found Claude Code in a startup dialog it
 /// counts as stuck there. That look is [`HOLD_SECS`] after its start, or later.
 const STUCK_SECS: u64 = 20;
-/// How long after that look another one makes sure. Once a dialog is answered,
-/// there is a moment in which it still seems to be there: its text is, and
-/// Claude Code takes pastes again but hasn't set its title yet (0.4 s, slowed
-/// to 1% of a CPU). Before that moment it loads, for 2.4 s or more at that speed,
-/// so the look before it found no dialog.
+/// How long after the start of that look another one makes sure, no sooner and
+/// no later. Once a dialog is answered, there is a moment in which it still
+/// seems to be there: its text is, and Claude Code takes pastes again but hasn't
+/// set its title yet (0.4 s, slowed to 1% of a CPU). Before that moment it
+/// loads, for 2.4 s or more at that speed, so a look this long before finds no
+/// dialog. At full speed it can load in less, but the moment is shorter, too.
 const SURE_SECS: u64 = 2;
 /// How long a worker without a status is looked at for a dialog each time Rex
 /// is asked about it. After that it is once every [`LOOK_RARE_SECS`].
@@ -260,10 +261,10 @@ struct Ask {
     cleared: bool,
     /// Since when every look found it in a startup dialog.
     dialog: Option<u64>,
-    /// The title when a look first found one.
+    /// The title when a look last found one.
     title: Option<String>,
-    /// Whether the last look found that it was long enough.
-    long: bool,
+    /// When the last look began that found that it was long enough.
+    long: Option<u64>,
     /// See [`Row::stuck`].
     stuck: Option<bool>,
     /// Whether Claude Code was in front when last asked.
@@ -279,7 +280,7 @@ impl Ask {
             cleared,
             dialog: None,
             title: None,
-            long: false,
+            long: None,
             stuck: None,
             claude: false,
         }
@@ -298,25 +299,30 @@ impl Ask {
     /// Whether to look for a dialog when Rex is asked at `now`.
     fn looks(&self, now: u64) -> bool {
         let age = now.saturating_sub(self.since);
-        self.long || age < LOOK_OFTEN_SECS || age % LOOK_RARE_SECS < RETRY_MAX_SECS
+        self.sure(now) || age < LOOK_OFTEN_SECS || age % LOOK_RARE_SECS < RETRY_MAX_SECS
+    }
+
+    /// Whether a look at `now` makes sure of the last one: see [`SURE_SECS`].
+    fn sure(&self, now: u64) -> bool {
+        self.long == Some(now.saturating_sub(SURE_SECS))
     }
 
     /// Take what a look at `now` found: the title, if it was in a dialog.
     fn looked(&mut self, title: Option<String>, now: u64) {
         let Some(title) = title else {
-            (self.dialog, self.long, self.stuck) = (None, false, Some(false));
+            (self.dialog, self.long, self.stuck) = (None, None, Some(false));
             return;
         };
         // One found later than now means that the clock was set back.
         let since = self.dialog.filter(|at| *at <= now).unwrap_or(now);
         let long = now - since >= STUCK_SECS;
-        if long && self.long {
+        if long && self.sure(now) {
             self.stuck = Some(true);
-        } else if long {
+        } else if long && self.stuck != Some(true) {
             self.at = now + SURE_SECS;
         }
-        (self.dialog, self.long) = (Some(since), long);
-        self.title.get_or_insert(title);
+        (self.dialog, self.long) = (Some(since), long.then_some(now));
+        self.title = Some(title);
     }
 }
 
@@ -761,7 +767,7 @@ impl Model {
             self.read(rex, session, &id, now, start, all);
         }
         if now >= self.retry_from {
-            self.ask(rex, session, now, start);
+            self.ask(rex, session, now, start, false);
         }
         self.listed = true;
         self.note_workers(now);
@@ -835,16 +841,19 @@ impl Model {
     /// run for a while. It may wait in a dialog: Claude Code has more after its
     /// folder prompt, and sets no record for them, so look for one if it holds
     /// no root record. Those not reached within [`RETRY_PASS`] of `start`, when
-    /// it was `now`, wait for the next pass.
-    fn ask(&mut self, rex: &dyn Rex, session: &str, now: u64, start: Instant) {
+    /// it was `now`, wait for the next pass. A look that makes sure of the last
+    /// one can't wait: it goes first, and is the only one while `resting`.
+    fn ask(&mut self, rex: &dyn Rex, session: &str, now: u64, start: Instant, resting: bool) {
         let blocks = self.blocks.iter();
-        let mut due: Vec<(u64, String)> = blocks
+        let mut due: Vec<(bool, u64, String)> = blocks
             .filter(|(_, b)| self.is_awaited(b) || self.is_ours(b, now))
-            .filter_map(|(id, b)| Some((b.ask.as_ref()?.at, id.clone())))
-            .filter(|(at, _)| due(*at, now, RETRY_MAX_SECS))
+            .filter_map(|(id, b)| Some((b.ask.as_ref()?, id.clone())))
+            .filter(|(ask, _)| due(ask.at, now, RETRY_MAX_SECS))
+            .map(|(ask, id)| (!ask.sure(now), ask.at, id))
+            .filter(|(waits, ..)| !(resting && *waits))
             .collect();
         due.sort();
-        for (_, id) in due {
+        for (_, _, id) in due {
             if start.elapsed() >= RETRY_PASS {
                 break;
             }
@@ -855,7 +864,7 @@ impl Model {
                 continue;
             };
             let looks = self.dialogs && !block.records.contains_key("") && ask.looks(now);
-            let (mut process, mut shown) = (None, None);
+            let (mut process, mut shown, mut began) = (None, None, now);
             if !(looks && ask.claude) {
                 process = rex.block_call(session, &id, "process").ok();
                 ask.claude = process.as_ref().is_some_and(rex::claude_in_front);
@@ -866,20 +875,17 @@ impl Model {
                 }
             }
             if looks && ask.claude {
+                began = now + start.elapsed().as_secs();
                 (process, shown) = rex::look(rex, session, &id);
-                ask.claude = process.as_ref().is_none_or(rex::claude_in_front);
             }
             if is_gone(process.as_ref(), pid) == Some(true) {
                 block.gone(now);
                 continue;
             }
-            let asked = now + start.elapsed().as_secs();
-            ask = ask.again(asked);
+            ask = ask.again(now + start.elapsed().as_secs());
             if let (Some(process), Some(shown)) = (process, shown) {
                 let found = in_dialog(&process, &shown, ask.title.as_deref());
-                ask.looked(found.then_some(shown.title), asked);
-            } else {
-                ask.long = false;
+                ask.looked(found.then_some(shown.title), began);
             }
             let stuck = ask.stuck == Some(true);
             block.ask = Some(ask);
@@ -913,10 +919,12 @@ impl Model {
         if self.retry_from > now + RETRY_MAX_SECS + 2 {
             self.retry_from = 0;
         }
+        let start = Instant::now();
         if now < self.retry_from {
+            self.ask(rex, session, now, start, true);
+            self.rest(start, now, RETRY_REST);
             return None;
         }
-        let start = Instant::now();
         let blocks = self.blocks.iter().map(|(id, b)| (b.retry, Some(id)));
         let mut due: Vec<(bool, u64, Option<String>)> = blocks
             .chain([(self.relist, None)])
@@ -938,7 +946,7 @@ impl Model {
                 Some(_) => {}
             }
         }
-        self.ask(rex, session, now, start);
+        self.ask(rex, session, now, start, false);
         self.note_workers(now);
         self.rest(start, now, RETRY_REST);
         listed

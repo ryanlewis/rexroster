@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -498,9 +498,10 @@ impl<'a> Follow<'a> {
     /// What is due whether or not an event came: reconnect lost sources,
     /// make failed calls again, and let held stops settle.
     fn tick(&mut self, connect: &mut Connect, now: u64) -> Vec<String> {
+        let start = Instant::now();
         let mut out = self.reconnect(connect, now);
         for feed in &mut self.feeds {
-            feed.retry(now);
+            feed.retry(now + start.elapsed().as_secs());
         }
         out.extend(self.diff(now));
         out
@@ -2007,6 +2008,82 @@ mod tests {
             assert!(ticks(&mut f, 111..120).is_empty());
             assert_eq!(rex.methods()[from + 1..], [PROCESS, MODES, TITLE, SCREEN]);
             assert_eq!(ticks(&mut f, 120..170).len(), 1);
+        }
+
+        #[test]
+        fn a_slow_look_does_not_put_off_the_one_that_makes_sure() {
+            // The two must be closer than Claude Code takes to load.
+            for ms in [0, 600, 1000] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert!(ticks(&mut f, 100..125).is_empty());
+                rex.on_call(MODES, move |_| {
+                    std::thread::sleep(Duration::from_millis(ms))
+                });
+                let mut looks = Vec::new();
+                let mut now = 125;
+                let lines = loop {
+                    let before = rex.params(MODES).len();
+                    let lines = f.tick(&mut ok, now);
+                    if rex.params(MODES).len() > before {
+                        looks.push(now);
+                    }
+                    if !lines.is_empty() {
+                        break lines;
+                    }
+                    now += 1;
+                    assert!(now < 200, "{ms}");
+                };
+                assert_eq!(lines, [STUCK]);
+                assert_eq!(looks[1] - looks[0], 2, "{ms}: {looks:?}");
+                assert_eq!(looks.len(), 2, "{ms}: {looks:?}");
+            }
+        }
+
+        #[test]
+        fn two_looks_far_apart_do_not_make_sure() {
+            // The second look comes late: Claude Code may have loaded since.
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..131).is_empty());
+            assert!(f.tick(&mut ok, 133).is_empty());
+            assert_eq!(ticks(&mut f, 134..150), [(135, STUCK.into())]);
+        }
+
+        #[test]
+        fn a_title_the_shell_sets_late_does_not_hide_a_stuck_worker() {
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..115).is_empty());
+            rex.on(TITLE, json!({"title": "fix", "owner": {"pid": 7}}));
+            assert!(ticks(&mut f, 115..125).is_empty());
+            rex.on(TITLE, json!({"title": "fix", "owner": {"pid": 8}}));
+            assert_eq!(ticks(&mut f, 125..200), [(132, STUCK.into())]);
+        }
+
+        #[test]
+        fn a_rare_look_is_made_sure_of_whenever_it_comes() {
+            for first in 1000..1120 {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert_eq!(ticks(&mut f, first..first + 400).len(), 1, "{first}");
+            }
         }
 
         #[test]
