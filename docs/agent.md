@@ -59,6 +59,17 @@ roster could not open, a warning goes to stderr and the worker runs anyway.
 `spawn` also starts the watcher (below) if none is running and the config
 allows it.
 
+If `spawn` fails with `the worker may have started`, Rex didn't confirm the
+worker's block, and `spawn` has already asked twice. Don't run it again until
+you have looked for the block:
+
+```sh
+rex block ls -s "$REX_SESSION"
+```
+
+If a new block has the worker's name, the worker is running: use that block's
+id, and run `rexroster open "$REX_BLOCK"` for the roster.
+
 ## Read a worker's state
 
 To wait on your workers, follow them with `rexroster events` (see

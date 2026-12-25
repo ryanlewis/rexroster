@@ -42,6 +42,13 @@ pub fn die_with_parent(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Whether the call that failed with `err` surely changed nothing: Rex
+/// refused it (the CLI then prints a 4xx status), or `rex` didn't start. A
+/// timeout or a lost connection leaves that open.
+pub fn did_nothing(err: &anyhow::Error) -> bool {
+    err.root_cause().is::<std::io::Error>() || format!("{err:#}").contains("(status=4")
+}
+
 /// One-off requests to the Rex server.
 pub trait Rex {
     /// `rex api call <method> <params>`.
@@ -412,6 +419,25 @@ pub mod fake {
 mod tests {
     use super::*;
     use fake::Fake;
+
+    #[test]
+    fn a_call_did_nothing_only_if_rex_refused_it_or_never_ran() {
+        let missing = Cli::with_bin("/nonexistent/rex".into());
+        assert!(did_nothing(&missing.call("m", json!({})).unwrap_err()));
+        for (text, want) in [
+            ("bad label (status=400 code=bad_request)", true),
+            ("no such session (status=404 code=session_not_found)", true),
+            ("broke (status=500 code=internal)", false),
+            ("m request timed out after 10s", false),
+            (
+                "reading API control: failed to read frame header: EOF",
+                false,
+            ),
+        ] {
+            let err = anyhow::anyhow!("rex api failed: {text}").context("calling m");
+            assert_eq!(did_nothing(&err), want, "{text}");
+        }
+    }
 
     #[test]
     fn a_listing_without_blocks_is_an_error() {
