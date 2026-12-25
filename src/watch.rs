@@ -51,8 +51,8 @@ const REREAD_SECS: u64 = 30;
 /// that one `cases` no longer takes doesn't go round for ever.
 const WITHDRAW_TRIES: u32 = 20;
 
-/// A `cases` call that takes this long is slow. No event is handled during a
-/// call, so after a slow one `cases` is left alone for [`PAUSE`].
+/// No event is handled during a `cases` call. So once calls took this long,
+/// `cases` is left alone for [`PAUSE`].
 const SLOW: Duration = Duration::from_secs(1);
 const PAUSE: Duration = Duration::from_secs(2);
 
@@ -567,9 +567,13 @@ pub struct Notifier<'a> {
     state: Option<PathBuf>,
     /// The cases to withdraw, until `cases` did.
     owed: Vec<Owed>,
-    /// From when a call to `cases` is slow.
+    /// How long calls to `cases` may take before a pause.
     slow: Duration,
-    /// After a slow call, until when `cases` is left alone.
+    /// How long they took since `cases` was last left alone, and when the
+    /// last one ended.
+    spent: Duration,
+    last_call: Option<Instant>,
+    /// After that, until when `cases` is left alone.
     paused: Option<Instant>,
     /// Whether withdrawing goes first after the pause. The two take turns.
     withdraw_first: bool,
@@ -590,6 +594,8 @@ impl<'a> Notifier<'a> {
             state: None,
             owed: Vec::new(),
             slow: SLOW,
+            spent: Duration::ZERO,
+            last_call: None,
             paused: None,
             withdraw_first: false,
         }
@@ -875,16 +881,25 @@ impl<'a> Notifier<'a> {
         self.withdraw_owed();
     }
 
-    /// Whether `cases` is left alone now, after a slow call.
+    /// Whether `cases` is left alone now. Not once the watcher is stopping:
+    /// a case that opened meanwhile has to go.
     fn is_paused(&self) -> bool {
         self.paused.is_some_and(|at| Instant::now() < at)
+            && !self.streams.is_some_and(Streams::stopping)
     }
 
-    /// Take note of a call to `cases` made at `start`. Whether it was slow.
+    /// Take note of a call to `cases` made at `start`. Whether `cases` is to
+    /// be left alone now.
     fn called(&mut self, start: Instant) -> bool {
-        let slow = start.elapsed() >= self.slow;
+        let now = Instant::now();
+        if self.last_call.is_none_or(|at| start >= at + PAUSE) {
+            self.spent = Duration::ZERO;
+        }
+        self.spent += now - start;
+        self.last_call = Some(now);
+        let slow = self.spent >= self.slow;
         if slow {
-            self.paused = Some(Instant::now() + PAUSE);
+            self.paused = Some(now + PAUSE);
         }
         slow
     }
@@ -2300,6 +2315,8 @@ exit {code}"#,
             streams: &streams,
         };
         let mut n = Notifier::new(away(), &rex, &cases).with_streams(&streams);
+        // A slow open doesn't keep the withdraw waiting.
+        n.slow = Duration::ZERO;
         n.refresh(true).unwrap();
         // Withdrawn before kill_all could return, and block:b never opens.
         assert_eq!(
@@ -2475,6 +2492,67 @@ exit {code}"#,
             assert!(count(what) >= 3, "{what} in {log:?}");
         }
         assert_eq!(count("/e:"), usize::from(log[0].contains("/e:")));
+    }
+
+    #[test]
+    fn short_calls_add_up_to_a_slow_cases() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        let mut n = Notifier::new(away(), &rex, &cases);
+        let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms));
+        assert!(!n.called(ago(600).unwrap()));
+        assert!(n.called(ago(600).unwrap()));
+        assert!(n.is_paused());
+        // Left alone for a while since: it starts again from nothing.
+        n.last_call = ago(5000);
+        assert!(!n.called(ago(600).unwrap()));
+    }
+
+    #[test]
+    fn withdraws_that_fail_take_turns() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        cases.stuck.set(true);
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.reread_after = Duration::ZERO;
+        n.slow = Duration::ZERO;
+        n.owed = ["case-1", "case-2", "case-3"]
+            .map(|c| c.to_owned().into())
+            .into();
+        for _ in 0..6 {
+            n.paused = None;
+            n.withdraw_owed();
+        }
+        let turns = [1, 2, 3, 1, 2, 3].map(|c| format!("withdraw case-{c}"));
+        assert_eq!(*cases.log.borrow(), turns);
+    }
+
+    #[test]
+    fn a_quiet_follower_goes_on_after_the_pause() {
+        let dir = lock::temp_dir("watch-follower-pause");
+        lock::make_dir(&dir).unwrap();
+        let cli = rex_script(
+            &dir,
+            r#"  events) exec sleep 60 ;;
+  api) echo '{"blocks":[{"block_id":"block:a","label":"a","placement":"detached"},{"block_id":"block:b","label":"b","placement":"detached"}]}' ;;
+  block) echo '{"records":[{"id":"meta","app":"rexlead","state":"idle","msg":"{}"},{"app":"claude-code","state":"blocked","msg":"Allow push?"}]}' ;;"#,
+        );
+        let streams = Streams::default();
+        let _stop = StopOnDrop(streams.clone());
+        let (cases_tx, cases) = mpsc::channel();
+        let follower = streams.clone();
+        std::thread::spawn(move || {
+            let sent = SentCases(cases_tx);
+            let mut notifier = Notifier::new(away(), &cli, &sent).with_streams(&follower);
+            notifier.slow = Duration::ZERO;
+            follow_remote_with(&follower, &cli, notifier, RETRY);
+        });
+        // Long before a failed read would be tried again.
+        for _ in 0..2 {
+            cases
+                .recv_timeout(Duration::from_secs(REREAD_SECS / 2))
+                .unwrap();
+        }
     }
 
     #[test]
@@ -3790,7 +3868,7 @@ fresh()
 for i = 1, 6 do block("w" .. i, "s1", "blocked", "p") end
 watcher() tick()
 broken = { cases = true, withdraw = { ok = false, code = 1, stderr = "locked" } }
-slow_cases = true
+slow_cases = 1.5
 for i = 1, 3 do set("w" .. i, "working") end
 for i = 7, 9 do block("w" .. i, "s1", "blocked", "p") set("w" .. i, "blocked", "p") end
 log = {}
@@ -3809,6 +3887,39 @@ for turn = 1, 40 do
 end
 out = { "at most " .. most, opens.w7 > 2 and opens.w8 > 5 and opens.w9 > 5 and "all are asked for" or json.encode(opens),
   withdraws > 5 and "and withdrawn" or tostring(withdraws), blocks.w7.placement }
+-- Short calls add up: in one turn, and over the turns of several events.
+local function opened()
+  local n = 0
+  for _, l in ipairs(log) do if l:find("^open") then n = n + 1 end end
+  log = {}
+  return n
+end
+fresh()
+for i = 1, 9 do block("w" .. i, "s1", "blocked", "p") end
+broken.cases, slow_cases = true, 0.4
+watcher() tick()
+local turns = { opened() }
+for i = 2, 4 do tick() turns[i] = opened() end
+out[#out + 1] = table.concat(turns, " ")
+fresh()
+for i = 1, 5 do block("w" .. i, "s1", "working") end
+watcher() tick()
+broken.cases, slow_cases = true, 0.6
+for i = 1, 5 do set("w" .. i, "blocked", "p") end
+out[#out + 1] = opened() .. " for five events"
+-- A new prompt waits for those that were due before it, and no longer.
+fresh()
+for i = 1, 3 do block("w" .. i, "s1", "blocked", "p") end
+broken.cases, slow_cases = true, 1.5
+watcher() for _ = 1, 6 do tick() end
+block("new", "s1", "blocked", "p") set("new", "blocked", "p")
+local asked
+for turn = 1, 4 do
+  log = {}
+  tick()
+  for _, l in ipairs(log) do if l:find("^open new") then asked = asked or turn end end
+end
+out[#out + 1] = asked and asked > 1 and "in turn" or tostring(asked)
 "#;
         assert_eq!(
             in_world(body),
@@ -3816,7 +3927,10 @@ out = { "at most " .. most, opens.w7 > 2 and opens.w8 > 5 and opens.w9 > 5 and "
                 "at most 1",
                 "all are asked for",
                 "and withdrawn",
-                "detached"
+                "detached",
+                "3 3 3 3",
+                "2 for five events",
+                "in turn"
             ]
         );
     }
@@ -3850,8 +3964,8 @@ local doing = {
   ["withdrawing again"] = { function()
     floated(); broken.withdraw = { ok = false, code = 1, stderr = "" }; set("a", "working"); broken = {}
   end, tick },
-  ["moving on after a slow open"] = { function() slow_cases = true; floated() end, function() set("a", "working") end },
-  ["withdrawing after the pause"] = { function() slow_cases = true; floated(); set("a", "working") end, tick },
+  ["moving on after a slow open"] = { function() slow_cases = 1.5; floated() end, function() set("a", "working") end },
+  ["withdrawing after the pause"] = { function() slow_cases = 1.5; floated(); set("a", "working") end, tick },
   ["starting on another prompt"] = { function() floated("m"); kill(); set("a", "blocked", "o") end, start },
   ["starting on another prompt, hidden"] = { function()
     floated("m"); kill(); set("a", "blocked", "o"); blocks.a.placement, blocks.a.layer = "detached", nil
@@ -3896,7 +4010,7 @@ for name, d in pairs(doing) do
       die_in = nil
       if not done and err ~= "killed" then error(err) end
       kill()
-      broken, slow_cases = {}, false
+      broken, slow_cases = {}, 0
       if blocks.a then block_now(want and "blocked" or "working", want or nil) end
       start()
       window("s1", true)

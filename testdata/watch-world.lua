@@ -16,8 +16,8 @@ local die_in
 -- session id -> true while it has no window; what happens while a slow `cases`
 -- runs, one entry for each second.
 local no_window, meanwhile = {}, {}
--- Whether each call to `cases` takes over a second.
-local slow_cases = false
+-- How many seconds each call to `cases` takes, and the time.
+local slow_cases, clock = 0, 0
 
 local function note(s) log[#log + 1] = s end
 local function reply(call, v)
@@ -92,21 +92,27 @@ rex = {
   json = json,
   log = function(_, s) note("log: " .. s) end,
   on = function(name, f) handlers[name] = f end,
+  time = { monotonic = function() return clock end },
   after = function(_, f) timers[#timers + 1] = f end,
   exec = setmetatable({ start = function(argv, opts)
     -- Detached, it would keep the watcher's lock after the watcher.
     if opts.detach then note("detached") end
     local result = run_cases(argv)
     running = running + 1
-    local waits = slow_cases
+    local left = slow_cases
     return { wait = function(_, seconds)
-      local happens = table.remove(meanwhile, 1) or waits and function() waits = false end
+      local happens = table.remove(meanwhile, 1)
+      if not happens and seconds and left > seconds then
+        clock, left = clock + seconds, left - seconds
+        return nil, "timeout"
+      end
       if happens then
+        clock = clock + 1
         if not seconds then note("nothing else can float now") end
         happens()
         if seconds then return nil, "timeout" end
       end
-      running = running - 1
+      clock, running = clock + left, running - 1
       return result
     end }
   end }, { __call = function(_, argv) return run_cases(argv) end }),
@@ -212,7 +218,7 @@ local function transfer(id, to)
 end
 local function tick()
   local due = timers
-  timers = {}
+  timers, clock = {}, clock + 30
   for _, f in ipairs(due) do run_handler(f) end
 end
 local function kill() handlers, timers, running = {}, {}, 0 end
@@ -225,7 +231,7 @@ end
 local function fresh()
   kill()
   blocks, broken, run, cases, log = {}, {}, "run-1", 0, {}
-  open_cases, die_in, no_window, meanwhile, slow_cases = {}, nil, {}, {}, false
+  open_cases, die_in, no_window, meanwhile, slow_cases = {}, nil, {}, {}, 0
   os.remove(STATE)
 end
 

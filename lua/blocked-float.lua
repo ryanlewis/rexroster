@@ -28,8 +28,9 @@ local TERMINAL = "com.superlogical.terminal"
 local RESCAN_SECS = 30
 -- How often a case is tried to be withdrawn, like WITHDRAW_TRIES there.
 local WITHDRAW_TRIES = 20
--- How long to leave `cases` alone after a slow call, so that events come through.
-local PAUSE_SECS = 2
+-- Once calls to `cases` took this long, leave it alone for a while, so that
+-- events come through.
+local SLOW_SECS, PAUSE_SECS = 1, 2
 
 -- The state file, which `rexroster watch` names. Without it nothing is kept.
 local STATE = os.getenv("REXROSTER_WATCH_STATE")
@@ -49,7 +50,8 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 -- `ending` is set once the block moved on, until it is out of view.
 -- `unseen` marks a block that couldn't be floated yet.
 -- `by_hand` marks one that was placed by hand meanwhile. It isn't ours to hide.
--- `tried` is the number of the last `cases open` that failed.
+-- `tried` is the number of the last call that failed, for this block or, if
+-- its case wasn't asked for yet, before the last retry. The lowest goes first.
 -- `told` is set once the log says that the session has no window.
 -- `check` marks a block the scan is to look at: one from the state file, or one
 -- a failed call left in doubt.
@@ -133,17 +135,23 @@ local function start_cases(...)
 end
 
 -- Wait for a call from `start_cases`. No event comes meanwhile, so if the call
--- is slow, look for other blocks to float.
+-- is slow, look for other blocks to float. Many short calls hold events up as
+-- well, so `spent` adds up what they took since `cases` was last left alone.
 local float_blocked
 local slow
+local spent, last_call = 0, 0
 local function finish(call, err)
   local r
+  local start = rex.time.monotonic()
+  if start - last_call >= PAUSE_SECS then spent = 0 end
   while call do
     r, err = call:wait(1)
     if r or err ~= "timeout" then break end
-    slow = true
     float_blocked()
   end
+  last_call = rex.time.monotonic()
+  spent = spent + last_call - start
+  slow = spent >= SLOW_SECS
   local why = r and r.timed_out and "timed out" or r and r.stderr or err
   return r, (tostring(why):gsub("%s+$", ""))
 end
@@ -190,8 +198,8 @@ local function open_case(f)
   save()
 end
 
--- Open the cases that are missing, the one that failed longest ago first, until
--- a call is slow.
+-- Open the cases that are missing, the one that waited longest first, until
+-- `cases` was slow.
 local function open_missing_cases()
   if NOTIFY ~= "cases" then return end
   local f
@@ -241,7 +249,7 @@ end
 
 -- Bring the cases in line with the blocks: first those that someone is to see.
 -- A handler does this last, as `cases` can be slow. No event is handled during
--- a call, so after a slow one `cases` is left alone for a while. Opening and
+-- a call, so after slow ones `cases` is left alone for a while. Opening and
 -- withdrawing take turns then.
 local first, second, paused = open_missing_cases, withdraw_owed, false
 function call_cases()
@@ -277,7 +285,7 @@ local function float(session_id, block_id, msg)
     return
   end
   floated[block_id] = f
-  f.session, f.label, f.msg = session_id, d.block.label or block_id, msg
+  f.session, f.label, f.msg, f.tried = session_id, d.block.label or block_id, msg, f.tried or due
   local a, _
   a, err = anchor(session_id)
   if a then
@@ -382,7 +390,7 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
     local f, msg = floated[ctx.block_id], ev.record.msg
     if f and not f.case and not f.check and (f.msg or "") ~= (msg or "") and is_on(ctx, msg) then
       -- The case that didn't open was for another prompt.
-      f.msg, f.case, f.tried = msg, nil, nil
+      f.msg, f.case, f.tried = msg, nil, due
     elseif not f and not waiting[ctx.block_id] and is_on(ctx, msg) then
       local err = float(ctx.session_id, ctx.block_id, msg)
       if err then look_again(err) end
