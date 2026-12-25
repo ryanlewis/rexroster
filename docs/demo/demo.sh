@@ -13,8 +13,10 @@
 
 set -eu
 
-: "${REX_SESSION:?run this from a Rex pane}"
 : "${REX_BLOCK:?run this from a Rex pane}"
+# Some Rex versions don't set REX_SESSION.
+REX_SESSION=${REX_SESSION:-$(rex whoami --json | sed -n 's/.*"session_id": *"\([^"]*\)".*/\1/p')}
+: "${REX_SESSION:?run this from a Rex pane}"
 
 rr=${REXROSTER:-rexroster}
 here=$(cd "$(dirname "$0")" && pwd)

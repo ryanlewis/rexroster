@@ -34,11 +34,11 @@ To start a worker, the lead runs this from its own pane:
 rexroster spawn "$REX_BLOCK" fix-login --task "fix the login redirect" --cwd ~/dev/app -- "$(command -v claude)" "…"
 ```
 
-This starts the worker as a detached block and opens the roster if it isn't open already. The roster closes itself once the last worker's block has closed; a detached block that isn't tagged as a worker may be one still starting, and holds it open for up to 30 s after the roster first saw it. It also starts the [watcher](#the-watcher), which brings a worker into view when it is waiting on a prompt.
+This starts the worker as a detached block and opens the roster if it isn't open already. The roster closes itself once the last worker's program has ended or its block has closed; a detached block that isn't tagged as a worker may be one still starting, and holds it open for up to 30 s after the roster first saw it. It also starts the [watcher](#the-watcher), which brings a worker into view when it is waiting on a prompt.
 
 ## Commands
 
-Every command except `watch`, `skill` and `lua` reads the session from `$REX_SESSION`, or, when that is not set (as in Rex 1.0.2), looks up the session that holds `$REX_BLOCK`. It stops with an error if neither is set.
+Every command except `tag`, `watch`, `skill` and `lua` reads the session from `$REX_SESSION`, or, when that is not set (as in Rex 1.0.2), looks up the session that holds `$REX_BLOCK`. It stops with an error if neither is set, and so does `tag`.
 
 | Command | What it does |
 | --- | --- |
@@ -46,7 +46,7 @@ Every command except `watch`, `skill` and `lua` reads the session from `$REX_SES
 | `rexroster open <lead-block-id> [--border …] [--view …] [--source …]…` | Opens the lead's roster in a floating layer at the top right of the lead's pane, without focus, unless one is already open: a block labelled `roster-<last 6 characters of the lead id>`. After a Rex server restart that block is a plain shell; `open` then relabels it `shell`, leaves it open and opens a new roster. Prints the new layer id, or nothing. Exits 0 in both cases. Passes `--border`, `--view` and `--source` on to the roster; a roster already open keeps the sources it started with, so close it first to change them. Then starts the watcher, if the config's `watch` is on and no watcher is running. |
 | `rexroster spawn <lead-block-id> <name> [--task <text>] [--cwd <dir>] -- <cmd> [args...]` | Starts a detached block labelled `<name>` that runs `rexroster tag <lead> [--task <text>] -- <cmd...>`, then does what `open` does. Prints `{"block_id":"…","roster_layer_id":"…"}`, where `roster_layer_id` is `null` if the roster was already open. Fails, and starts nothing, if `--cwd` is not a directory the worker can start in. |
 | `rexroster pin <lead-block-id> [<label>]` | Pins the session's name for the lead's run (see [The session name](#the-session-name)). With `<label>`, pins it and renames the session to it; without, pins the current name. Prints the pinned name. |
-| `rexroster events <lead-block-id> [--reports <dir>] [--source …]…` | Prints one line per change in the lead's workers that the lead must act on (ready, stopped, blocked, error, exited, closed), for an agent's background monitor. With `--reports`, a stop carries the first line of the newest `<dir>/<name>#*.md` written during that turn; `<dir>` must be an existing directory, or the command fails at startup. With sources, it covers their workers too. Exits 0 once the lead has no workers left in any source, 1 if the lead's own Rex event stream ends. |
+| `rexroster events <lead-block-id> [--reports <dir>] [--source …]…` | Prints one line per change in the lead's workers that the lead must act on (ready, stopped, blocked, error, exited, closed), for an agent's background monitor. With `--reports`, a stop carries the first line of the newest `<dir>/<name>#*.md` written during that turn; `<dir>` must be an existing directory, or the command fails at startup. With sources, it covers their workers too. Exits 0 once the lead has no workers left in any source, or after 30 seconds if it never had one, and 1 if the lead's own Rex event stream ends. |
 | `rexroster tag <lead-block-id> [--task <text>] -- <cmd> [args...]` | Marks the terminal as the lead's worker, then replaces itself with `<cmd>`. |
 | `rexroster watch [--source …]…` | Runs the watcher in the foreground. Exits at once, with status 0, if a watcher is already running for this user and Rex server. |
 | `rexroster skill` | Prints the guide for AI agents, from [`docs/agent.md`](docs/agent.md). |
@@ -95,7 +95,7 @@ A source is `<host>:<session-id>`. `<host>` is what `rex -S` takes: a host's lab
 What each command does with a source:
 
 - **The roster** lists its workers with the others, and adds a column naming each worker's source (`local` for the lead's own server). `Enter` on a worker in another source does nothing but say where it runs: it can't be moved into the lead's tab.
-- **`events`** merges every source into one stream. A worker in another source is named `<host>/<label>`, for example `bert/fix-login done`. If a source's event stream ends, `events` prints `rexroster events: bert: the rex event stream ended, reconnecting`, keeps that source's workers as they were, and tries again 5 seconds later, then every 5 seconds; `rexroster events: bert: reconnected` follows when it is back. A source that can't connect at startup gets a `can't connect, retrying` line. Only the end of the lead's own stream ends the command. It exits once no source has workers left. A source that was never reached counts as one that may still have workers, so a source that stays down keeps it running, as does the roster.
+- **`events`** merges every source into one stream. A worker in another source is named `<host>/<label>`, for example `bert/fix-login done`, or `local/<label>` if the source's host is empty. If a source's event stream ends, `events` prints `rexroster events: bert: the rex event stream ended, reconnecting`, keeps that source's workers as they were, and tries again 5 seconds later, then every 5 seconds; `rexroster events: bert: reconnected` follows when it is back. A source that can't connect at startup gets a `can't connect, retrying` line. Only the end of the lead's own stream ends the command. It exits once no source has workers left. A source that was never reached counts as one that may still have workers, so a source that stays down keeps it running, as does the roster.
 - **The watcher** can't float a worker from another server into a local tab. With `notify = "cases"` it follows each source with a host itself, and opens a case when a worker there (a block `rexroster tag` marked) turns `blocked` or is found blocked when it connects, withdrawing it when the worker moves on. With `notify = "none"` it ignores other sources. Its sources are those of the command that started it: `open`'s `--source` flags, or else the config file's. `spawn` passes none, and a watcher already running keeps the sources it started with.
 - **`pin`** is unchanged: it only pins the lead's own session.
 
@@ -123,14 +123,14 @@ Press `v` for the expanded view. Each worker then has a line with its label and 
 | `v` | Switch between the compact and expanded views (not saved) |
 | `o` | Open the options panel |
 | `l` | Focus the lead |
-| `r`, click `↺ reset` | Move the roster back to the lead's pane and follow it again, after you have dragged it |
+| `r`, click `↺ reset` or `↺` | Move the roster back to the lead's pane and follow it again, after you have dragged it |
 | `q`, `Ctrl-C` | Quit |
 
-A line of key hints shows at the bottom while the roster has focus. With a border, the hints sit on the bottom border instead. Where the full hints don't fit, a short form shows the keys alone: `⏎ v o l r q`.
+A line of key hints shows at the bottom while the roster has focus. With a border, the hints sit on the bottom border instead. Where the full hints don't fit, a short form shows the keys alone: `⏎ v o l r q`. When not every worker fits, the bottom line or border says how many are off screen and in which states: ` +4 more ◐1` means four, one of them blocked. Move to them with `j` and `k`.
 
 To hide a shown worker, press `Enter` on it or minimize its pane: the roster turns a minimized worker back into a hidden one. Closing a worker's pane ends the worker.
 
-The roster's layer sits at the top right of the lead's pane, and moves with it when the layout changes: a split forms, a pane closes or is resized. When the lead is zoomed, the roster sits at the top right of the window. When the lead floats, is in another window, or has another pane zoomed over it, the roster stays where it is. Once you drag the roster somewhere else, it stays there and shows `↺ reset` at its top right; click it or press `r` to send it back. Resizing it by its left or bottom edge, or its bottom left corner, keeps it following; moving its top or right edge counts as a drag.
+The roster's layer sits at the top right of the lead's pane, and moves with it when the layout changes: a split forms, a pane closes or is resized. When the lead is zoomed, the roster sits at the top right of the window. When the lead floats, is in another window, or has another pane zoomed over it, the roster stays where it is. Once you drag the roster somewhere else, it stays there and shows `↺ reset`, or `↺` alone when it is under 40 columns wide, at its top right; click it or press `r` to send it back. Resizing it by its left or bottom edge, or its bottom left corner, keeps it following; moving its top or right edge counts as a drag.
 
 The layer's height follows the lines the workers take, plus the hints line while focused, up to 60% of the window's height. The width follows the view: in the compact view, the widest worker row plus a column, and at least 20 columns. In the expanded view it is 50 columns, for the messages, and while the options panel is open it is at least 30. The roster grows and shrinks its pane at the left edge, so it stays in the corner. It never narrows a pane you have resized yourself, until you press `r` or it reopens. If the roster never gets a worker, it exits after 30 seconds. A block whose status Rex fails to give may be a worker, so it can hold any exit for up to a minute, or five if it couldn't be asked again.
 
@@ -146,8 +146,8 @@ rexroster has no key binding of its own. To move focus between a lead and its ro
 
 `rexroster lua` prints a Lua snippet ([`lua/palette.lua`](lua/palette.lua)) that adds two actions to Rex's command palette, on every connected Rex app, including iOS:
 
-- **Roster: Rename session…** asks for a new name, with the current one filled in, and renames the session through `rexroster pin`, so the roster keeps the new name while workers run. If the session has no live workers, it renames the session directly. If more than one lead in the session has workers, it changes every one's pin, since each lead's roster would put its own pin back.
-- **Roster: Show worker…** lists the session's workers, with each one's task and state, and floats the one you pick beside its lead, as `Enter` does in the roster. It works with the roster closed. A worker that is already shown is left where it is.
+- **Roster: Rename session…** asks for a new name, with the current one filled in, and renames the session through `rexroster pin`, so the roster keeps the new name while workers run. If no lead in the session has live workers or an open roster, it renames the session directly. If more than one lead has, it changes every one's pin, since each lead's roster would put its own pin back.
+- **Roster: Show worker…** lists the session's workers, with each one's task and state, and floats the one you pick beside its lead, as `Enter` does in the roster. It works with the roster closed. A worker that cleared its status records, as Claude Code does when its folder is trusted, is not listed. A worker that is already shown is left where it is.
 
 To install it, add a loader to Rex's `init.lua` and reload:
 
@@ -185,7 +185,7 @@ rex do roster_show_worker block=fix-login   # a block id or label
 - When a detached block's own status record turns `blocked` (for example a Claude Code permission prompt), the watcher moves it into its session's active window as a large floating pane.
 - When the record turns to any other state, or goes away, the watcher detaches the block again. A sub-task record going away (a Claude Code subagent finishing, say) changes nothing. Rex keeps a limited number of records for each block, and drops the oldest when there are more. A record lost that way still counts: the block stays in view until its record is set again, Rex says that its program ended, or it closes. If the program ends while no watcher runs, or leaves only idle or done records, the watcher doesn't learn of it, so hide the pane yourself then. If the block closed, there is nothing to do.
 - Blocks that are already in a window are left alone.
-- If the session has no window, or Rex can't move the block, the worker can't float yet. With `notify = "cases"` it gets its case all the same. With `notify = "none"` only a line in the watcher's log says so, so run `rexroster watch` in a terminal to see it. The worker floats once the session has a window.
+- If the session has no window, or Rex can't move the block, the worker can't float yet. With `notify = "cases"` it gets its case all the same. With `notify = "none"` only a line in the watcher's log says so. The worker floats once the session has a window.
 - When the watcher starts, it floats the detached blocks that are blocked already.
 
 It watches every session on the Rex server, including ones created later. Workers on other servers can't float; see [Remote sources](#remote-sources). The work is done by a Lua script built into the binary ([`lua/blocked-float.lua`](lua/blocked-float.lua)). The watcher replaces itself with `rex do -e <script> --all`, so in a process list it shows as `rex do`.
@@ -240,7 +240,7 @@ A missing file or key means the default, and unknown keys are ignored. If the fi
 Press `o` to open the options panel in the roster:
 
 - `j`/`k` or the arrow keys move between options.
-- `Enter`, `Space`, `←` or `→` change the value, as does clicking an option. Changes apply straight away.
+- `Enter`, `Space`, `←` or `→` change the value, as does clicking an option. `border` and `view` apply straight away. `watch` and `notify` apply once saved: `watch` at the next `open` or `spawn`, `notify` when the next watcher starts.
 - `Esc` or `o` closes the panel and saves the options you changed to the config file. Other keys and comments in the file are kept.
 
 The roster writes this file itself, so don't manage it with a dotfiles tool that would overwrite it.
@@ -256,7 +256,7 @@ cargo deny check
 
 `rust-toolchain.toml` pins the Rust version for development and CI. CI also runs the tests on the minimum version, Rust 1.89.
 
-The tests replay `rex events --json` output recorded in `testdata/` and never call `rex`.
+The tests replay `rex events --json` output recorded in `testdata/` and use a fake `rex`. The ignored ones, which `cargo test -- --ignored` runs, call the real `rex do` on the server that `REX_SERVER` names.
 
 ## Licence
 
