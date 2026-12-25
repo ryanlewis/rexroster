@@ -494,6 +494,26 @@ mod tests {
     }
 
     #[test]
+    fn asks_for_the_program_only_of_a_block_without_both_records() {
+        for (ids, asked) in [
+            (vec!["", "meta"], false),
+            (vec![""], true),
+            (vec!["meta"], true),
+            (vec![], true),
+        ] {
+            let rex = Fake::default();
+            let records: Vec<_> = ids
+                .iter()
+                .map(|id| json!({"id": id, "state": "idle"}))
+                .collect();
+            rex.on("block:a program_status", json!({"records": records}));
+            Answers::fetch(&rex, "s", 1, vec![Some("block:a".into())]);
+            let process = rex.methods().contains(&"block:a process".to_owned());
+            assert_eq!(process, asked, "{ids:?}");
+        }
+    }
+
+    #[test]
     fn a_worker_whose_program_ended_unseen_goes_once_it_is_read_again() {
         let rex = Fake::default();
         worker(&rex, "done");
