@@ -280,8 +280,9 @@ impl Tracker {
                 if was.as_deref() == Some("starting") && !goes_on {
                     w.turn = w.next_turn(row, now);
                 }
+                let stop = was.as_deref().is_some_and(stopped);
                 if stopped(&row.state) {
-                    if !was.as_deref().is_some_and(stopped) {
+                    if !stop {
                         // A fresh start already knows nothing to report.
                         w.since = now;
                         w.printed = fresh;
@@ -292,16 +293,15 @@ impl Tracker {
                     }
                 } else {
                     let held = was.is_some() && w.held();
-                    let stop = was.as_deref().is_some_and(stopped);
                     match row.state.as_str() {
                         // Back to work within the settle: the same turn.
                         "working" | "blocked" | "error" if held => {}
-                        _ if stop && !held => w.turn = w.next_turn(row, now),
+                        // The program ended: its stop stands.
+                        _ if held => out.push(stop_line(&w, reports)),
+                        _ if stop => w.turn = w.next_turn(row, now),
                         "working" if was.as_deref() == Some("error") => {
                             w.turn = w.next_turn(row, now)
                         }
-                        // The program ended: its stop stands.
-                        _ if held => out.push(stop_line(&w, reports)),
                         _ => {}
                     }
                     w.printed = true;

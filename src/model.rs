@@ -1938,7 +1938,7 @@ mod tests {
             "block:a program_status",
             json!({"records": [
                 {"state": "working", "app": "claude-code", "msg": "Reading", "updated_at": "1970-01-01T00:00:10Z"},
-                {"id": "meta", "state": "idle", "app": "rexlead", "msg": format!("{{\"lead\":\"{LEAD}\",\"task\":\"t\"}}")},
+                {"id": "meta", "state": "idle", "app": "rexlead", "msg": format!("{{\"lead\":\"{LEAD}\",\"task\":\"t\"}}"), "updated_at": "1970-01-01T00:00:05Z"},
             ]}),
         );
         let mut m = Model::new(LEAD.into(), None, 0);
@@ -1963,7 +1963,7 @@ mod tests {
                     cwd: None,
                     app: Some("claude-code".into()),
                     pid: None,
-                    at: None,
+                    at: Some(5),
                 },
                 exited: None,
             }]
