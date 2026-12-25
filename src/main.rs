@@ -43,6 +43,8 @@ fn run(cli: Cli) -> Result<()> {
     let flags = cli
         .subcommand_display()
         .and_then(|display| Ok((display, cli.subcommand_sources()?)));
+    // For the commands that keep running.
+    let follower = rex::Cli::new().no_autostart();
     match cli.command {
         // These print and need no Rex session, nor the display flags.
         Some(Command::Skill) => {
@@ -56,11 +58,11 @@ fn run(cli: Cli) -> Result<()> {
         // The watcher hears every session, so it needs no REX_SESSION.
         Some(Command::Watch { .. }) => run_watch(&flags?.1),
         None => {
-            let (display, flagged, session) = in_session(flags)?;
+            let (display, flagged, session) = in_session(flags, &follower)?;
             run_roster(cli.lead, cli.pin_file, session, display, &flagged)
         }
         Some(Command::Open { lead, .. }) => {
-            let (display, flagged, session) = in_session(flags)?;
+            let (display, flagged, session) = in_session(flags, &rex::Cli::new())?;
             run_open(&session, &lead, display, flagged)
         }
         Some(Command::Spawn {
@@ -70,7 +72,7 @@ fn run(cli: Cli) -> Result<()> {
             cwd,
             cmd,
         }) => {
-            let (_, _, session) = in_session(flags)?;
+            let (_, _, session) = in_session(flags, &rex::Cli::new())?;
             let spec = launch::Spawn {
                 lead: &lead,
                 name: &name,
@@ -81,7 +83,7 @@ fn run(cli: Cli) -> Result<()> {
             run_spawn(&session, &spec)
         }
         Some(Command::Events { lead, reports, .. }) => {
-            let (_, flagged, session) = in_session(flags)?;
+            let (_, flagged, session) = in_session(flags, &follower)?;
             run_events(&session, lead, reports, &flagged)
         }
         Some(Command::Tag { lead, task, cmd }) => {
@@ -91,7 +93,7 @@ fn run(cli: Cli) -> Result<()> {
             tag::run(&lead, task.as_deref(), &cmd)
         }
         Some(Command::Pin { lead, label }) => {
-            let (_, _, session) = in_session(flags)?;
+            let (_, _, session) = in_session(flags, &rex::Cli::new())?;
             run_pin(&session, &lead, label.as_deref())
         }
     }
@@ -114,19 +116,18 @@ fn rex_env() -> Result<RexEnv> {
 }
 
 /// A session command's checked flags, and the Rex session it runs in: from
-/// `$REX_SESSION`, or else the session holding `$REX_BLOCK`. A bad flag is
-/// reported before a missing session.
-fn in_session(flags: Result<(Display, Vec<Source>)>) -> Result<(Display, Vec<Source>, String)> {
+/// `$REX_SESSION`, or else the session holding `$REX_BLOCK`, asked with `cli`.
+/// A bad flag is reported before a missing session.
+fn in_session(
+    flags: Result<(Display, Vec<Source>)>,
+    cli: &rex::Cli,
+) -> Result<(Display, Vec<Source>, String)> {
     let (display, flagged) = flags?;
     let session = match rex_env()? {
         RexEnv::Session(session) => session,
-        RexEnv::Block(block) => {
-            rex::session_of_block(&rex::Cli::new(), &block).with_context(|| {
-                format!(
-                    "REX_SESSION is not set, and the session of REX_BLOCK {block} can't be found"
-                )
-            })?
-        }
+        RexEnv::Block(block) => rex::session_of_block(cli, &block).with_context(|| {
+            format!("REX_SESSION is not set, and the session of REX_BLOCK {block} can't be found")
+        })?,
     };
     Ok((display, flagged, session))
 }
@@ -158,6 +159,8 @@ fn run_watch(flagged: &[Source]) -> Result<()> {
         .filter(|s| s.host.is_some())
         .collect();
     watch::run(
+        // It may start a Rex server, for whoever runs the watcher by hand or
+        // from a supervisor. One that `open` or `spawn` starts may not.
         rex::Cli::new().command(),
         opts.notify,
         &remote,

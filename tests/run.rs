@@ -20,7 +20,8 @@ const SESSION: &str = "session:test";
 /// A fake `rex`. It logs each call to `$FAKE_REX/log`, one line per call:
 /// `api <server> <method> <params>` for `rex api call` (`describe.<method>`
 /// for `rex api describe`, and either's `--timeout` goes in `timeouts`), otherwise
-/// `<subcommand> <server> <last arg> REX_SESSION=<value or unset>`. The nth
+/// `<subcommand> <server> <last arg> REX_SESSION=<value or unset>`. Each
+/// call's `REX_AUTOSTART` goes in `autostart`. The nth
 /// call of a method (or subcommand), from 0, prints `<key>.<n>.json` or fails
 /// with `<key>.<n>.fail` as stderr, falling back to `<key>.json` and
 /// `<key>.fail`, or runs `<key>.sh`; otherwise it exits with `<key>.exit`,
@@ -39,6 +40,7 @@ else
   eval "last=\${$#}"
   printf '%s %s %s REX_SESSION=%s\n' "$1" "$server" "$last" "${REX_SESSION-unset}" >> "$dir/log"
 fi
+echo "$key ${REX_AUTOSTART-unset}" >> "$dir/autostart"
 n=$(cat "$dir/$key.n" 2>/dev/null || echo 0)
 echo $((n + 1)) > "$dir/$key.n"
 for f in "$dir/$key.$n" "$dir/$key"; do
@@ -410,6 +412,63 @@ fn roster_takes_the_lead_from_the_environment_and_starts_rex_events_first() {
         );
         assert_eq!(out.stdout, "");
     }
+}
+
+/// What each call to `rex` was told about starting a server, once each.
+fn autostart(rig: &Rig) -> Vec<String> {
+    let log = std::fs::read_to_string(rig.root.join("fake/autostart")).unwrap();
+    let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
+    lines.sort();
+    lines.dedup();
+    lines
+}
+
+#[test]
+fn only_what_a_person_runs_may_start_a_rex_server() {
+    let all = |calls: &[&str], told: &str| -> Vec<String> {
+        calls.iter().map(|call| format!("{call} {told}")).collect()
+    };
+    let without_session = |rig: &Rig, args: &[&str]| {
+        rig.reply(
+            "target.resolve",
+            &json!({"results": [{"status": "resolved", "target": {"session_id": SESSION}}]}),
+        );
+        run(rig
+            .cmd(args)
+            .env_remove("REX_SESSION")
+            .env("REX_BLOCK", "block:r"))
+    };
+    // The roster's calls as it starts, fails and leaves.
+    let rig = Rig::new("autostart-roster");
+    std::fs::write(rig.root.join("fake/session.list_blocks.fail"), "gone").unwrap();
+    let out = without_session(&rig, &["--lead", LEAD]);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    let calls = [
+        "events",
+        "session.list_blocks",
+        "session.set_block_label",
+        "target.resolve",
+    ];
+    assert_eq!(autostart(&rig), all(&calls, "false"));
+
+    let rig = Rig::new("autostart-events");
+    rig.reply("session.list_blocks", &json!({ "blocks": [] }));
+    without_session(&rig, &["events", LEAD, "--source", "bert:session:1"]);
+    let calls = ["events", "session.list_blocks", "target.resolve"];
+    assert_eq!(autostart(&rig), all(&calls, "false"));
+
+    let rig = Rig::new("autostart-open");
+    rig.config("");
+    rig.roster_open();
+    without_session(&rig, &["open", LEAD]);
+    rig.wait_for_the_watcher();
+    let mut want = all(&["block", "session.list_blocks", "target.resolve"], "unset");
+    want.insert(1, "do false".into());
+    assert_eq!(autostart(&rig), want);
+
+    let rig = Rig::new("autostart-watch");
+    rig.run(&["watch"]);
+    assert_eq!(autostart(&rig), ["do unset"]);
 }
 
 // --- watch -----------------------------------------------------------------

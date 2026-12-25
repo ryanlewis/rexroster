@@ -94,11 +94,17 @@ pub trait Rex {
     }
 }
 
+/// What keeps `rex` from starting a server when none runs. Not the flag, as a
+/// `rex` that doesn't know that one would fail.
+pub const NO_AUTOSTART: (&str, &str) = ("REX_AUTOSTART", "false");
+
 /// The real `rex` CLI, on the default Rex server or, with a server, on that
 /// one: every command then starts `rex -S <server>`.
 pub struct Cli {
     bin: PathBuf,
     server: Option<String>,
+    /// Whether a command may start a Rex server when none runs.
+    autostart: bool,
 }
 
 impl Cli {
@@ -108,13 +114,21 @@ impl Cli {
             .map(|dir| PathBuf::from(dir).join("rex"))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("rex"));
-        Self { bin, server: None }
+        Self {
+            bin,
+            server: None,
+            autostart: true,
+        }
     }
 
     /// A CLI that runs `bin` in place of `rex`, for tests.
     #[cfg(test)]
     pub fn with_bin(bin: PathBuf) -> Self {
-        Self { bin, server: None }
+        Self {
+            bin,
+            server: None,
+            autostart: true,
+        }
     }
 
     /// The same CLI on `server`, a host's label or a server address; `None`
@@ -123,8 +137,22 @@ impl Cli {
         Self { server, ..self }
     }
 
+    /// The same CLI for a process that keeps running. It must not bring back a
+    /// server that someone stopped, so its commands fail when none runs. That
+    /// goes for this machine: `rex` may still start one on a host it reaches
+    /// over ssh, where that host's own `$REX_AUTOSTART` seems to decide.
+    pub fn no_autostart(self) -> Self {
+        Self {
+            autostart: false,
+            ..self
+        }
+    }
+
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.bin);
+        if !self.autostart {
+            cmd.env(NO_AUTOSTART.0, NO_AUTOSTART.1);
+        }
         if let Some(server) = &self.server {
             cmd.args(["-S", server, "--timeout", REMOTE_TIMEOUT]);
         }
