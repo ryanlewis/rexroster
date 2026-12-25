@@ -131,8 +131,7 @@ fn listing(rex: &dyn Rex, session: &str, lead: &str, exe: &Path) -> Result<Listi
 }
 
 /// Whether any of `blocks` is the lead's worker, by its meta record, or is a
-/// terminal that can't be read. Other kinds of block, such as a port forward,
-/// have no records to read and are never workers.
+/// terminal that can't be read.
 fn may_have_workers(rex: &dyn Rex, session: &str, lead: &str, blocks: &[BlockInfo]) -> bool {
     let is_ours = |status: &Value| {
         let records = status["records"].as_array().into_iter().flatten();
@@ -141,9 +140,8 @@ fn may_have_workers(rex: &dyn Rex, session: &str, lead: &str, blocks: &[BlockInf
             .filter_map(|r| serde_json::from_str::<Value>(r["msg"].as_str()?).ok())
             .any(|meta| meta["lead"] == lead)
     };
-    let terminal = |b: &BlockInfo| b.flavor.as_deref().is_none_or(|f| f == SHELL_FLAVOR);
     let others = blocks.iter().filter(|b| b.id != lead);
-    others.filter(|b| terminal(b)).any(|b| {
+    others.filter(|b| b.is_terminal()).any(|b| {
         rex.block_call(session, &b.id, "program_status")
             .map_or(true, |status| is_ours(&status))
     })

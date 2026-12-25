@@ -1479,6 +1479,28 @@ mod tests {
         }
 
         #[test]
+        fn a_block_that_is_no_terminal_is_never_asked_and_holds_nothing_up() {
+            let rex = server("block:a", "fix");
+            let block =
+                |id: &str, flavor: &str| json!({"block_id": id, "label": "x", "flavor": flavor});
+            let forward = block("block:p", "com.superlogical.port_forward");
+            rex.on(
+                "session.list_blocks",
+                json!({"blocks": [block("block:a", rex::SHELL_FLAVOR), forward]}),
+            );
+            rex.fail("block:p program_status");
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert_eq!(f.tracker.seen.len(), 1);
+            let created = labelled("block_created", "block:p", "x");
+            f.message((0, 1, created), 110).unwrap();
+            f.message((0, 1, labelled("block_closed", "block:a", "fix")), 111)
+                .unwrap();
+            assert!(f.done(111));
+            assert!(rex.params("block:p program_status").is_empty());
+        }
+
+        #[test]
         fn a_failed_listing_is_tried_again_without_an_event() {
             let rex = Fake::default();
             rex.on("session.list_blocks", json!({"blocks": []}));

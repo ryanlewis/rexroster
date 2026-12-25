@@ -184,6 +184,14 @@ pub struct BlockInfo {
     pub flavor: Option<String>,
 }
 
+impl BlockInfo {
+    /// Whether it may be a terminal. Other kinds of block, such as a port
+    /// forward, have no records to read and are never workers.
+    pub fn is_terminal(&self) -> bool {
+        self.flavor.as_deref().is_none_or(|f| f == SHELL_FLAVOR)
+    }
+}
+
 /// The session holding `block`, as `target.resolve` finds it. The error is
 /// Rex's reason when the block is not found.
 pub fn session_of_block(rex: &dyn Rex, block: &str) -> Result<String> {
