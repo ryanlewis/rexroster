@@ -16,6 +16,8 @@ local die_in
 -- session id -> true while it has no window; what happens while a slow `cases`
 -- runs, one entry for each second.
 local no_window, meanwhile = {}, {}
+-- Whether each call to `cases` takes over a second.
+local slow_cases = false
 
 local function note(s) log[#log + 1] = s end
 local function reply(call, v)
@@ -96,8 +98,9 @@ rex = {
     if opts.detach then note("detached") end
     local result = run_cases(argv)
     running = running + 1
+    local waits = slow_cases
     return { wait = function(_, seconds)
-      local happens = table.remove(meanwhile, 1)
+      local happens = table.remove(meanwhile, 1) or waits and function() waits = false end
       if happens then
         if not seconds then note("nothing else can float now") end
         happens()
@@ -222,7 +225,7 @@ end
 local function fresh()
   kill()
   blocks, broken, run, cases, log = {}, {}, "run-1", 0, {}
-  open_cases, die_in, no_window, meanwhile = {}, nil, {}, {}
+  open_cases, die_in, no_window, meanwhile, slow_cases = {}, nil, {}, {}, false
   os.remove(STATE)
 end
 

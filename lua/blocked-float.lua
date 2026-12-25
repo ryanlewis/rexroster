@@ -28,6 +28,8 @@ local TERMINAL = "com.superlogical.terminal"
 local RESCAN_SECS = 30
 -- How often a case is tried to be withdrawn, like WITHDRAW_TRIES there.
 local WITHDRAW_TRIES = 20
+-- How long to leave `cases` alone after a slow call, so that events come through.
+local PAUSE_SECS = 2
 
 -- The state file, which `rexroster watch` names. Without it nothing is kept.
 local STATE = os.getenv("REXROSTER_WATCH_STATE")
@@ -39,7 +41,7 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 
 -- block_id -> { session = id, case = id, label = text, msg = text, asking = bool,
 --               moving = bool, ending = bool, unseen = bool, by_hand = bool,
---               check = bool, failed = bool, early = bool, told = bool }
+--               check = bool, tried = n, told = bool }
 -- `case` is nil until `cases` opened one, and false if it may have.
 -- `msg` is the prompt it was floated for, which tells it from a later one.
 -- `asking` is set from before `cases` is asked until it gives an id.
@@ -47,8 +49,7 @@ local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 -- `ending` is set once the block moved on, until it is out of view.
 -- `unseen` marks a block that couldn't be floated yet.
 -- `by_hand` marks one that was placed by hand meanwhile. It isn't ours to hide.
--- `failed` is set when `cases open` failed, until the scan tries it again.
--- `early` marks one floated from the listing: events from before may still come.
+-- `tried` is the number of the last `cases open` that failed.
 -- `told` is set once the log says that the session has no window.
 -- `check` marks a block the scan is to look at: one from the state file, or one
 -- a failed call left in doubt.
@@ -58,7 +59,8 @@ local floated = {}
 -- the server. No event moves them before that.
 local waiting = {}
 
--- The cases to withdraw, until `cases` did: { id = id, tries = n, failed = bool }.
+-- The cases to withdraw, until `cases` did: { id = id, tries = n, tried = n }.
+-- `tried` is the number of the last call that failed, and `tries` counts them.
 local owed = {}
 
 -- A failed call says nothing about its block, so nothing is done on the
@@ -133,16 +135,34 @@ end
 -- Wait for a call from `start_cases`. No event comes meanwhile, so if the call
 -- is slow, look for other blocks to float.
 local float_blocked
+local slow
 local function finish(call, err)
   local r
   while call do
     r, err = call:wait(1)
     if r or err ~= "timeout" then break end
+    slow = true
     float_blocked()
   end
   local why = r and r.timed_out and "timed out" or r and r.stderr or err
   return r, (tostring(why):gsub("%s+$", ""))
 end
+
+-- The calls to `cases` that failed are numbered. Those up to `due` can be made
+-- again.
+local failures, due, retrying = 0, 0, false
+local call_cases
+local function try_again(o)
+  failures = failures + 1
+  o.tried = failures
+  if retrying then return end
+  retrying = true
+  rex.after(RESCAN_SECS, function()
+    due, retrying = failures, false
+    call_cases()
+  end)
+end
+local function is_due(o) return (o.tried or 0) <= due end
 
 local function open_case(f)
   f.asking = true
@@ -163,26 +183,25 @@ local function open_case(f)
     f.case = false
     rex.log("warn", "cases open gave no id, so a case may be open for " .. f.label .. ": " .. why)
   else
-    f.failed, f.asking = true, nil
-    look_again("cases open failed: " .. why)
+    f.asking = nil
+    rex.log("warn", "cases open failed for " .. f.label .. ", trying again within 30 s: " .. why)
+    try_again(f)
   end
   save()
 end
 
--- Open the cases that are missing. More blocks may float during a call.
+-- Open the cases that are missing, the one that failed longest ago first, until
+-- a call is slow.
 local function open_missing_cases()
   if NOTIFY ~= "cases" then return end
   local f
   repeat
     f = nil
     for _, g in pairs(floated) do
-      if g.case == nil and not g.failed and not g.check then
-        f = g
-        break
-      end
+      if g.case == nil and not g.check and is_due(g) and (not f or (g.tried or 0) < (f.tried or 0)) then f = g end
     end
     if f then open_case(f) end
-  until not f
+  until slow or not f
 end
 
 -- Take the case off a block, to be withdrawn. Save after this.
@@ -191,14 +210,10 @@ local function owe(f)
   f.case = nil
 end
 
--- Bring the cases in line with the blocks: first those that someone is to
--- see. A handler does this last, as `cases` can be slow. One that failed waits
--- for the scan.
-local function call_cases()
-  open_missing_cases()
+local function withdraw_owed()
   local calls, left = {}, {}
   for _, o in ipairs(owed) do
-    if not o.failed then
+    if is_due(o) then
       calls[o] = { start_cases("withdraw", o.id, "--reason", "No longer blocked") }
     end
   end
@@ -207,19 +222,43 @@ local function call_cases()
       local r, why = finish(unpack(calls[o], 1, 2))
       -- With 3, `cases` says that this case can't be withdrawn any more.
       if not r or not (r.ok or r.code == 3) then
-        o.tries, o.failed = o.tries + 1, true
+        o.tries = o.tries + 1
         if o.tries < WITHDRAW_TRIES then
-          look_again("cases withdraw failed: " .. why)
+          left[#left + 1] = o
+          rex.log("warn", "cases withdraw failed for " .. o.id .. ", trying again within 30 s: " .. why)
+          try_again(o)
         else
           rex.log("warn", "case " .. o.id .. " may still be open; cases withdraw keeps failing: " .. why)
         end
       end
+    else
+      left[#left + 1] = o
     end
-    if o.failed and o.tries < WITHDRAW_TRIES then left[#left + 1] = o end
   end
   owed = left
   if next(calls) then save() end
-  open_missing_cases()
+end
+
+-- Bring the cases in line with the blocks: first those that someone is to see.
+-- A handler does this last, as `cases` can be slow. No event is handled during
+-- a call, so after a slow one `cases` is left alone for a while. Opening and
+-- withdrawing take turns then.
+local first, second, paused = open_missing_cases, withdraw_owed, false
+function call_cases()
+  if paused then return end
+  slow = false
+  first()
+  if slow then
+    first, second = second, first
+  else
+    second()
+  end
+  if not slow then return end
+  paused = true
+  rex.after(PAUSE_SECS, function()
+    paused = false
+    call_cases()
+  end)
 end
 
 -- Float a detached block that is blocked on `msg`. One that can't be floated
@@ -312,19 +351,21 @@ local function root_record(session_id, block_id)
   return {}
 end
 
--- An event says that the block moved on. It can be older than the float: then
--- Rex still has the prompt that it floated for.
+-- Whether a block is blocked on `msg` now. An event can't say so, as it may have
+-- waited behind a slow `cases`. Returns nil if Rex can't say, and leaves the
+-- block to the scan.
+local function is_on(ctx, msg)
+  local root, err = root_record(ctx.session_id, ctx.block_id)
+  if root then return root.state == "blocked" and (root.msg or "") == (msg or "") end
+  local f = floated[ctx.block_id]
+  if f then f.check = true end
+  look_again(err)
+end
+
+-- An event says that the block moved on.
 local function moved_on(ctx)
   local f = floated[ctx.block_id]
-  if f and f.early then
-    local root, err = root_record(ctx.session_id, ctx.block_id)
-    if not root then
-      f.check = true
-      return look_again(err)
-    end
-    if root.state == "blocked" and (root.msg or "") == (f.msg or "") then return end
-  end
-  sink(ctx.session_id, ctx.block_id)
+  if f and is_on(ctx, f.msg) == false then sink(ctx.session_id, ctx.block_id) end
 end
 
 rex.on("terminal.program_status_changed", function(ctx, ev)
@@ -339,10 +380,10 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
   local state = type(ev.record) == "table" and ev.record.state
   if state == "blocked" then
     local f, msg = floated[ctx.block_id], ev.record.msg
-    if f and not f.case and not f.check and (f.msg or "") ~= (msg or "") then
+    if f and not f.case and not f.check and (f.msg or "") ~= (msg or "") and is_on(ctx, msg) then
       -- The case that didn't open was for another prompt.
-      f.msg, f.case, f.failed = msg, nil, nil
-    elseif not f and not waiting[ctx.block_id] then
+      f.msg, f.case, f.tried = msg, nil, nil
+    elseif not f and not waiting[ctx.block_id] and is_on(ctx, msg) then
       local err = float(ctx.session_id, ctx.block_id, msg)
       if err then look_again(err) end
     end
@@ -486,29 +527,23 @@ function float_blocked()
       if b.placement == "detached" and b.creator_name == TERMINAL
         and not floated[b.block_id] and not waiting[b.block_id] then
         local root, err = root_record(s.session_id, b.block_id)
-        if root and root.state == "blocked" then
-          err = float(s.session_id, b.block_id, root.msg)
-          if floated[b.block_id] then floated[b.block_id].early = true end
-        end
+        if root and root.state == "blocked" then err = float(s.session_id, b.block_id, root.msg) end
         if err then look_again(err) end
       end
     end
   end
 end
 
--- Float what is blocked, check each block the last watcher floated or a failed
--- call left in doubt, and call `cases` again where that failed. `cases` can be
--- slow, so it comes after the floats.
+-- Float what is blocked, and check each block the last watcher floated or a
+-- failed call left in doubt. `cases` can be slow, so it comes after the floats.
 function scan()
   local err = take_over()
   if err then look_again(err) end
   float_blocked()
   local check = {}
   for id, f in pairs(floated) do
-    f.failed = nil
     if f.check or f.unseen then check[id] = f end
   end
-  for _, o in ipairs(owed) do o.failed = nil end
   for id, f in pairs(check) do
     local now, err = find(id)
     local root
