@@ -33,6 +33,7 @@ use crate::pin::{self, Decision};
 use crate::rex::{self, Rex};
 use crate::size;
 use crate::source::{self, Source};
+use crate::watch;
 
 /// Where a shown worker floats: centred, most of the tab.
 pub(crate) const SHOWN_BOUNDS: [f64; 4] = [0.1, 0.08, 0.8, 0.84];
@@ -155,6 +156,11 @@ struct App<'a> {
     /// A revert that failed, or giving up on reverts. Like `config_error`, it
     /// goes on the next key press only.
     pin_error: Option<String>,
+    /// Why `open` or `spawn` couldn't start the watcher. Like `config_error`,
+    /// it goes on the next key press only.
+    watch_error: Option<String>,
+    /// Their notes up to then are old news.
+    watch_seen: SystemTime,
     fit: Fit,
     row_scale: size::RowScale,
     /// The `session.view` this pass fetched, so a fit in the same pass
@@ -300,7 +306,7 @@ struct Fit {
 }
 
 pub fn run(lead: String, session: String, settings: Settings) -> Result<()> {
-    let cli = rex::Cli::new();
+    let cli = rex::Cli::new().no_autostart();
     let events = |session: &str, tx| -> Result<Undo> {
         let mut child = events::spawn(&cli, session, tx, Msg::Rex)?;
         Ok(Box::new(move || {
@@ -418,6 +424,9 @@ impl<'a> App<'a> {
             listing_error: None,
             config_error: settings.error,
             pin_error: None,
+            watch_error: None,
+            // `open` starts the watcher while the roster it opened starts.
+            watch_seen: SystemTime::now() - Duration::from_secs(2),
             fit: Fit::default(),
             row_scale: size::RowScale::default(),
             view: None,
@@ -575,6 +584,7 @@ impl App<'_> {
             self.sync(needs);
             self.reconnect(now());
             self.retry(now());
+            self.check_watcher();
         }
     }
 
@@ -665,6 +675,18 @@ impl App<'_> {
                 self.probing[i] = true;
                 (self.probe)(i, &feed.source);
             }
+        }
+    }
+
+    /// Say once that a watcher couldn't be started, until one is.
+    fn check_watcher(&mut self) {
+        match watch::noted(&self.pin) {
+            None => self.watch_error = None,
+            Some((at, note)) if at > self.watch_seen && !note.is_empty() => {
+                self.watch_seen = at;
+                self.watch_error = Some(note);
+            }
+            Some(_) => {}
         }
     }
 
@@ -888,6 +910,7 @@ impl App<'_> {
             .as_deref()
             .or(self.config_error.as_deref())
             .or(self.pin_error.as_deref())
+            .or(self.watch_error.as_deref())
             .or_else(|| {
                 self.remote_errors
                     .iter()
@@ -1230,6 +1253,7 @@ impl App<'_> {
         self.error = None;
         self.config_error = None;
         self.pin_error = None;
+        self.watch_error = None;
         if k.modifiers.contains(KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c' | 'C'))
         {
             return true;
@@ -1971,6 +1995,9 @@ mod tests {
             state: state.into(),
             age: Some(75),
             changed: None,
+            at: None,
+            late: false,
+            prompts: Vec::new(),
             msg: "Running tests".into(),
             task: None,
             host: None,
@@ -2092,6 +2119,8 @@ mod tests {
             listing_error: None,
             config_error: None,
             pin_error: None,
+            watch_error: None,
+            watch_seen: UNIX_EPOCH,
             fit: Fit::default(),
             row_scale: size::RowScale::default(),
             view: None,
@@ -2559,6 +2588,9 @@ mod tests {
             state: state.into(),
             age,
             changed: None,
+            at: None,
+            late: false,
+            prompts: Vec::new(),
             msg: msg.into(),
             task: None,
             host: None,
@@ -4352,6 +4384,49 @@ mod tests {
         assert!(render_at(&mut a, &rows, 40, 2).contains("bad config"));
         a.on_terminal_event(&press('j'), &rows);
         assert_eq!(a.shown_error(), None);
+    }
+
+    #[test]
+    fn says_once_that_a_watcher_could_not_be_started() {
+        let dir = crate::lock::temp_dir("tui-watcher");
+        let rex = Fake::default();
+        let mut a = starting(&rex, &dir);
+        let failed = || Err(anyhow::anyhow!("couldn't start the watcher"));
+        watch::note(&a.pin, &failed());
+        let (tx, rx) = mpsc::channel();
+        tx.send(Msg::Term(TermEvent::FocusGained)).unwrap();
+        send_later(&tx, Duration::from_millis(300), Msg::Rex(None));
+        let mut t = Terminal::new(TestBackend::new(60, 4)).unwrap();
+        a.run(&mut t, &rx).unwrap_err();
+        assert!(screen(&t).contains("couldn't start the watcher"));
+        a.on_terminal_event(&press('j'), &[]);
+        a.check_watcher();
+        assert_eq!(a.shown_error(), None);
+
+        // The line goes when a watcher starts.
+        a.watch_seen = UNIX_EPOCH;
+        a.check_watcher();
+        assert!(a.shown_error().is_some());
+        watch::note(&a.pin, &Ok(true));
+        a.check_watcher();
+        assert_eq!(a.shown_error(), None);
+    }
+
+    #[test]
+    fn a_new_roster_shows_the_note_of_the_open_that_started_it_and_no_older_one() {
+        let rex = Fake::default();
+        for (age, shown) in [(1, Some("no")), (30, None)] {
+            let s = settings();
+            watch::note(&s.pin, &Err(anyhow::anyhow!("no")));
+            let left = SystemTime::now() - Duration::from_secs(age);
+            let note = s.pin.with_extension("watcher");
+            let note = std::fs::File::options().write(true).open(note).unwrap();
+            note.set_modified(left).unwrap();
+            let (tx, _rx) = mpsc::channel();
+            let mut a = App::new(&rex, &[], tx, "l".into(), "s".into(), None, s);
+            a.check_watcher();
+            assert_eq!(a.shown_error(), shown, "{age} s old");
+        }
     }
 
     #[test]

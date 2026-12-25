@@ -9,6 +9,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
@@ -70,6 +71,18 @@ impl Lock {
         }
     }
 
+    /// Take the lock, waiting up to `time` for it; `None` if it is still held.
+    pub fn acquire_within(path: &Path, time: Duration) -> Result<Option<Lock>> {
+        let deadline = Instant::now() + time;
+        loop {
+            let lock = Lock::try_acquire(path)?;
+            if lock.is_some() || Instant::now() >= deadline {
+                return Ok(lock);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Take the lock, waiting for it if another process holds it.
     pub fn acquire(path: &Path) -> Result<Lock> {
         let file = open(path)?;
@@ -93,6 +106,14 @@ impl Lock {
             return Err(std::io::Error::last_os_error()).context("keeping the lock across exec");
         }
         Ok(())
+    }
+}
+
+/// Unlocks the file and doesn't only close it: a child that another thread is
+/// starting has the file open too until it execs, and would keep the lock.
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -163,20 +184,10 @@ pub fn temp_dir(name: &str) -> TempDir {
     TempDir(dir)
 }
 
-/// Whether the lock at `path` can be taken within half a second. A process
-/// another test forks while a lock's fd is open shares the lock until it
-/// execs, so a lock just released may still be held for a moment. Fork to
-/// exec takes microseconds, so the deadline is short: a lock released late
-/// should still fail.
+/// Whether the lock at `path` can be taken.
 #[cfg(test)]
 pub fn freed(path: &Path) -> bool {
-    (0..50).any(|_| {
-        let free = Lock::try_acquire(path).unwrap().is_some();
-        if !free {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        free
-    })
+    Lock::try_acquire(path).unwrap().is_some()
 }
 
 #[cfg(test)]
@@ -192,6 +203,23 @@ mod tests {
         assert!(Lock::try_acquire(&path).unwrap().is_none());
         drop(first);
         assert!(freed(&path));
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_child_has_its_file_open() {
+        let dir = temp_dir("child");
+        let path = dir.join("x.lock");
+        let lock = Lock::try_acquire(&path).unwrap().unwrap();
+        lock.keep_across_exec().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        drop(lock);
+        let free = freed(&path);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(free);
     }
 
     #[test]

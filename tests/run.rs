@@ -20,7 +20,8 @@ const SESSION: &str = "session:test";
 /// A fake `rex`. It logs each call to `$FAKE_REX/log`, one line per call:
 /// `api <server> <method> <params>` for `rex api call` (`describe.<method>`
 /// for `rex api describe`, and either's `--timeout` goes in `timeouts`), otherwise
-/// `<subcommand> <server> <last arg> REX_SESSION=<value or unset>`. The nth
+/// `<subcommand> <server> <last arg> REX_SESSION=<value or unset>`. Each
+/// call's `REX_AUTOSTART` goes in `autostart`. The nth
 /// call of a method (or subcommand), from 0, prints `<key>.<n>.json` or fails
 /// with `<key>.<n>.fail` as stderr, falling back to `<key>.json` and
 /// `<key>.fail`, or runs `<key>.sh`; otherwise it exits with `<key>.exit`,
@@ -39,6 +40,7 @@ else
   eval "last=\${$#}"
   printf '%s %s %s REX_SESSION=%s\n' "$1" "$server" "$last" "${REX_SESSION-unset}" >> "$dir/log"
 fi
+echo "$key ${REX_AUTOSTART-unset}" >> "$dir/autostart"
 n=$(cat "$dir/$key.n" 2>/dev/null || echo 0)
 echo $((n + 1)) > "$dir/$key.n"
 for f in "$dir/$key.$n" "$dir/$key"; do
@@ -412,6 +414,63 @@ fn roster_takes_the_lead_from_the_environment_and_starts_rex_events_first() {
     }
 }
 
+/// What each call to `rex` was told about starting a server, once each.
+fn autostart(rig: &Rig) -> Vec<String> {
+    let log = std::fs::read_to_string(rig.root.join("fake/autostart")).unwrap();
+    let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
+    lines.sort();
+    lines.dedup();
+    lines
+}
+
+#[test]
+fn only_what_a_person_runs_may_start_a_rex_server() {
+    let all = |calls: &[&str], told: &str| -> Vec<String> {
+        calls.iter().map(|call| format!("{call} {told}")).collect()
+    };
+    let without_session = |rig: &Rig, args: &[&str]| {
+        rig.reply(
+            "target.resolve",
+            &json!({"results": [{"status": "resolved", "target": {"session_id": SESSION}}]}),
+        );
+        run(rig
+            .cmd(args)
+            .env_remove("REX_SESSION")
+            .env("REX_BLOCK", "block:r"))
+    };
+    // The roster's calls as it starts, fails and leaves.
+    let rig = Rig::new("autostart-roster");
+    std::fs::write(rig.root.join("fake/session.list_blocks.fail"), "gone").unwrap();
+    let out = without_session(&rig, &["--lead", LEAD]);
+    assert_eq!(out.code, Some(1), "{}", out.stderr);
+    let calls = [
+        "events",
+        "session.list_blocks",
+        "session.set_block_label",
+        "target.resolve",
+    ];
+    assert_eq!(autostart(&rig), all(&calls, "false"));
+
+    let rig = Rig::new("autostart-events");
+    rig.reply("session.list_blocks", &json!({ "blocks": [] }));
+    without_session(&rig, &["events", LEAD, "--source", "bert:session:1"]);
+    let calls = ["events", "session.list_blocks", "target.resolve"];
+    assert_eq!(autostart(&rig), all(&calls, "false"));
+
+    let rig = Rig::new("autostart-open");
+    rig.config("");
+    rig.roster_open();
+    without_session(&rig, &["open", LEAD]);
+    rig.wait_for_the_watcher();
+    let mut want = all(&["block", "session.list_blocks", "target.resolve"], "unset");
+    want.insert(1, "do false".into());
+    assert_eq!(autostart(&rig), want);
+
+    let rig = Rig::new("autostart-watch");
+    rig.run(&["watch"]);
+    assert_eq!(autostart(&rig), ["do unset"]);
+}
+
 // --- watch -----------------------------------------------------------------
 
 #[test]
@@ -446,7 +505,8 @@ exit 9"#;
     assert_eq!(rig.log(), ["do  --all REX_SESSION=unset"]);
     // A second watcher, while the lock is held, exits quietly.
     let locks = rig.lock_files(|name| name.starts_with("watch-"));
-    assert_eq!(locks.len(), 1, "{locks:?}");
+    // The second is what an older rexroster would hold.
+    assert_eq!(locks.len(), 2, "{locks:?}");
     let held = std::fs::File::open(&locks[0]).unwrap();
     // Not `lock`: a holder leaked by the first run must fail the test, not hang it.
     held.try_lock().unwrap();
@@ -454,6 +514,112 @@ exit 9"#;
     assert_eq!(out.code, Some(0));
     assert_eq!(out.stderr, "");
     assert_eq!(rig.log().len(), 1);
+}
+
+#[test]
+fn every_name_of_a_rex_server_gives_one_watcher() {
+    let rig = Rig::new("watch-names");
+    rig.config("");
+    rig.roster_open();
+    let run_dir = rig.root.join("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::os::unix::fs::symlink(&run_dir, rig.root.join("link")).unwrap();
+    let at = |dir: &str| format!("{}/{dir}/rex/server.sock", rig.root.display());
+    let run_as = |server: Option<&str>, args: &[&str]| {
+        let mut cmd = rig.cmd(args);
+        if let Some(server) = server {
+            cmd.env("REX_SERVER", server);
+        }
+        assert_eq!(run(&mut cmd).code, Some(0));
+    };
+    let started = || rig.log().iter().filter(|l| l.starts_with("do ")).count();
+    let (path, link) = (at("run"), format!("unix://{}", at("link")));
+    let same = [None, Some(&*path), Some(&*link)];
+
+    // The first is the lock of a watcher of this build, the second that of an
+    // older rexroster with no `REX_SERVER`.
+    run_as(None, &["watch"]);
+    assert_eq!(started(), 1);
+    let locks = rig.lock_files(|name| name.starts_with("watch-") && name.ends_with(".lock"));
+    assert_eq!(locks.len(), 2, "{locks:?}");
+    for lock in &locks {
+        let held = std::fs::File::open(lock).unwrap();
+        held.try_lock().unwrap();
+        for server in same {
+            run_as(server, &["watch"]);
+            run_as(server, &["open", LEAD]);
+        }
+        assert_eq!(started(), 1, "{lock:?}");
+        // Closed only, it would stay locked while another test starts a child.
+        held.unlock().unwrap();
+    }
+
+    // Another server has its own, here and on another host.
+    let _held: Vec<_> = locks
+        .iter()
+        .map(|lock| {
+            let lock = std::fs::File::open(lock).unwrap();
+            lock.try_lock().unwrap();
+            lock
+        })
+        .collect();
+    run_as(Some(&at("other")), &["watch"]);
+    run_as(Some("ssh://bert"), &["watch"]);
+    assert_eq!(started(), 3);
+}
+
+#[test]
+fn only_the_usual_default_rex_server_goes_by_the_empty_name() {
+    let rig = Rig::new("watch-runtime-dir");
+    let empty_name = "watch-af63bd4c8601b7df.lock";
+    let watch = |vars: &[(&str, &Path)]| {
+        let _ = std::fs::remove_dir_all(rig.lock_dir());
+        std::fs::create_dir_all(rig.lock_dir().parent().unwrap()).unwrap();
+        let out = run(rig.cmd(&["watch"]).envs(vars.iter().copied()));
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        let empty = rig.lock_files(|name| name == empty_name).len();
+        (rig.lock_files(|name| name.ends_with(".lock")).len(), empty)
+    };
+    assert_eq!(watch(&[]), (2, 1));
+    // A second server on the same machine: neither looks at the other's lock.
+    assert_eq!(watch(&[("REX_RUNTIME_DIR", &rig.root)]), (1, 0));
+    assert_eq!(watch(&[("REX_RUNTIME_DIR", Path::new(""))]), (2, 1));
+    // Rex passes over a folder that isn't there.
+    let gone = rig.root.join("gone");
+    let out = run(rig.cmd(&["watch"]).env("XDG_RUNTIME_DIR", &gone));
+    assert_eq!(out.code, Some(0));
+    let files = std::fs::read_dir(gone.join("rexroster")).unwrap();
+    let files: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    assert_eq!(files, [empty_name]);
+}
+
+#[test]
+fn a_running_watcher_holds_only_the_lock_that_its_files_are_named_after() {
+    let rig = Rig::new("watch-one-lock");
+    std::fs::create_dir_all(rig.root.join("run")).unwrap();
+    let script = r#"i=0; echo "$REXROSTER_WATCH_STATE" > "$FAKE_REX/state.tmp"; mv "$FAKE_REX/state.tmp" "$FAKE_REX/state"
+until [ -e "$FAKE_REX/go" ] || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done"#;
+    std::fs::write(rig.root.join("fake/do.sh"), script).unwrap();
+    std::fs::write(rig.root.join("fake/events.sh"), "exec sleep 30").unwrap();
+    // As `rex do`, and with it as a child.
+    for config in ["", "notify = \"cases\"\nsources = [\"bert:session:1\"]\n"] {
+        rig.config(config);
+        let (state, go) = (rig.root.join("fake/state"), rig.root.join("fake/go"));
+        let _ = (std::fs::remove_file(&state), std::fs::remove_file(&go));
+        let mut watcher = rig.cmd(&["watch"]).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let held = rig.lock_files(|name| {
+            let lock = std::fs::File::open(rig.lock_dir().join(name)).unwrap();
+            name.ends_with(".lock") && lock.try_lock().is_err()
+        });
+        std::fs::write(&go, "").unwrap();
+        assert!(watcher.wait().unwrap().success());
+        let state = std::fs::read_to_string(&state).unwrap();
+        assert_eq!(held, [Path::new(state.trim()).with_extension("lock")]);
+    }
 }
 
 #[test]
@@ -677,11 +843,31 @@ fn open_starts_the_watcher_with_its_source_flags() {
     rig.wait_for_the_watcher();
 }
 
+#[test]
+fn open_says_why_the_watcher_ended_and_leaves_the_roster_a_note() {
+    let rig = Rig::new("open-watcher-dies");
+    rig.config("");
+    rig.roster_open();
+    let notes = || rig.lock_files(|name| name.starts_with("pin-") && name.ends_with(".watcher"));
+    std::fs::write(rig.root.join("fake/do.0.fail"), "Error: no server\n").unwrap();
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!((out.code, out.stdout.as_str()), (Some(0), ""));
+    let why = "couldn't start the watcher: no server";
+    assert_eq!(out.stderr, format!("rexroster: {why}\n"));
+    assert_eq!(std::fs::read_to_string(&notes()[0]).unwrap(), why);
+    // The next one runs.
+    std::fs::write(rig.root.join("fake/do.sh"), "echo listening >&2; sleep 1").unwrap();
+    let out = rig.run(&["open", LEAD]);
+    assert_eq!((out.code, out.stderr.as_str()), (Some(0), ""));
+    assert_eq!(notes(), Vec::<PathBuf>::new());
+}
+
 // --- spawn -----------------------------------------------------------------
 
 #[test]
 fn spawn_prints_the_block_and_layer_and_pins_the_session_name() {
     let rig = Rig::new("spawn");
+    rig.config("");
     std::fs::create_dir(rig.root.join("sub")).unwrap();
     rig.reply("session.list_blocks", &json!({ "blocks": [] }));
     rig.view("lead-name");
@@ -696,6 +882,7 @@ fn spawn_prints_the_block_and_layer_and_pins_the_session_name() {
         "{\"block_id\":\"block:w1\",\"roster_layer_id\":\"layer:9\"}\n"
     );
     assert_eq!(out.stderr, "");
+    rig.wait_for_the_watcher();
     let blocks = rig.calls("session.new_block");
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["label"], "w1");
@@ -974,6 +1161,147 @@ fn events_fails_when_the_event_stream_ends() {
     assert_eq!(out.code, Some(1), "{}", out.stderr);
     assert_eq!(out.stdout, "rexroster events: the rex event stream ended\n");
     assert_eq!(out.stderr, "rexroster: the rex event stream ended\n");
+}
+
+/// A session whose only worker, `a`, closes. Its event stream then goes on with
+/// the shell commands `then`, and Rex lists no blocks any more. On another
+/// source, `c` closes, and the first stream ends then if there is a file `drop`.
+fn rig_whose_last_worker_closes(name: &str, then: &str) -> Rig {
+    let rig = Rig::new(name);
+    rig.reply("session.list_blocks.0", &blocks(&["a"]));
+    rig.reply("session.list_blocks", &blocks(&[]));
+    let meta = json!({ "lead": LEAD }).to_string();
+    rig.reply(
+        "block",
+        &json!({"records": [
+            {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+            {"app": "claude-code", "state": "blocked", "msg": "Allow?"},
+        ]}),
+    );
+    let event = json!({"type": "session_event",
+        "payload": {"event": {"type": "$1", "payload": {"block_id": "block:$2"}}}});
+    let script = format!(
+        "event() {{ echo '{event}' | sed \"s/[$]1/$1/; s/[$]2/$2/\"; }}
+        until [ -f \"$dir/block.n\" ]; do sleep 0.05; done; sleep 0.3
+        if [ \"$server\" ]; then
+          event block_closed c
+          if [ -f \"$dir/drop\" ]; then rm \"$dir/drop\"; exit 0; fi
+          exec sleep 30
+        fi
+        while [ -f \"$dir/drop\" ]; do sleep 0.05; done; sleep 0.3
+        event block_closed a; {then}"
+    );
+    std::fs::write(rig.root.join("fake/events.sh"), script).unwrap();
+    rig
+}
+
+fn blocks(names: &[&str]) -> Value {
+    let block = |b: &&str| json!({"block_id": format!("block:{b}"), "label": b});
+    json!({"blocks": names.iter().map(block).collect::<Vec<_>>()})
+}
+
+const B_FOLLOWED: &str = "a blocked: Allow?\na closed\nb blocked: Allow?\n\
+    rexroster events: the rex event stream ended\n";
+
+#[test]
+fn events_goes_on_for_a_worker_that_exists_when_the_last_one_closes() {
+    for (name, then, failures) in [
+        ("events-next-queued", "event block_created b; sleep 1", 0),
+        // Its event hasn't arrived.
+        ("events-next-listed", "sleep 1", 0),
+        // A listing that fails doesn't say that there is none.
+        ("events-next-unlisted", "sleep 5", 2),
+    ] {
+        let rig = rig_whose_last_worker_closes(name, then);
+        rig.reply("session.list_blocks", &blocks(&["b"]));
+        for n in 1..=failures {
+            rig.fail(&format!("session.list_blocks.{n}"), "boom");
+        }
+        let out = rig.run(&["events", LEAD]);
+        assert_eq!((out.stdout.as_str(), out.code), (B_FOLLOWED, Some(1)));
+    }
+}
+
+#[test]
+fn events_goes_on_for_a_worker_made_while_it_lists_another_source() {
+    let then = r#"until [ -f "$dir/slow" ]; do sleep 0.05; done; event block_created b; sleep 3"#;
+    let rig = rig_whose_last_worker_closes("events-next-slow", then);
+    // Each source is listed at the start and again before the end.
+    rig.reply("session.list_blocks.1", &blocks(&["c"]));
+    rig.reply("session.list_blocks.2", &blocks(&[]));
+    let slow = format!("touch \"$dir/slow\"; sleep 1; echo '{}'", blocks(&[]));
+    std::fs::write(rig.root.join("fake/session.list_blocks.3.sh"), slow).unwrap();
+    rig.reply("session.list_blocks", &blocks(&["b"]));
+    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
+    assert!(
+        out.stdout.contains("\nb blocked: Allow?\n"),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(out.code, Some(1));
+}
+
+#[test]
+fn events_ends_quietly_once_nothing_is_left() {
+    let gone = "failed: session gone (status=404 code=session_not_found)";
+    for (name, then, listing) in [
+        ("events-none-left", "exec sleep 30", None),
+        // The session went with the worker. The stream may stay open.
+        ("events-session-gone", "exec sleep 30", Some(gone)),
+        // The stream ended at once, before any listing failed.
+        ("events-rex-gone", "", None),
+    ] {
+        let rig = rig_whose_last_worker_closes(name, then);
+        if let Some(err) = listing {
+            rig.fail("session.list_blocks", err);
+        }
+        let start = Instant::now();
+        let out = rig.run(&["events", LEAD]);
+        assert!(start.elapsed() < Duration::from_secs(15), "{name}");
+        assert_eq!(out.stdout, "a blocked: Allow?\na closed\n", "{name}");
+        assert_eq!((out.code, out.stderr.as_str()), (Some(0), ""), "{name}");
+    }
+}
+
+#[test]
+fn events_says_that_rex_went_away_before_it_could_list_the_blocks() {
+    let rig = rig_whose_last_worker_closes("events-rex-unsure", "sleep 2");
+    rig.fail("session.list_blocks", "boom");
+    let out = rig.run(&["events", LEAD]);
+    assert_eq!(
+        out.stdout,
+        "a blocked: Allow?\na closed\nrexroster events: the rex event stream ended\n"
+    );
+    assert_eq!(out.code, Some(1));
+}
+
+#[test]
+fn events_says_that_rex_went_away_while_another_source_cannot_list() {
+    let rig = rig_whose_last_worker_closes("events-other-unsure", "sleep 3");
+    rig.reply("session.list_blocks.1", &blocks(&["c"]));
+    rig.reply("session.list_blocks.2", &blocks(&[]));
+    rig.fail("session.list_blocks", "boom");
+    std::fs::remove_file(rig.root.join("fake/session.list_blocks.json")).unwrap();
+    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
+    let end = "\nrexroster events: the rex event stream ended\n";
+    assert!(out.stdout.ends_with(end), "{}", out.stdout);
+    assert_eq!(out.code, Some(1));
+}
+
+#[test]
+fn events_waits_for_a_source_that_is_down_when_the_last_worker_closes() {
+    let rig = rig_whose_last_worker_closes("events-other-down", "sleep 8");
+    rig.reply("session.list_blocks.1", &blocks(&["c"]));
+    // From then on only the other source has one.
+    std::fs::remove_file(rig.root.join("fake/session.list_blocks.json")).unwrap();
+    let (none, b) = (blocks(&[]), blocks(&["b"]));
+    let list = format!("if [ \"$server\" ]; then echo '{b}'; else echo '{none}'; fi");
+    std::fs::write(rig.root.join("fake/session.list_blocks.sh"), list).unwrap();
+    std::fs::write(rig.root.join("fake/drop"), "").unwrap();
+    let out = rig.run(&["events", LEAD, "--source", "bert:session:1"]);
+    let back = "\nrexroster events: bert: reconnected\nbert/b blocked: Allow?\n";
+    assert!(out.stdout.contains(back), "{}", out.stdout);
+    assert_eq!(out.code, Some(1));
 }
 
 // --- tag -------------------------------------------------------------------

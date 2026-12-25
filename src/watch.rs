@@ -24,20 +24,22 @@
 //! writer.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::config::Notify;
-use crate::events::{self, Event};
+use crate::events::{self, Event, Removal};
 use crate::feed::RETRY_SECS;
 use crate::lock::{self, Lock};
-use crate::model::Record;
+use crate::model::{self, Record};
 use crate::rex::{self, Rex};
 use crate::source::Source;
 
@@ -51,6 +53,9 @@ const REREAD_SECS: u64 = 30;
 /// that one `cases` no longer takes doesn't go round for ever.
 const WITHDRAW_TRIES: u32 = 20;
 
+/// How many records Rex keeps for a block (not documented, but measured).
+const RECORDS: usize = 64;
+
 /// No event is handled during a `cases` call. So once calls took this long,
 /// `cases` is left alone for [`PAUSE`].
 const SLOW: Duration = Duration::from_secs(1);
@@ -61,9 +66,58 @@ pub fn script(notify: Notify) -> String {
     format!("NOTIFY = \"{notify}\"\n{SCRIPT}")
 }
 
-/// The watcher's lock file for the current Rex server.
-pub fn lock_path() -> PathBuf {
-    lock_path_in(&lock::dir(), &lock::server())
+/// The watcher's lock files for the current Rex server, one for each of its
+/// [`names`]. The watcher needs them all to start, and then keeps the first,
+/// which its other files are named after.
+pub fn lock_paths() -> Vec<PathBuf> {
+    let var = |name| std::env::var_os(name).unwrap_or_default();
+    let (rex_dir, runtime) = (var("REX_RUNTIME_DIR"), var("XDG_RUNTIME_DIR"));
+    let rex_dir = Some(Path::new(&rex_dir)).filter(|dir| *dir != Path::new(""));
+    let runtime = Some(Path::new(&runtime)).filter(|dir| dir.is_dir());
+    names(&var("REX_SERVER").to_string_lossy(), rex_dir, runtime)
+        .iter()
+        .map(|name| lock_path_in(&lock::dir(), name))
+        .collect()
+}
+
+/// The names of the Rex server that `server`, a `$REX_SERVER`, leads to: its
+/// address, the same however a local one is written, then those an older
+/// rexroster gave it. With none, Rex's own is in `rex_dir`, or else in
+/// `runtime`, if that is known.
+fn names(server: &str, rex_dir: Option<&Path>, runtime: Option<&Path>) -> Vec<String> {
+    let default = match rex_dir {
+        Some(dir) => address(&dir.join("server.sock")),
+        None => runtime.and_then(|dir| address(&dir.join("rex/server.sock"))),
+    };
+    let own = match server {
+        "" => default.clone(),
+        _ => address(Path::new(server.strip_prefix("unix://").unwrap_or(server))),
+    };
+    let given = Some(server.to_owned()).filter(|name| !name.is_empty());
+    let mut names: Vec<_> = own.iter().cloned().chain(given).collect();
+    // An older one had the empty name for every default. It counts only for the
+    // usual one, or a server in a `rex_dir` would be taken for that.
+    if names.is_empty() || (rex_dir.is_none() && own.is_some() && own == default) {
+        names.push(String::new());
+    }
+    names.dedup();
+    names
+}
+
+/// The address of the socket at `path`, with no symlinks as far as it exists.
+/// `None` if `path` isn't absolute.
+fn address(path: &Path) -> Option<String> {
+    let path = Some(path).filter(|path| path.is_absolute())?;
+    let real = |dir: &Path| Some((dir.canonicalize().ok()?, path.strip_prefix(dir).ok()?));
+    let (dir, rest) = path.ancestors().find_map(real)?;
+    let path: PathBuf = dir.iter().chain(rest).collect();
+    Some(format!("unix://{}", path.to_str()?))
+}
+
+/// Take all `locks`, waiting up to `time` for each; `None` if one is still held.
+fn hold(locks: &[PathBuf], time: Duration) -> Result<Option<Vec<Lock>>> {
+    let held = locks.iter().map(|lock| Lock::acquire_within(lock, time));
+    Ok(held.collect::<Result<Vec<_>>>()?.into_iter().collect())
 }
 
 fn lock_path_in(dir: &Path, server: &str) -> PathBuf {
@@ -75,6 +129,15 @@ const STATE_ENV: &str = "REXROSTER_WATCH_STATE";
 /// The variable that tells the script which descriptor holds the lock, so it
 /// can start `cases` without it.
 const LOCK_FD_ENV: &str = "REXROSTER_WATCH_LOCK_FD";
+
+/// How long [`start`] waits for a watcher to run or to fail. Both take well
+/// under 0.1 s, unless the machine is busy.
+const STARTING: Duration = Duration::from_secs(2);
+/// Much longer than a look at the lock takes.
+const LOOK: Duration = Duration::from_millis(200);
+const NOT_STARTED: &str = "couldn't start the watcher";
+/// What `rex do` prints once it runs.
+const RUNNING: &str = "listening";
 
 /// The file that keeps what the watcher holding `lock` did: for the local
 /// workers, or for those of one remote `source`.
@@ -91,12 +154,12 @@ fn args(notify: Notify) -> Vec<String> {
 }
 
 /// Take the lock and become `rex do`. Returns `Ok(())` straight away if
-/// another watcher holds the lock; otherwise returns only if exec fails.
+/// another watcher holds one of `locks`; otherwise returns only if exec fails.
 /// With `remotes` and `notify = "cases"`, it runs `rex do` as a child
 /// instead, and follows each remote source until that child ends.
-pub fn run(rex: Command, notify: Notify, remotes: &[Source], lock: &Path) -> Result<()> {
-    let path = lock.to_owned();
-    run_with(rex, notify, remotes, lock, move |source, streams| {
+pub fn run(rex: Command, notify: Notify, remotes: &[Source], locks: &[PathBuf]) -> Result<()> {
+    let path = locks[0].clone();
+    run_with(rex, notify, remotes, locks, move |source, streams| {
         follow_remote(source, streams, state_path(&path, Some(source)));
     })
 }
@@ -106,24 +169,39 @@ fn run_with<F>(
     mut rex: Command,
     notify: Notify,
     remotes: &[Source],
-    lock: &Path,
+    locks: &[PathBuf],
     follow: F,
 ) -> Result<()>
 where
     F: Fn(&Source, &Streams) + Clone + Send + 'static,
 {
-    let Some(held) = Lock::try_acquire(lock)? else {
+    // A moment, as a `start` that looks whether it is free holds it briefly.
+    let Some(mut held) = hold(locks, LOOK)? else {
         return Ok(());
     };
+    // Go on from what a watcher of an older rexroster left.
+    let (lock, old) = (&locks[0], &locks[1..]);
+    for source in std::iter::once(None).chain(remotes.iter().map(Some)) {
+        let new = state_path(lock, source);
+        for old in old.iter().map(|old| state_path(old, source)) {
+            if old.exists()
+                && !new.exists()
+                && let Err(err) = std::fs::rename(&old, &new)
+            {
+                eprintln!("rexroster: can't move {}: {err}", old.display());
+            }
+        }
+    }
+    held.truncate(1);
     // --all hears every session; drop the caller's session and block so
     // nothing narrows that.
     rex.args(args(notify))
         .env(STATE_ENV, state_path(lock, None))
-        .env(LOCK_FD_ENV, held.raw_fd().to_string())
+        .env(LOCK_FD_ENV, held[0].raw_fd().to_string())
         .env_remove("REX_SESSION")
         .env_remove("REX_BLOCK");
     if notify == Notify::Cases && !remotes.is_empty() {
-        let fd = held.raw_fd();
+        let fd = held[0].raw_fd();
         // SAFETY: fcntl and prctl are async-signal-safe, as pre_exec needs.
         unsafe {
             rex.pre_exec(move || {
@@ -153,7 +231,7 @@ where
         anyhow::ensure!(status.success(), "rex do ended: {status}");
         return Ok(());
     }
-    held.keep_across_exec()?;
+    held[0].keep_across_exec()?;
     let err = rex.exec();
     drop(held);
     Err(err).context("running rex do")
@@ -161,15 +239,14 @@ where
 
 /// What the last watcher of a remote source left in its state file.
 struct Saved {
-    /// The blocks with an open case.
+    /// The blocks with an open case, and the workers with an evicted record.
     blocks: Vec<(String, Watched)>,
     /// The cases it had still to withdraw.
     owed: Vec<String>,
 }
 
-/// Read the state file at `path`. An entry without a case id is skipped, with
-/// a warning if one was being opened: the last watcher may have ended before
-/// it learnt the id.
+/// Read the state file at `path`. It warns of a case that was being opened: the
+/// last watcher may have ended before it learnt the id.
 fn saved(path: &Path) -> Result<Saved> {
     let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let state: Value =
@@ -184,8 +261,24 @@ fn saved(path: &Path) -> Result<Saved> {
             if let (None, Some(name)) = (case, b["asking"].as_str()) {
                 eprintln!("rexroster: a case opened earlier for {name} may still be open");
             }
+            let ids = b["evicted"].as_array().into_iter().flatten();
+            let evicted: Vec<_> = ids.filter_map(|i| i.as_str().map(str::to_owned)).collect();
+            if case.is_none() && evicted.is_empty() {
+                return None;
+            }
+            // A worker with a case was blocked on that prompt.
+            let prompt = json!({ "state": "blocked", "msg": b["msg"] });
+            let root = if case.is_some() && b["root"].is_null() {
+                &prompt
+            } else {
+                &b["root"]
+            };
             let w = Watched {
-                case: Some(case?.to_owned()),
+                worker: true,
+                root: Record::from_json(root),
+                pid: b["pid"].as_u64(),
+                evicted,
+                case: case.map(str::to_owned),
                 msg: b["msg"].as_str().map(str::to_owned),
                 restored: true,
                 ..Watched::default()
@@ -491,6 +584,12 @@ struct Watched {
     worker: bool,
     /// Its root record's state and message, as last seen.
     root: Option<Record>,
+    /// The program that set it. Once the meta record is evicted, a root record
+    /// of another program is not the worker's.
+    pid: Option<u64>,
+    /// Which of these two records, by id, Rex dropped to make room for newer
+    /// ones. What was known of them holds.
+    evicted: Vec<String>,
     /// The case opened while it is blocked.
     case: Option<String>,
     /// The prompt that case is for.
@@ -512,11 +611,52 @@ struct Watched {
 impl Watched {
     /// Take in a record: the meta record marks a worker; the root is kept.
     fn record(&mut self, id: &str, record: Record) {
+        self.evicted.retain(|e| e != id);
         if id == "meta" {
             self.worker = record.app == "rexlead";
         } else if id.is_empty() {
+            if self.is_evicted("meta") && self.pid.is_some() && record.pid.is_some() {
+                self.worker = self.pid == record.pid;
+            } else {
+                self.pid = record.pid;
+            }
             self.root = Some(record);
         }
+    }
+
+    /// Rex removed the record `id`.
+    fn remove(&mut self, id: &str, why: Removal) {
+        let ended = why == Removal::Ended && self.is_evicted("");
+        if why == Removal::Evicted {
+            if matches!(id, "" | "meta") {
+                self.evict(id);
+            }
+        } else if id == "meta" {
+            self.worker = false;
+        } else if id.is_empty() || ended {
+            // No list names an evicted root, but its program can end all the same.
+            self.evicted.retain(|e| !e.is_empty());
+            self.root = None;
+        }
+    }
+
+    fn evict(&mut self, id: &str) {
+        // One that is no worker has no mark to lose.
+        if !self.is_evicted(id) && (id.is_empty() || self.worker) {
+            self.evicted.push(id.into());
+        }
+    }
+
+    fn is_evicted(&self, id: &str) -> bool {
+        self.evicted.iter().any(|e| e == id)
+    }
+
+    /// What the next watcher can't read from Rex: the worker's evicted records.
+    fn held(&self) -> Option<Value> {
+        let root = self.root.as_ref();
+        let root = root.map(|r| json!({ "state": r.state, "msg": r.msg }));
+        (self.worker && !self.evicted.is_empty())
+            .then(|| json!({ "evicted": self.evicted, "root": root, "pid": self.pid }))
     }
 }
 
@@ -569,6 +709,8 @@ pub struct Notifier<'a> {
     owed: Vec<Owed>,
     /// How long calls to `cases` may take before a pause.
     slow: Duration,
+    /// How long that pause is.
+    pause: Duration,
     /// How long they took since `cases` was last left alone, and when the
     /// last one ended.
     spent: Duration,
@@ -594,6 +736,7 @@ impl<'a> Notifier<'a> {
             state: None,
             owed: Vec::new(),
             slow: SLOW,
+            pause: PAUSE,
             spent: Duration::ZERO,
             last_call: None,
             paused: None,
@@ -635,11 +778,18 @@ impl<'a> Notifier<'a> {
             .blocks
             .iter()
             .filter_map(|(id, w)| {
-                let (key, value) = match &w.case {
-                    Some(case) => ("case", case),
-                    None => ("asking", w.asking.as_ref()?),
-                };
-                let saved = json!({ "session": self.source.session, "msg": w.msg, key: value });
+                let held = w.held();
+                if w.case.is_none() && w.asking.is_none() && held.is_none() {
+                    return None;
+                }
+                let mut saved = held.unwrap_or_else(|| json!({}));
+                saved["session"] = json!(self.source.session);
+                saved["msg"] = json!(w.msg);
+                if let Some(case) = &w.case {
+                    saved["case"] = json!(case);
+                } else if let Some(name) = &w.asking {
+                    saved["asking"] = json!(name);
+                }
                 Some((id.clone(), saved))
             })
             .collect();
@@ -758,14 +908,34 @@ impl<'a> Notifier<'a> {
             return false;
         };
         w.retry_after = None;
-        w.worker = false;
-        w.root = None;
-        for r in status["records"].as_array().into_iter().flatten() {
-            if let Some(record) = Record::from_json(r) {
-                w.record(r["id"].as_str().unwrap_or_default(), record);
+        let records = model::status_records(&status);
+        self.change(block, |w| {
+            // With this many left, one that is gone was evicted too, and the
+            // event was missed.
+            if records.len() >= RECORDS {
+                w.evict("");
+                w.evict("meta");
             }
-        }
+            w.root = w.root.take().filter(|_| w.is_evicted(""));
+            w.worker &= w.is_evicted("meta");
+            for (id, record) in records {
+                w.record(&id, record);
+            }
+        });
         true
+    }
+
+    /// Change what is known of `block`'s records, and save what the next
+    /// watcher can't read from Rex.
+    fn change(&mut self, block: &str, change: impl FnOnce(&mut Watched)) {
+        let Some(w) = self.blocks.get_mut(block) else {
+            return;
+        };
+        let before = w.held();
+        change(w);
+        if w.held() != before {
+            self.save();
+        }
     }
 
     /// Read and settle a listed block whose records haven't been read, if
@@ -786,7 +956,7 @@ impl<'a> Notifier<'a> {
             }
             Event::BlockClosed(block, _) => self.closed(block),
             Event::Status { block, id, record } => self.status(block, &id, record),
-            Event::StatusRemoved { block, ids, .. } => self.status_removed(&block, &ids),
+            Event::StatusRemoved { block, ids, why } => self.status_removed(&block, &ids, why),
             Event::ViewChanged | Event::SessionLabel(_) => {}
         }
     }
@@ -822,30 +992,19 @@ impl<'a> Notifier<'a> {
                 return;
             }
         }
-        if self.reread(&block) {
-            return;
+        self.change(&block, |w| w.record(id, record));
+        if !self.reread(&block) {
+            self.settle(&block);
         }
-        if let Some(w) = self.blocks.get_mut(&block) {
-            w.record(id, record);
-        }
-        self.settle(&block);
     }
 
     /// Record `ids` removed from `block`: the root unsets its state, the
-    /// meta record its worker mark.
-    fn status_removed(&mut self, block: &str, ids: &[String]) {
-        if self.reread(block) {
-            return;
+    /// meta record its worker mark. One that Rex evicted unsets nothing.
+    fn status_removed(&mut self, block: &str, ids: &[String], why: Removal) {
+        self.change(block, |w| ids.iter().for_each(|id| w.remove(id, why)));
+        if !self.reread(block) {
+            self.settle(block);
         }
-        if let Some(w) = self.blocks.get_mut(block) {
-            if ids.iter().any(String::is_empty) {
-                w.root = None;
-            }
-            if ids.iter().any(|id| id == "meta") {
-                w.worker = false;
-            }
-        }
-        self.settle(block);
     }
 
     /// List the blocks again if the wait after a failed listing is over, and
@@ -892,14 +1051,14 @@ impl<'a> Notifier<'a> {
     /// be left alone now.
     fn called(&mut self, start: Instant) -> bool {
         let now = Instant::now();
-        if self.last_call.is_none_or(|at| start >= at + PAUSE) {
+        if self.last_call.is_none_or(|at| start >= at + self.pause) {
             self.spent = Duration::ZERO;
         }
         self.spent += now - start;
         self.last_call = Some(now);
         let slow = self.spent >= self.slow;
         if slow {
-            self.paused = Some(now + PAUSE);
+            self.paused = Some(now + self.pause);
         }
         slow
     }
@@ -1085,22 +1244,51 @@ fn follow_remote_with(streams: &Streams, cli: &rex::Cli, mut notifier: Notifier,
     }
 }
 
-/// Start `<exe> watch [args…]` in its own session with no terminal, unless a watcher
-/// already holds `lock`. Returns whether it started one. The check is only
-/// there to save a process: the new watcher's own lock is what keeps it to one.
-pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<bool> {
-    match Lock::try_acquire(lock)? {
-        None => return Ok(false),
-        Some(probe) => drop(probe),
+/// Start `<exe> watch [args…]` in its own session with no terminal, and wait
+/// until it runs. If it doesn't, the error says why. False if a watcher already
+/// holds one of `locks`, or took it first: that one may be up or not. The check
+/// is only there to save a process: the new watcher's own lock is what keeps it
+/// to one.
+pub fn start(exe: &Path, args: &[String], locks: &[PathBuf]) -> Result<bool> {
+    start_within(exe, args, locks, STARTING)
+}
+
+/// [`start`], waiting up to `limit`, and twice that for another start.
+fn start_within(exe: &Path, args: &[String], locks: &[PathBuf], limit: Duration) -> Result<bool> {
+    let lock = &locks[0];
+    let taken = || -> Result<bool> {
+        let free = hold(locks, Duration::ZERO).context(NOT_STARTED)?;
+        Ok(free.is_none())
+    };
+    if taken()? {
+        return Ok(false);
     }
+    // One start at a time, so that none clears the log another one reads. Not
+    // for ever, as the one that has it may be suspended.
+    let starting = lock.with_extension("starting");
+    let starting = Lock::acquire_within(&starting, limit * 2).context(NOT_STARTED)?;
+    if taken()? {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        starting.is_some(),
+        "the watcher isn't up yet; another `open` or `spawn` is still starting it"
+    );
+    let log_path = lock.with_extension("log");
+    let log = clear(&log_path);
     let mut cmd = Command::new(exe);
     // From /, so it doesn't hold on to a directory the caller later removes.
     cmd.arg("watch")
         .args(args)
+        // A server ran a moment ago. If it was stopped since, it stays so.
+        .env(rex::NO_AUTOSTART.0, rex::NO_AUTOSTART.1)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(match &log {
+            Ok(log) => log.try_clone().map_or_else(|_| Stdio::null(), Stdio::from),
+            Err(_) => Stdio::null(),
+        });
     // SAFETY: setsid is async-signal-safe, as pre_exec needs.
     unsafe {
         cmd.pre_exec(|| {
@@ -1110,15 +1298,96 @@ pub fn start(exe: &Path, args: &[String], lock: &Path) -> Result<bool> {
             Ok(())
         });
     }
-    cmd.spawn()
-        .with_context(|| format!("starting {} watch", exe.display()))?;
-    Ok(true)
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("starting {} watch", exe.display()))
+        .context(NOT_STARTED)?;
+    log.with_context(|| {
+        let path = log_path.display();
+        format!("can't tell whether the watcher started: writing {path}")
+    })?;
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        let ended = child.try_wait().context(NOT_STARTED)?;
+        let log = std::fs::read(&log_path).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        if let Some(status) = ended {
+            // It ends well when another one took the lock first.
+            anyhow::ensure!(
+                status.success(),
+                "{NOT_STARTED}: {}",
+                why_ended(&log, status)
+            );
+            return Ok(false);
+        }
+        if log.lines().any(|line| line.starts_with(RUNNING)) {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    anyhow::bail!("the watcher isn't up yet; see {}", log_path.display())
+}
+
+/// Clear the log at `path` and open it for a new watcher. For appending, as a
+/// slow start can leave one behind that still writes to it.
+fn clear(path: &Path) -> std::io::Result<File> {
+    let mut log = OpenOptions::new().create(true).append(true).open(path)?;
+    log.set_len(0)?;
+    // Fails if the disk is full, which `rex do` wouldn't tell anyone.
+    log.write_all(b"\n")?;
+    Ok(log)
+}
+
+/// Why a watcher ended, from its `log`: the error of `rex do`, which can have
+/// more lines after it, or else the last line. Made fit for a terminal.
+fn why_ended(log: &str, status: ExitStatus) -> String {
+    log.lines()
+        .find_map(|line| line.strip_prefix("Error: "))
+        .or_else(|| log.lines().rfind(|line| !line.trim().is_empty()))
+        .map_or_else(
+            || format!("it ended: {status}"),
+            |line| line.chars().filter(|c| !c.is_control()).take(300).collect(),
+        )
+}
+
+/// The file that says how the last [`start`] for the lead with this `pin` file
+/// went wrong. Its roster knows that path whatever its environment.
+fn note_path(pin: &Path) -> PathBuf {
+    pin.with_extension("watcher")
+}
+
+/// Leave word for the roster of how a [`start`] went, unless others could have
+/// put something else in the note's place. One that found a watcher there knows
+/// nothing new, so it leaves the last note.
+pub fn note(pin: &Path, started: &Result<bool>) {
+    if !pin.parent().is_some_and(|dir| lock::make_dir(dir).is_ok()) {
+        return;
+    }
+    let _ = match started {
+        Ok(true) => std::fs::remove_file(note_path(pin)),
+        Ok(false) => Ok(()),
+        Err(err) => std::fs::write(note_path(pin), format!("{err:#}")),
+    };
+}
+
+/// The [`note`] there is, and when it was left.
+pub fn noted(pin: &Path) -> Option<(SystemTime, String)> {
+    let path = note_path(pin);
+    let at = std::fs::metadata(&path).and_then(|m| m.modified()).ok()?;
+    Some((at, std::fs::read_to_string(&path).ok()?))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
     use crate::events::{self, Event};
+
+    /// [`super::start`] with a limit that a busy machine doesn't reach.
+    fn start(exe: &Path, args: &[String], locks: &[PathBuf]) -> Result<bool> {
+        start_within(exe, args, locks, Duration::from_secs(60))
+    }
 
     #[test]
     fn the_preamble_sets_notify() {
@@ -1141,6 +1410,90 @@ mod tests {
         assert_eq!(lock_path_in(d, "a"), lock_path_in(d, "a"));
         assert_ne!(lock_path_in(d, "a"), lock_path_in(d, "b"));
         assert!(lock_path_in(d, "").starts_with("/run/x"));
+    }
+
+    #[test]
+    fn a_local_server_has_one_name_however_it_is_written() {
+        let dir = lock::temp_dir("watch-server-names");
+        let real = dir.join("real");
+        std::fs::create_dir_all(real.join("rex")).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let text = |path: PathBuf| path.to_str().unwrap().to_owned();
+        let at = |dir: &Path| text(dir.join("rex/server.sock"));
+        let own = format!("unix://{}", at(&real.canonicalize().unwrap()));
+        let (path, linked) = (at(&real), format!("unix://{}", at(&link)));
+        // With the socket there or not, and the default one or another.
+        for runtime in [Some(&*real), Some(&*link), None] {
+            for _ in 0..2 {
+                let _ = std::fs::remove_file(&path);
+                for server in [&own, &path, &linked] {
+                    let mut want = vec![&*own, server, ""];
+                    want.truncate(if runtime.is_some() { 3 } else { 2 });
+                    want.dedup();
+                    assert_eq!(names(server, None, runtime), want, "{runtime:?}");
+                }
+                std::fs::write(&path, "").unwrap();
+            }
+        }
+        assert_eq!(names("", None, Some(&link)), [&own, ""]);
+        // Not even the folder is there yet.
+        std::fs::remove_dir_all(real.join("rex")).unwrap();
+        assert_eq!(names("", None, Some(&link)), [&own, ""]);
+        assert_eq!(names("", None, None), [""]);
+        // One forwarded from another host is told by its own socket, and the
+        // others only by the text.
+        let other = text(real.canonicalize().unwrap().join("other.sock"));
+        let named = [format!("unix://{other}"), other.clone()];
+        assert_eq!(names(&other, None, Some(&real)), named);
+        for server in ["ssh://bert", "bert:7297", "unix://", "rex/server.sock"] {
+            assert_eq!(names(server, None, Some(&real)), [server]);
+        }
+        // Another default never goes by the empty name.
+        let moved = text(real.canonicalize().unwrap().join("server.sock"));
+        let own = format!("unix://{moved}");
+        assert_eq!(names("", Some(&link), Some(&real)), [&*own]);
+        assert_eq!(names(&own, Some(&link), Some(&real)), [&*own]);
+        assert_eq!(names(&moved, Some(&link), Some(&real)), [&*own, &*moved]);
+    }
+
+    #[test]
+    fn an_old_watcher_is_found_and_its_state_goes_to_the_new_name() {
+        let dir = lock::temp_dir("watch-old-names");
+        lock::make_dir(&dir).unwrap();
+        let locks = ["new", "old", "older"].map(|name| dir.join(name).with_extension("lock"));
+        let remotes = [Source::parse("bert:session:away").unwrap()];
+        let start = || start(Path::new("/nonexistent/x"), &[], &locks);
+        let run = || {
+            run(
+                Command::new("/nonexistent/rex"),
+                Notify::None,
+                &remotes,
+                &locks,
+            )
+        };
+        let local = |n: usize| state_path(&locks[n], None);
+        let remote = |n: usize| state_path(&locks[n], Some(&remotes[0]));
+        let read = |path: PathBuf| std::fs::read_to_string(path).ok();
+        std::fs::write(local(1), "local").unwrap();
+        std::fs::write(remote(2), "remote").unwrap();
+
+        for old in &locks[1..] {
+            let _held = Lock::acquire(old).unwrap();
+            assert!(!start().unwrap());
+            run().unwrap();
+            assert_eq!((read(local(0)), read(remote(0))), (None, None));
+        }
+        // They get as far as the command, which isn't there.
+        start().unwrap_err();
+        run().unwrap_err();
+        assert_eq!(read(local(0)).as_deref(), Some("local"));
+        assert_eq!(read(remote(0)).as_deref(), Some("remote"));
+        assert_eq!((read(local(1)), read(remote(2))), (None, None));
+        // What the new name has already stays.
+        std::fs::write(local(1), "late").unwrap();
+        run().unwrap_err();
+        assert_eq!(read(local(0)).as_deref(), Some("local"));
     }
 
     #[derive(Default)]
@@ -1255,8 +1608,16 @@ mod tests {
         let _held = Lock::try_acquire(&path).unwrap().unwrap();
         // The command would fail if it ran; it must not run.
         let rex = Command::new("/nonexistent/rex");
-        run(rex, Notify::None, &[], &path).unwrap();
-        assert!(!start(Path::new("/nonexistent/rexroster"), &[], &path).unwrap());
+        run(rex, Notify::None, &[], from_ref(&path)).unwrap();
+        // Nor does `start` try to, or clear the log of the one that runs.
+        let log = path.with_extension("log");
+        std::fs::write(&log, "warn: x\n").unwrap();
+        // Not even when a suspended one holds the start lock.
+        let _starting = Lock::try_acquire(&path.with_extension("starting")).unwrap();
+        let began = Instant::now();
+        assert!(!start(Path::new("/nonexistent/rexroster"), &[], from_ref(&path)).unwrap());
+        assert!(began.elapsed() < Duration::from_secs(1), "waited");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "warn: x\n");
     }
 
     #[test]
@@ -1591,7 +1952,8 @@ esac"#,
         let (tx, rx) = mpsc::channel();
         let remotes = [Source::parse("bert:session:away").unwrap()];
         let rex = Command::new("/nonexistent/rex");
-        let err = run_with(rex, Notify::Cases, &remotes, &path, reporter(tx)).unwrap_err();
+        let err =
+            run_with(rex, Notify::Cases, &remotes, from_ref(&path), reporter(tx)).unwrap_err();
         assert!(
             format!("{err:#}").starts_with("running rex do: "),
             "{err:#}"
@@ -1609,7 +1971,8 @@ esac"#,
         let remotes = [Source::parse("bert:session:away").unwrap()];
         let mut rex = Command::new("sh");
         rex.args(["-c", "exit 3", "rex"]);
-        let err = run_with(rex, Notify::Cases, &remotes, &path, reporter(tx)).unwrap_err();
+        let err =
+            run_with(rex, Notify::Cases, &remotes, from_ref(&path), reporter(tx)).unwrap_err();
         assert_eq!(format!("{err:#}"), "rex do ended: exit status: 3");
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(10)).unwrap(),
@@ -1654,7 +2017,7 @@ esac"#,
             let signal = stream.wait().unwrap().signal();
             let _ = tx.send((source.name().to_owned(), held, signal));
         };
-        run_with(rex, Notify::Cases, &remotes, &path, follow).unwrap();
+        run_with(rex, Notify::Cases, &remotes, from_ref(&path), follow).unwrap();
         let mut got: Vec<_> = (0..2)
             .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
             .collect();
@@ -1674,11 +2037,190 @@ esac"#,
     fn start_reports_an_exe_that_will_not_start() {
         let dir = lock::temp_dir("watch-start-fail");
         let path = dir.join("watch.lock");
-        let err = start(Path::new("/nonexistent/rexroster"), &[], &path).unwrap_err();
+        let err = start(Path::new("/nonexistent/rexroster"), &[], from_ref(&path)).unwrap_err();
         assert!(
-            format!("{err:#}").starts_with("starting /nonexistent/rexroster watch: "),
+            format!("{err:#}")
+                .starts_with("couldn't start the watcher: starting /nonexistent/rexroster watch: "),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn start_says_why_a_watcher_ended_at_once() {
+        let dir = lock::temp_dir("watch-start-dies");
+        lock::make_dir(&dir).unwrap();
+        let (path, exe) = (dir.join("watch.lock"), dir.join("rexroster"));
+        let start = || start(&exe, &[], from_ref(&path));
+        for (says, why) in [
+            ("warn: x\nError: no server\nTo run one, do y\n", "no server"),
+            (
+                "rexroster: running rex do: gone\n\n",
+                "rexroster: running rex do: gone",
+            ),
+            ("", "it ended: exit status: 4"),
+        ] {
+            sh_script(&exe, &format!("printf '%s' '{says}' >&2; exit 4"));
+            assert_eq!(
+                format!("{:#}", start().unwrap_err()),
+                format!("couldn't start the watcher: {why}")
+            );
+        }
+        // False if it waits on until this one ends.
+        sh_script(&exe, "echo 'listening: 5 handlers' >&2; sleep 5");
+        assert!(start().unwrap());
+    }
+
+    #[test]
+    fn start_gives_up_on_a_watcher_that_neither_runs_nor_ends() {
+        // As the README says.
+        assert_eq!(STARTING, Duration::from_secs(2));
+        let dir = lock::temp_dir("watch-start-slow");
+        lock::make_dir(&dir).unwrap();
+        let (path, exe) = (dir.join("watch.lock"), dir.join("rexroster"));
+        sh_script(&exe, "echo 'warn: slow' >&2; sleep 5");
+        let limit = Duration::from_millis(100);
+        let began = Instant::now();
+        let err = start_within(&exe, &[], from_ref(&path), limit).unwrap_err();
+        assert!(began.elapsed() >= limit, "{:?}", began.elapsed());
+        let log = path.with_extension("log");
+        let want = format!("the watcher isn't up yet; see {}", log.display());
+        assert_eq!(format!("{err:#}"), want);
+        // It goes on, and what it says is there to see.
+        let said = || std::fs::read_to_string(&log).unwrap();
+        for _ in 0..1000 {
+            if said().ends_with("slow\n") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(said(), "\nwarn: slow\n");
+    }
+
+    #[test]
+    fn start_copes_with_a_log_it_cannot_read_as_text() {
+        let dir = lock::temp_dir("watch-start-log");
+        lock::make_dir(&dir).unwrap();
+        let (path, exe) = (dir.join("watch.lock"), dir.join("rexroster"));
+        let log = path.with_extension("log");
+        let start = || start(&exe, &[], from_ref(&path));
+        // Cleared in between, as a later start does when this one is slow.
+        let clears = format!(": > '{}'", log.display());
+        sh_script(
+            &exe,
+            &format!(
+                "printf 'warn: \\377\\n' >&2; {clears}; printf 'listening \\377\\n' >&2; sleep 5"
+            ),
+        );
+        assert!(start().unwrap());
+        assert_eq!(std::fs::read(&log).unwrap(), b"listening \xff\n");
+        sh_script(&exe, "printf 'warn: \\377\\nlistening\\n' >&2; sleep 5");
+        assert!(start().unwrap());
+        let long = "x".repeat(1000);
+        sh_script(
+            &exe,
+            &format!("printf 'Error: a\\377\\033[31mb\\a{long}\\n' >&2; exit 1"),
+        );
+        let err = format!("{:#}", start().unwrap_err());
+        assert!(err.contains(": a\u{fffd}[31mbxxx"), "{err}");
+        assert!(err.len() < 400, "{err}");
+
+        // Nor one that can't be written.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        // No error if it waits on until this one ends.
+        sh_script(&exe, "echo 'listening' >&2; sleep 1");
+        let err = format!("{:#}", start().unwrap_err());
+        assert!(
+            err.starts_with("can't tell whether the watcher started: "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn start_does_not_wait_for_ever_for_another_one() {
+        let dir = lock::temp_dir("watch-start-stuck");
+        let path = dir.join("watch.lock");
+        let _starting = Lock::acquire(&path.with_extension("starting")).unwrap();
+        let (exe, limit) = (Path::new("/nonexistent/x"), Duration::from_millis(50));
+        let began = Instant::now();
+        let err = start_within(exe, &[], from_ref(&path), limit).unwrap_err();
+        // Longer than the other one may take.
+        assert!(began.elapsed() >= limit * 2, "{:?}", began.elapsed());
+        assert!(
+            format!("{err:#}").contains("is still starting it"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn start_looks_again_once_another_one_is_done() {
+        let dir = lock::temp_dir("watch-start-again");
+        let path = dir.join("watch.lock");
+        let starting = Lock::acquire(&path.with_extension("starting")).unwrap();
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| start(Path::new("/nonexistent/x"), &[], from_ref(&path)));
+            std::thread::sleep(Duration::from_millis(200));
+            let _watcher = Lock::acquire(&path).unwrap();
+            drop(starting);
+            assert!(!waits.join().unwrap().unwrap());
+        });
+    }
+
+    #[test]
+    fn run_takes_a_lock_that_was_only_looked_at() {
+        let dir = lock::temp_dir("watch-looked-at");
+        let path = dir.join("watch.lock");
+        let held = Lock::acquire(&path).unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                drop(held);
+            });
+            let rex = Command::new("/nonexistent/rex");
+            run(rex, Notify::None, &[], from_ref(&path)).unwrap_err();
+        });
+    }
+
+    #[test]
+    fn starts_at_the_same_time_each_say_why() {
+        let dir = lock::temp_dir("watch-start-many");
+        lock::make_dir(&dir).unwrap();
+        let (path, exe) = (dir.join("watch.lock"), dir.join("rexroster"));
+        // Each says its own number, and ends well after the next one started.
+        let ran = dir.join("ran");
+        let body = r#"echo x >> "$ran"; echo "Error: no $(wc -l < "$ran" | tr -d ' ')" >&2; sleep 0.4; exit 4"#;
+        sh_script(&exe, &format!("ran='{}'; {body}", ran.display()));
+        let start = || format!("{:#}", start(&exe, &[], from_ref(&path)).unwrap_err());
+        std::thread::scope(|s| {
+            let first = s.spawn(start);
+            for _ in 0..1000 {
+                if ran.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let second = start();
+            assert_eq!(first.join().unwrap(), "couldn't start the watcher: no 1");
+            assert_eq!(second, "couldn't start the watcher: no 2");
+        });
+    }
+
+    #[test]
+    fn a_note_goes_only_when_a_start_saw_the_watcher_run() {
+        let dir = lock::temp_dir("watch-note");
+        lock::make_dir(&dir).unwrap();
+        let pin = dir.join("pin-1");
+        let text = || noted(&pin).map(|(_, text)| text);
+        note(&pin, &Err(anyhow::anyhow!("no")));
+        note(&pin, &Ok(false));
+        assert_eq!(text().as_deref(), Some("no"));
+        note(&pin, &Ok(true));
+        assert_eq!(text(), None);
+        // Not where others can write.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        note(&pin, &Err(anyhow::anyhow!("no")));
+        assert_eq!(text(), None);
     }
 
     #[test]
@@ -1698,7 +2240,7 @@ esac"#,
             ),
         );
         let args = ["--source".to_owned(), "bert:session:away".to_owned()];
-        assert!(start(&exe, &args, &path).unwrap());
+        assert!(!start(&exe, &args, from_ref(&path)).unwrap());
         // The probe is let go: the new watcher takes the lock itself.
         assert!(lock::freed(&path));
         let got = (0..1000)
@@ -1862,23 +2404,32 @@ exit {code}"#,
         // A `cases` that hangs, and a wrapper whose child does, holding
         // stdout open.
         for (name, body) in [
-            ("hung", "echo $$ > \"$0.pid\"\nexec sleep 30"),
-            ("wrapper", "sleep 30 &\necho $! > \"$0.pid\"\nwait"),
+            ("hung", "echo $$ > \"$0.$1\"\nexec sleep 30"),
+            ("wrapper", "sleep 30 &\necho $! > \"$0.$1\"\nwait"),
         ] {
+            sh_script(&dir.join(name), body);
+        }
+        let ends = |name: &str, call: &str| {
             let bin = dir.join(name);
-            sh_script(&bin, body);
             let cases = cases_for(bin.clone(), Duration::from_secs(1));
             let t = Instant::now();
-            assert_eq!(cases.open("w", None), Opened::Unknown, "{name}");
-            assert!(!cases.withdraw("c-1"));
-            assert!(
-                t.elapsed() < Duration::from_secs(4),
-                "{name}: {:?}",
-                t.elapsed()
-            );
+            match call {
+                "open" => assert_eq!(cases.open("w", None), Opened::Unknown, "{name}"),
+                _ => assert!(!cases.withdraw("c-1"), "{name}"),
+            }
+            let took = t.elapsed();
+            assert!(took < Duration::from_secs(3), "{name} {call}: {took:?}");
             // Ended, with its children.
-            assert!(gone(&bin.with_extension("pid")), "{name}");
-        }
+            assert!(gone(&bin.with_extension(call)), "{name} {call}");
+        };
+        // At the same time, as each takes the whole second.
+        std::thread::scope(|s| {
+            for name in ["hung", "wrapper"] {
+                for call in ["open", "withdraw"] {
+                    s.spawn(move || ends(name, call));
+                }
+            }
+        });
     }
 
     fn away() -> Source {
@@ -2418,6 +2969,300 @@ exit {code}"#,
         assert_eq!(opens(), 6);
     }
 
+    /// Rex removes `ids` of `block:w`.
+    fn removed(ids: &[&str], why: Removal) -> Event {
+        Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: ids.iter().map(|id| (*id).into()).collect(),
+            why,
+        }
+    }
+
+    /// `block:w` has these records, by id and state, and no other.
+    fn records(rex: &crate::rex::fake::Fake, records: &[(&str, &str)]) {
+        let record = |(id, state): &(&str, &str)| {
+            let app = if *id == "meta" {
+                "rexlead"
+            } else {
+                "claude-code"
+            };
+            json!({"id": id, "app": app, "state": state, "msg": "Allow push?"})
+        };
+        let records: Vec<_> = records.iter().map(record).collect();
+        rex.on("block:w program_status", json!({"records": records}));
+    }
+
+    /// `block:w` has as many records as Rex keeps, none of them its own.
+    fn full(rex: &crate::rex::fake::Fake) {
+        let ids: Vec<_> = (0..RECORDS).map(|i| format!("s{i}")).collect();
+        let subs: Vec<_> = ids.iter().map(|id| (id.as_str(), "working")).collect();
+        records(rex, &subs);
+    }
+
+    const OPENED: &str = "open bert/docs: Allow push?";
+
+    #[test]
+    fn an_evicted_record_holds_until_the_program_ends() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta"], Removal::Evicted));
+        // Read before the watcher hears that the next one went too.
+        full(&rex);
+        n.refresh(true).unwrap();
+        n.apply(removed(&[""], Removal::Evicted));
+        records(&rex, &[]);
+        n.apply(removed(&["sub"], Removal::Cleared));
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED]);
+        n.apply(removed(&["sub"], Removal::Ended));
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
+    #[test]
+    fn an_evicted_record_holds_only_for_its_own_prompt() {
+        use crate::rex::fake::Fake;
+        for event in [root("block:w", "working"), removed(&[""], Removal::Cleared)] {
+            let (rex, cases) = (Fake::default(), FakeCases::default());
+            blocked_worker(&rex, "docs");
+            let mut n = Notifier::new(away(), &rex, &cases);
+            n.refresh(true).unwrap();
+            n.apply(removed(&["meta", ""], Removal::Evicted));
+            records(&rex, &[("sub", "working")]);
+            n.apply(event);
+            assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+        }
+    }
+
+    #[test]
+    fn a_worker_whose_mark_was_evicted_stays_one() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-mark");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        worker(&rex, "docs", "working");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta"], Removal::Evicted));
+        n.apply(root("block:w", "done"));
+        n.apply(removed(&[""], Removal::Evicted));
+        records(&rex, &[("sub", "done")]);
+        n.refresh(true).unwrap();
+        // Also for the next watcher.
+        drop(n);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        assert!(cases.log.borrow().is_empty());
+        n.apply(root("block:w", "blocked"));
+        assert_eq!(*cases.log.borrow(), [OPENED]);
+    }
+
+    /// `block:w` blocks on a prompt of the program `pid`.
+    fn prompt_of(pid: u64) -> Event {
+        let mut event = root("block:w", "blocked");
+        if let Event::Status { record, .. } = &mut event {
+            record.pid = Some(pid);
+        }
+        event
+    }
+
+    #[test]
+    fn another_program_is_no_worker_once_the_mark_was_evicted() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-other");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        worker(&rex, "docs", "working");
+        let start = || {
+            let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+            n.refresh(true).unwrap();
+            n
+        };
+        let mut n = start();
+        n.apply(prompt_of(2));
+        n.apply(removed(&["meta"], Removal::Evicted));
+        n.apply(removed(&[""], Removal::Ended));
+        let both = [OPENED, "withdraw case-1"];
+        assert_eq!(*cases.log.borrow(), both);
+        records(&rex, &[]);
+        // Also for the next watcher.
+        drop(n);
+        let mut n = start();
+        n.apply(prompt_of(9));
+        assert_eq!(*cases.log.borrow(), both);
+        // The worker was only suspended.
+        n.apply(prompt_of(2));
+        assert_eq!(cases.log.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_block_with_many_records_is_not_a_worker_for_that() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        worker(&rex, "docs", "working");
+        full(&rex);
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(prompt_of(2));
+        n.apply(prompt_of(2));
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_mark_that_was_taken_back_stays_so_for_the_next_watcher() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-untagged");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&[""], Removal::Evicted));
+        n.apply(removed(&["meta"], Removal::Cleared));
+        drop(n);
+        records(&rex, &[("", "blocked")]);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
+    #[test]
+    fn a_mark_that_was_evicted_does_not_hold_a_prompt() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        // Evicted and set again, the root counts like any other.
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        n.apply(root("block:w", "blocked"));
+        // It is taken back while the stream is down.
+        records(&rex, &[("sub", "working")]);
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
+    #[test]
+    fn a_full_set_of_records_shows_an_eviction_that_was_not_heard() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        full(&rex);
+        n.refresh(true).unwrap();
+        records(&rex, &[]);
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED]);
+    }
+
+    #[test]
+    fn an_evicted_prompt_whose_case_did_not_open_gets_one_from_the_next_watcher() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-unopened");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        *cases.open.borrow_mut() = Some(Opened::Failed);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        drop(n);
+        records(&rex, &[("sub", "working")]);
+        *cases.open.borrow_mut() = None;
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        assert_eq!(*cases.log.borrow(), [OPENED, OPENED]);
+    }
+
+    #[test]
+    fn a_case_taken_over_holds_when_its_record_goes_before_the_first_read() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-unread");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        Notifier::new(away(), &rex, &cases)
+            .with_state(path.clone())
+            .refresh(true)
+            .unwrap();
+        rex.fail("block:w program_status");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        rex.heal();
+        records(&rex, &[("sub", "working")]);
+        n.blocks.get_mut("block:w").unwrap().retry_after = None;
+        n.reread_due();
+        assert_eq!(*cases.log.borrow(), [OPENED]);
+    }
+
+    #[test]
+    fn a_pane_that_is_no_worker_is_none_for_the_next_watcher() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-no-worker");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        records(&rex, &[("", "blocked")]);
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&[""], Removal::Evicted));
+        drop(n);
+        rex.fail("block:w program_status");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path);
+        n.refresh(true).unwrap();
+        n.apply(root("block:w", "blocked"));
+        assert!(cases.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_removal_counts_before_a_late_read() {
+        use crate::rex::fake::Fake;
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases);
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        rex.fail("block:w program_status");
+        n.refresh(true).unwrap();
+        rex.heal();
+        records(&rex, &[]);
+        n.blocks.get_mut("block:w").unwrap().retry_after = None;
+        n.apply(removed(&[""], Removal::Cleared));
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
+    #[test]
+    fn the_next_watcher_knows_of_an_evicted_record() {
+        use crate::rex::fake::Fake;
+        let dir = lock::temp_dir("watch-evicted-restart");
+        lock::make_dir(&dir).unwrap();
+        let path = dir.join("state.json");
+        let (rex, cases) = (Fake::default(), FakeCases::default());
+        blocked_worker(&rex, "docs");
+        let mut n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+        n.refresh(true).unwrap();
+        n.apply(removed(&["meta", ""], Removal::Evicted));
+        records(&rex, &[("sub", "idle")]);
+        for _ in 0..2 {
+            drop(n);
+            n = Notifier::new(away(), &rex, &cases).with_state(path.clone());
+            n.refresh(true).unwrap();
+            assert_eq!(*cases.log.borrow(), [OPENED]);
+        }
+        n.apply(root("block:w", "working"));
+        assert_eq!(*cases.log.borrow(), [OPENED, "withdraw case-1"]);
+    }
+
     #[test]
     fn another_prompt_does_not_wait_for_the_last_ones_retry() {
         use crate::rex::fake::Fake;
@@ -2545,6 +3390,7 @@ exit {code}"#,
             let sent = SentCases(cases_tx);
             let mut notifier = Notifier::new(away(), &cli, &sent).with_streams(&follower);
             notifier.slow = Duration::ZERO;
+            notifier.pause = Duration::from_millis(100);
             follow_remote_with(&follower, &cli, notifier, RETRY);
         });
         // Long before a failed read would be tried again.
@@ -3469,6 +4315,69 @@ end
              |floated b: q|open b: q|withdraw case-1|log: cases withdraw failed for case-1, trying again within 30 s: locked|withdraw case-1",
         ),
         (
+            "an evicted record still holds, whatever becomes of the others",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); blocks.a.records = {}; remove("a", { "sub" }, "clear"); tick(); tick(); where("a")
+               set("a", "working")"#,
+            "floated a: p|open a: p|a is placed|sank a|withdraw case-1",
+        ),
+        (
+            "until its program ends",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); blocks.a.records = {}; remove("a", { "sub" }, "foreground")
+               set("a", "blocked", "p"); evict("a"); blocks.a.records = {}; remove("a", { "sub" }, "child_exited")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1|floated a: p|open a: p|sank a|withdraw case-2",
+        ),
+        (
+            "the next watcher knows of an evicted record",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); start(); start(); where("a"); set("a", "working")"#,
+            "floated a: p|open a: p|a is placed|sank a|withdraw case-1",
+        ),
+        (
+            "one that was evicted once is not held for a later prompt that is over",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); set("a", "blocked", "p"); start(); blocks.a.records = {}; remove("a", { "" }, "clear")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "nor after an event that came before it was evicted again",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a")
+               run_handler(handlers["terminal.program_status_changed"], { session_id = "s1", block_id = "a" }, { record = { state = "working" } }); evict("a")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "nor after a watcher saw it set again",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); blocks.a.records = { { state = "blocked", msg = "p" } }; start()
+               blocks.a.records = {}; remove("a", { "" }, "clear")"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "nor by a watcher that starts after it was set again and removed",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); set("a", "blocked", "p"); kill(); blocks.a.records = {}; start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "nor is one lost that goes before Rex says which run it is in",
+            r#"block("a", "s1", "blocked", "p"); start(); broken = { ["server.status"] = true }; start(); evict("a"); broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|a is placed",
+        ),
+        (
+            "nor by one that heard of that before Rex said which run it is in",
+            r#"block("a", "s1", "blocked", "p"); start(); evict("a"); broken = { ["server.status"] = true }; start()
+               run_handler(handlers["terminal.program_status_changed"], { session_id = "s1", block_id = "a" }, { record = { state = "working" } })
+               blocks.a.records = {}; broken = {}; tick()"#,
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|sank a|withdraw case-1",
+        ),
+        (
+            "nor after it was set again before the watcher heard",
+            r#"block("a", "s1", "blocked", "p"); start(); remove("a", { "" }, "evicted"); kill(); blocks.a.records = {}; start()"#,
+            "floated a: p|open a: p|sank a|withdraw case-1",
+        ),
+        (
+            "one that went while no watcher ran shows by how many are left",
+            r#"block("a", "s1", "blocked", "p"); start(); kill()
+               local subs = {}; for i = 1, 64 do subs[i] = { id = "s" .. i, state = "working" } end; blocks.a.records = subs
+               start(); where("a"); blocks.a.records = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|a is placed|a is placed",
+        ),
+        (
             "one that failed to withdraw is kept while another is withdrawn",
             r#"block("a", "s1", "blocked", "p"); block("b", "s1", "blocked", "q"); start(); broken = { withdraw = { ok = false, code = 1, stderr = "locked" } }
                set("a", "working"); broken = {}; set("b", "working"); tick()"#,
@@ -3966,6 +4875,7 @@ local doing = {
   end, tick },
   ["moving on after a slow open"] = { function() slow_cases = 1.5; floated() end, function() set("a", "working") end },
   ["withdrawing after the pause"] = { function() slow_cases = 1.5; floated(); set("a", "working") end, tick },
+  ["losing its record to others"] = { floated, function() evict("a") end },
   ["starting on another prompt"] = { function() floated("m"); kill(); set("a", "blocked", "o") end, start },
   ["starting on another prompt, hidden"] = { function()
     floated("m"); kill(); set("a", "blocked", "o"); blocks.a.placement, blocks.a.layer = "detached", nil

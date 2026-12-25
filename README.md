@@ -34,7 +34,7 @@ To start a worker, the lead runs this from its own pane:
 rexroster spawn "$REX_BLOCK" fix-login --task "fix the login redirect" --cwd ~/dev/app -- "$(command -v claude)" "…"
 ```
 
-This starts the worker as a detached block and opens the roster if it isn't open already. The roster closes itself when the last worker's block closes. It also starts the [watcher](#the-watcher), which brings a worker into view when it is waiting on a prompt.
+This starts the worker as a detached block and opens the roster if it isn't open already. The roster closes itself once the last worker's block has closed; a detached block that isn't tagged as a worker may be one still starting, and holds it open for up to 30 s after the roster first saw it. It also starts the [watcher](#the-watcher), which brings a worker into view when it is waiting on a prompt.
 
 ## Commands
 
@@ -183,16 +183,18 @@ rex do roster_show_worker block=fix-login   # a block id or label
 `rexroster watch` floats a detached worker into view when it is waiting on you, and puts it back when it moves on:
 
 - When a detached block's own status record turns `blocked` (for example a Claude Code permission prompt), the watcher moves it into its session's active window as a large floating pane.
-- When the record turns to any other state, or goes away, the watcher detaches the block again. A sub-task record going away (a Claude Code subagent finishing, say) changes nothing. If the block closed, there is nothing to do.
+- When the record turns to any other state, or goes away, the watcher detaches the block again. A sub-task record going away (a Claude Code subagent finishing, say) changes nothing. Rex keeps a limited number of records for each block, and drops the oldest when there are more. A record lost that way still counts: the block stays in view until its record is set again, Rex says that its program ended, or it closes. If the program ends while no watcher runs, or leaves only idle or done records, the watcher doesn't learn of it, so hide the pane yourself then. If the block closed, there is nothing to do.
 - Blocks that are already in a window are left alone.
 - If the session has no window, or Rex can't move the block, the worker can't float yet. With `notify = "cases"` it gets its case all the same. With `notify = "none"` only a line in the watcher's log says so, so run `rexroster watch` in a terminal to see it. The worker floats once the session has a window.
 - When the watcher starts, it floats the detached blocks that are blocked already.
 
 It watches every session on the Rex server, including ones created later. Workers on other servers can't float; see [Remote sources](#remote-sources). The work is done by a Lua script built into the binary ([`lua/blocked-float.lua`](lua/blocked-float.lua)). The watcher replaces itself with `rex do -e <script> --all`, so in a process list it shows as `rex do`.
 
-`open` and `spawn` start the watcher in the background, in its own session with no terminal, so closing the shell or the roster does not stop it. Set `watch = false` in the config to turn this off.
+`open` and `spawn` start the watcher in the background, in its own session with no terminal, so closing the shell or the roster does not stop it. If the watcher can't start, ends at once or isn't up within 2 seconds, they say so on stderr, and the lead's roster shows it on its bottom line until you press a key. Set `watch = false` in the config to turn this off.
 
-Only one watcher runs per user per Rex server. It holds a lock file in `$XDG_RUNTIME_DIR/rexroster/`, or in `rexroster-<uid>/` under the temp directory when `XDG_RUNTIME_DIR` is not set, for as long as it runs. A second watcher finds the lock taken and exits. The lock goes when the process ends, however it ends. rexroster refuses a lock directory that another user owns or can open.
+Only one watcher runs per user per Rex server, whether `REX_SERVER` is unset or names a local one as a path, as `unix://…` or through a symlink. With it unset, this needs `XDG_RUNTIME_DIR` or `REX_RUNTIME_DIR` set, as rexroster only then knows which socket Rex uses. The watcher holds a lock file in `$XDG_RUNTIME_DIR/rexroster/`, or in `rexroster-<uid>/` under the temp directory when `XDG_RUNTIME_DIR` is not set, for as long as it runs. A second watcher finds the lock taken and exits. The lock goes when the process ends, however it ends. rexroster refuses a lock directory that another user owns or can open.
+
+What a watcher in the background prints on stderr goes to `watch-….log` beside the lock, and the next one that starts clears it.
 
 Beside the lock, the watcher keeps a `watch-….json` file of the blocks it floated and the cases it opened, and one more file for each remote source. The next watcher on the same Rex server starts from those files:
 
@@ -206,7 +208,7 @@ The cases of a remote source wait until a watcher follows that source again. Wit
 
 If the config file can't be parsed, `open` and `spawn` print a warning and don't start the watcher, and `rexroster watch` stops with the error.
 
-The watcher runs until the Rex server goes away or the process is killed. It reads `notify` and `sources` when it starts, so restart it after changing either: kill the `rex do` process, and the next `open` or `spawn` starts a new one. With `notify = "cases"` and remote sources, the watcher is a `rexroster watch` process with `rex do` as its child; kill the `rexroster watch` one (on Linux its children end with it; elsewhere kill its `rex do` and `rex … events` children too).
+The watcher runs until the Rex server goes away or the process is killed. It reads `notify` and `sources` when it starts, so restart it after changing either: kill the `rex do` process, and once it has ended, the next `open` or `spawn` starts a new one. It ends within a moment, or after up to 10 seconds if a `cases` call is running (on Linux, `tail --pid=<pid> -f /dev/null` waits for it). With `notify = "cases"` and remote sources, the watcher is a `rexroster watch` process with `rex do` as its child; kill the `rexroster watch` one (on Linux its children end with it; elsewhere kill its `rex do` and `rex … events` children too).
 
 ### Notifications
 

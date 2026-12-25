@@ -131,7 +131,9 @@ rex api call block.close "$(jq -nc --arg s "$REX_SESSION" --arg b <block_id> \
 
 This ends the program in the block. The roster keeps `done` workers listed
 until their block closes or their program exits, and exits by itself once its
-list is empty.
+list is empty. A detached block that isn't tagged as anyone's worker may be one
+still starting, so it holds that exit for up to 30 s after the roster first saw
+it.
 
 ## Bring the roster back
 
@@ -178,7 +180,7 @@ rexroster events "$REX_BLOCK" --reports <dir>
 
 | Line | Means |
 | --- | --- |
-| `<name> ready` | a new worker reached its prompt: brief it. When `events` starts without saved state, it means only that the worker is at its prompt, `idle`: if you may have briefed it already, read its screen first |
+| `<name> ready` | a new worker reached its prompt: brief it. One that has already finished a turn by then gets a `done` line instead. When `events` starts without saved state, `ready` means only that the worker is at its prompt, `idle`: if you may have briefed it already, read its screen first |
 | `<name> done: <first line> (<path>)` | it stopped, and wrote that report this turn |
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
@@ -192,24 +194,31 @@ working, so a long review is not a stop. With `--reports`, have each worker
 write its final report to `<dir>/<name>#<n>.md`, first line the verdict, and
 not send it as a message: the stop line then carries the verdict, and one
 turn wakes you once. Start it after your first `spawn`; it exits by itself,
-status 0, once you have no workers left. A block whose status Rex fails to
-give may be a worker: it is asked again, after a second and then ever less
-often, and holds that exit for up to a minute (five while slow calls to other
-blocks keep it from being asked again), or until it closes if it was a worker
+status 0, once you have no workers left. Just before, it asks Rex once more what
+blocks there are, and stays for up to a minute while a source is down or can't
+say. A detached block that isn't tagged as anyone's worker may be one still
+starting, so it holds that exit for up to 30 s after `events` first saw it. A
+block whose status Rex fails to give may be a worker: it is asked again, after a
+second and then ever less often, and holds that exit for up to a minute (five
+while slow calls to other blocks keep it from being asked again), or until it
+closes if it was a worker
 when last known. A line `rexroster events: the rex event stream ended`
 and status 1 means the Rex server went away. A stop line
 waits until the worker has stayed stopped for 10 s, so a subagent starting or
 finishing does not wake you. With `--reports`, it keeps what it knew in
 `<dir>/.rexroster-events.json`, so after a restart (say, a monitor timeout) it
-prints the stops and closes it missed, once, and repeats no line it already
-printed, a worker still blocked included. Without `--reports`, a restart
-reports the workers already blocked or in error, and prints `ready` again for
-each one that is `idle`. Claude Code is that before its first turn, but also
-after `/clear`, after a turn that was interrupted and when Rex resumed it after
-a server restart; after a normal turn it is `done`. So read the screen of a
-worker you may have briefed before you brief it again. A restart also repeats
-`no status yet` for a worker that still waits so and whose status, the record
-that names you, is there.
+prints the stops, prompts and closes it missed, once, and repeats no line it
+already printed, a worker still blocked on the same prompt included. Of several
+turns a worker finished meanwhile, it reports the last, and none if the worker
+is in another turn by then or was interrupted. A worker that had finished a turn
+before the very first start, and is `done`, gets no line. Without `--reports`, a
+restart reports the workers already blocked or in error, and prints `ready`
+again for each one that is `idle`. Claude Code is that before its first turn,
+but also after `/clear`, after a turn that was interrupted and when Rex resumed
+it after a server restart; after a normal turn it is `done`. So read the screen
+of a worker you may have briefed before you brief it again. A restart also
+repeats `no status yet` for a worker that still waits so and whose status, the
+record that names you, is there.
 
 Claude Code clears a worker's status, the record that names you included, when
 its "trust this folder" prompt is answered and when it exits. A running
