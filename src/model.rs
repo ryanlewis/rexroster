@@ -39,6 +39,12 @@ const UNTRIED_GRACE_SECS: u64 = 300;
 /// `open` runs right after the first `spawn`, before its meta record lands.
 pub const STARTUP_GRACE_SECS: u64 = 30;
 
+/// How long a program that cleared its records may take to set a root record
+/// before it counts as ended. Claude Code clears them both as it exits and as
+/// it goes on from its folder prompt, and took up to 2 s then. A worker whose
+/// program ended stays as long, as its block may be about to close.
+const END_GRACE_SECS: u64 = 10;
+
 /// How long a worker of an earlier run may hold no records before it is given
 /// up. After a restart, Rex brings its block back as a shell and then resumes
 /// the program in it; Claude Code took up to 3 s to set a record.
@@ -75,6 +81,8 @@ pub struct Meta {
     pub task: Option<String>,
     /// The worker's working directory, when its record carries one.
     pub cwd: Option<String>,
+    /// The app its last root record named. Not in the record: noted since.
+    pub app: Option<String>,
 }
 
 impl Meta {
@@ -96,11 +104,12 @@ impl Meta {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            app: v["app"].as_str().map(str::to_owned),
         })
     }
 
     pub fn to_json(&self) -> Value {
-        json!({"lead": self.lead, "task": self.task, "cwd": self.cwd})
+        json!({"lead": self.lead, "task": self.task, "cwd": self.cwd, "app": self.app})
     }
 }
 
@@ -213,6 +222,16 @@ impl Retry {
     }
 }
 
+/// What is known of a worker's program having ended.
+#[derive(Debug, Clone, Copy)]
+struct End {
+    /// When the block stops being a worker, in Unix seconds.
+    forget: u64,
+    /// Whether it did end. A program that cleared its records may run on,
+    /// which a root record before `forget` shows.
+    sure: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct Block {
     label: String,
@@ -229,9 +248,9 @@ struct Block {
     /// When a read first found no records to go with `recalled`, in Unix
     /// seconds.
     vacant: Option<u64>,
-    /// Whether the program cleared its root record, and nothing since says
-    /// whether it runs on.
-    cleared: bool,
+    /// Set once its program ended, or may have, until a meta record names a
+    /// lead again.
+    end: Option<End>,
     /// When the effective state last changed, in Unix seconds.
     since: Option<u64>,
     /// See [`Row::changed`].
@@ -259,6 +278,29 @@ impl Block {
     fn awaited(&self, now: u64) -> bool {
         let waits = |t| now.saturating_sub(t) < RESUME_GRACE_SECS;
         self.recalled.is_some() && self.vacant.is_none_or(waits)
+    }
+
+    /// Whether what runs there now, if anything, is not the worker's program.
+    fn ended(&self, now: u64) -> bool {
+        self.end.is_some_and(|e| e.sure || now >= e.forget)
+    }
+
+    /// Whether it was a worker and is none now that its program ended.
+    fn forgotten(&self, now: u64) -> bool {
+        self.end.is_some_and(|e| now >= e.forget)
+    }
+
+    /// Rex removed the records `ids`, as the program asked if `clear`.
+    fn remove_records(&mut self, ids: &[String], clear: bool, now: u64) {
+        for id in ids {
+            self.remove_record(id, now, Some(now));
+        }
+        let main = ids.iter().any(|id| matches!(id.as_str(), "" | "meta"));
+        if main && self.meta.is_some() && !self.ended(now) {
+            let forget = now + END_GRACE_SECS;
+            let sure = !clear;
+            self.end = Some(End { forget, sure });
+        }
     }
 
     /// The root record's state, except that an idle or done root shows its
@@ -303,11 +345,22 @@ impl Block {
     }
 
     fn set_record(&mut self, id: String, record: Record, now: u64, changed: Option<u64>) {
+        let named = (id == "meta").then(|| Meta::from_record(&record));
+        if let Some(meta) = named.flatten() {
+            (self.meta, self.recalled, self.end) = (Some(meta), None, None);
+        } else if self.ended(now) {
+            // Another program's.
+            return;
+        }
         let awaited = self.awaited(now);
         let recalled = self.recalled.take().filter(|_| awaited);
-        let named = (id == "meta").then(|| Meta::from_record(&record)).flatten();
-        self.meta = named.or(self.meta.take()).or(recalled);
-        self.cleared &= !matches!(id.as_str(), "" | "meta");
+        self.meta = self.meta.take().or(recalled);
+        if id.is_empty() {
+            self.end = None;
+            if let Some(meta) = &mut self.meta {
+                meta.app = Some(record.app.clone());
+            }
+        }
         self.track(record.updated_at.unwrap_or(now), changed, |b| {
             b.records.insert(id, record);
         });
@@ -318,7 +371,9 @@ impl Block {
     /// set, and a block left with none is nobody's worker. Without, only
     /// records the block hasn't got are set, as an event may already have
     /// brought a newer one.
-    fn load_records(&mut self, records: Vec<(String, Record)>, now: u64, all: bool) {
+    fn load_records(&mut self, mut records: Vec<(String, Record)>, now: u64, all: bool) {
+        // It says whose the others are.
+        records.sort_by_key(|(rid, _)| rid != "meta");
         if all {
             let gone: Vec<String> = self
                 .records
@@ -377,9 +432,8 @@ pub struct Row {
     pub task: Option<String>,
     /// The meta record that made it our worker.
     pub meta: Meta,
-    /// Whether it is `starting` because its program cleared its records,
-    /// which it does both when it ends and when it runs on.
-    pub cleared: bool,
+    /// Set once its program ended, or with `false` may have.
+    pub exited: Option<bool>,
     /// The source the worker runs in, for a worker outside the lead's own
     /// session: see [`crate::source::Source::name`].
     pub host: Option<String>,
@@ -513,17 +567,12 @@ impl Model {
             }
             Event::StatusRemoved { block, ids, clear } => {
                 if let Some(b) = self.blocks.get_mut(&block) {
-                    for id in ids {
-                        if id.is_empty() {
-                            b.cleared = clear;
-                        }
-                        b.remove_record(&id, now, Some(now));
-                    }
+                    b.remove_records(&ids, clear, now);
                 }
                 Needs::default()
             }
         };
-        self.note_workers();
+        self.note_workers(now);
         needs
     }
 
@@ -551,7 +600,7 @@ impl Model {
             self.read(rex, session, &id, now, start, all);
         }
         self.listed = true;
-        self.note_workers();
+        self.note_workers(now);
         self.rest(start, now, 1);
         Ok(())
     }
@@ -575,9 +624,9 @@ impl Model {
         // `block_closed` comes.
         let Ok(status) = status else {
             block.fetched = false;
-            // Without any records it has none to go stale: those that events
-            // bring from here on are fresh.
-            block.stale |= all && !block.records.is_empty();
+            // One with nothing known has nothing to go stale: the records
+            // that events bring from here on are fresh.
+            block.stale |= all && (!block.records.is_empty() || block.meta.is_some());
             block.retry = Some(Retry::after(block.retry, read));
             return;
         };
@@ -585,8 +634,34 @@ impl Model {
         block.fetched = true;
         block.stale = false;
         block.retry = None;
-        block.load_records(status_records(&status), now, replace);
+        let records = status_records(&status);
+        let get = |id: &str| records.iter().find(|(rid, _)| rid == id).map(|(_, r)| r);
+        let (root, meta) = (get("").map(|r| r.app.clone()), get("meta").is_some());
+        // Events were missed, so its program may have ended unseen. A block
+        // with both records is a worker, whatever runs there.
+        let doubtful = (replace || block.recalled.is_some()) && !(meta && root.is_some());
+        let known = block.meta.as_ref().or(block.recalled.as_ref());
+        let known = known.and_then(|m| m.app.clone());
+        block.load_records(records, now, replace);
         block.vacant.get_or_insert(read);
+        let ours = block.meta.as_ref().is_some_and(|m| m.lead == self.lead);
+        if !doubtful || !ours || block.ended(now) {
+            return;
+        }
+        let other = !meta && known.is_some() && root.is_some() && known != root;
+        // Without an answer it stays: losing a worker is worse than listing
+        // one too many.
+        if other
+            || rex
+                .block_call(session, id, "process")
+                .is_ok_and(|p| rex::at_prompt(&p))
+        {
+            block.remove_record("", now, None);
+            block.end = Some(End {
+                forget: now,
+                sure: true,
+            });
+        }
     }
 
     /// After calls made from `start`, when it was `now`: if they were slow,
@@ -636,7 +711,7 @@ impl Model {
                 Some(_) => {}
             }
         }
-        self.note_workers();
+        self.note_workers(now);
         self.rest(start, now, RETRY_REST);
         listed
     }
@@ -682,29 +757,39 @@ impl Model {
         fresh
     }
 
-    fn note_workers(&mut self) {
-        if !self.had_workers && self.has_workers() {
+    fn note_workers(&mut self, now: u64) {
+        if !self.had_workers && self.has_workers(now) {
             self.had_workers = true;
         }
     }
 
-    /// Whether a block's last meta record names our lead. The lead and the
-    /// roster are never in `blocks`, so this is all a worker needs.
-    fn is_ours(&self, b: &Block) -> bool {
-        b.meta.as_ref().is_some_and(|m| m.lead == self.lead)
+    /// Whether a block's last meta record names our lead, and its program
+    /// hasn't ended since. The lead and the roster are never in `blocks`, so
+    /// this is all a worker needs.
+    fn is_ours(&self, b: &Block, now: u64) -> bool {
+        b.meta.as_ref().is_some_and(|m| m.lead == self.lead) && !b.forgotten(now)
     }
 
     /// Whether any of our workers is live.
-    pub fn has_workers(&self) -> bool {
-        self.workers().next().is_some()
+    pub fn has_workers(&self, now: u64) -> bool {
+        self.workers(now).next().is_some()
     }
 
-    fn workers(&self) -> impl Iterator<Item = (&String, &Block)> {
-        self.blocks.iter().filter(|(_, b)| self.is_ours(b))
+    fn workers(&self, now: u64) -> impl Iterator<Item = (&String, &Block)> {
+        let blocks = self.blocks.iter();
+        blocks.filter(move |(_, b)| self.is_ours(b, now))
+    }
+
+    /// The blocks, still open, that are no workers now that their program
+    /// ended.
+    pub fn forgotten(&self, now: u64) -> impl Iterator<Item = &str> {
+        let blocks = self.blocks.iter();
+        let forgotten = blocks.filter(move |(_, b)| b.forgotten(now));
+        forgotten.map(|(id, _)| id.as_str())
     }
 
     pub fn rows(&self, now: u64) -> Vec<Row> {
-        self.workers()
+        self.workers(now)
             .map(|(id, b)| {
                 let root = b.records.get("");
                 let meta = b.meta.clone().unwrap_or_default();
@@ -734,7 +819,7 @@ impl Model {
                     },
                     task,
                     meta,
-                    cleared: b.cleared,
+                    exited: b.end.map(|e| e.sure),
                     host: None,
                 }
             })
@@ -744,10 +829,10 @@ impl Model {
     /// Our workers that sit in a minimized floating layer of `view` (a
     /// `session.view` snapshot). Minimizing a shown worker hides it, so these
     /// get detached.
-    pub fn to_detach(&self, view: &Value) -> Vec<String> {
+    pub fn to_detach(&self, view: &Value, now: u64) -> Vec<String> {
         rex::minimized_blocks(view)
             .into_iter()
-            .filter(|id| self.blocks.get(id).is_some_and(|b| self.is_ours(b)))
+            .filter(|id| self.blocks.get(id).is_some_and(|b| self.is_ours(b, now)))
             .collect()
     }
 
@@ -757,8 +842,9 @@ impl Model {
     }
 
     /// Whether `block` is one of our workers.
-    pub fn holds(&self, block: &str) -> bool {
-        self.blocks.get(block).is_some_and(|b| self.is_ours(b))
+    pub fn holds(&self, block: &str, now: u64) -> bool {
+        let block = self.blocks.get(block);
+        block.is_some_and(|b| self.is_ours(b, now))
     }
 
     /// The blocks that may be workers for all we know: see [`Block::unread`]
@@ -787,7 +873,7 @@ impl Model {
         let mut blocks = self.blocks.values();
         let unread = blocks.any(|b| b.unread() && b.retry.is_some_and(|r| r.holds(now)));
         let done = if self.had_workers {
-            self.workers().next().is_none()
+            !self.has_workers(now)
         } else {
             now.saturating_sub(self.started) >= STARTUP_GRACE_SECS
         };
@@ -1712,8 +1798,9 @@ mod tests {
                     lead: LEAD.into(),
                     task: Some("t".into()),
                     cwd: None,
+                    app: Some("claude-code".into()),
                 },
-                cleared: false,
+                exited: None,
             }]
         );
         // The lead is never asked for its status.
@@ -1926,11 +2013,11 @@ mod tests {
         m.apply(meta("block:theirs", "block:other-lead", None), 0);
         let view: Value =
             serde_json::from_str(include_str!("../testdata/view-minimized.json")).unwrap();
-        assert_eq!(m.to_detach(&view), ["block:mini"]);
+        assert_eq!(m.to_detach(&view, 0), ["block:mini"]);
         // The minimized roster is never detached, even when its own meta
         // record names the lead: its events never reach the model.
         m.apply(meta("block:roster", "block:lead", None), 0);
-        assert_eq!(m.to_detach(&view), ["block:mini"]);
+        assert_eq!(m.to_detach(&view, 0), ["block:mini"]);
 
         // After the detach the block is in no layer, so the next pass finds nothing.
         let after: Value = serde_json::from_str(
@@ -1938,6 +2025,6 @@ mod tests {
                 .replace("\"block:mini\"", "\"block:gone\""),
         )
         .unwrap();
-        assert!(m.to_detach(&after).is_empty());
+        assert!(m.to_detach(&after, 0).is_empty());
     }
 }

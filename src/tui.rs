@@ -825,10 +825,12 @@ impl App<'_> {
     /// Put the pinned label back if a worker renamed the session.
     fn on_label(&mut self, label: &str) {
         let pinned = pin::read(&self.pin);
-        match self
-            .guard
-            .decide(label, pinned.as_deref(), self.model.has_workers(), now())
-        {
+        match self.guard.decide(
+            label,
+            pinned.as_deref(),
+            self.model.has_workers(now()),
+            now(),
+        ) {
             Decision::Keep => {}
             Decision::Revert(to) => {
                 if let Err(err) = pin::rename(self.rex, &self.session, &to) {
@@ -1401,7 +1403,7 @@ impl App<'_> {
 
     /// Show a detached worker as a centred float beside the lead, or hide a shown one.
     fn toggle(&mut self, block: &str) {
-        if let Some(feed) = self.remotes.iter().find(|f| f.model.holds(block)) {
+        if let Some(feed) = self.remotes.iter().find(|f| f.model.holds(block, now())) {
             self.error = Some(format!(
                 "this worker runs on {}; show it there",
                 feed.source.name()
@@ -1410,7 +1412,7 @@ impl App<'_> {
         }
         // Gone since the rows were drawn, as when it closed earlier in the
         // same batch of events: nothing to show or hide.
-        if !self.model.holds(block) {
+        if !self.model.holds(block, now()) {
             return;
         }
         let s = &self.session;
@@ -1446,7 +1448,7 @@ impl App<'_> {
     /// pass finds nothing left to do. Returns the first error.
     fn hide_minimized(&self, view: &Value) -> Result<()> {
         let mut res = Ok(());
-        for block in self.model.to_detach(view) {
+        for block in self.model.to_detach(view, now()) {
             let detached = self.rex.call(
                 "session.detach_block",
                 json!({ "session_id": self.session, "block_id": block }),
@@ -1973,7 +1975,7 @@ mod tests {
             task: None,
             host: None,
             meta: Meta::default(),
-            cleared: false,
+            exited: None,
         }
     }
 
@@ -2557,7 +2559,7 @@ mod tests {
             task: None,
             host: None,
             meta: Meta::default(),
-            cleared: false,
+            exited: None,
         }
     }
 
@@ -2679,6 +2681,9 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "starting");
         assert_eq!(rows[0].task.as_deref(), Some("t"));
+        // With no new root record its program has ended.
+        assert!(a.rows(now() + 11).is_empty());
+        assert!(a.done(now() + 11));
         // It lists the block again, and closes with it.
         a.model.refresh(&local, "s", now()).unwrap();
         assert!(!a.done(now()));

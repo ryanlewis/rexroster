@@ -223,11 +223,11 @@ mod tests {
         assert_eq!(lists(&rex), 4);
         // Other events don't; nor do those of a stopped stream.
         tag(&mut feed, 0);
-        assert!(feed.model.holds("block:w"));
+        assert!(feed.model.holds("block:w", 3));
         assert!(!feed.take(0, Some(Event::BlockClosed("block:w".into(), None)), 0));
-        assert!(feed.model.holds("block:w"));
+        assert!(feed.model.holds("block:w", 3));
         assert!(!feed.take(1, Some(Event::BlockClosed("block:w".into(), None)), 0));
-        assert!(!feed.model.holds("block:w"));
+        assert!(!feed.model.holds("block:w", 3));
         assert_eq!(lists(&rex), 4);
     }
 

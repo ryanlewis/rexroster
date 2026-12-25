@@ -9,9 +9,9 @@
 //! blocked or in error, a new worker ready for its brief, a worker's program
 //! exited, a worker's block closed.
 //! Starting work is silent, and a stop waits until it has lasted `SETTLE`
-//! seconds. So does an exit known only from a program clearing its records, as
-//! it may run on. With a reports dir, the tracker's state is kept there so a
-//! restart picks up where the last run stopped.
+//! seconds. A program that cleared its records may have exited or may run on;
+//! the model says which in the end. With a reports dir, the tracker's state is
+//! kept there so a restart picks up where the last run stopped.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -30,8 +30,7 @@ use crate::source::{self, Source};
 
 /// How long a worker has to stay stopped before its stop is printed: a
 /// worker's root record goes idle for a moment while its subagents start and
-/// finish, and each of those would otherwise wake the lead. A program that
-/// cleared its records gets as long to set one before it counts as exited.
+/// finish, and each of those would otherwise wake the lead.
 const SETTLE: u64 = 10;
 
 /// The file in the reports dir that keeps the tracker's state across
@@ -48,23 +47,25 @@ struct Seen {
     /// When its current turn started, in Unix seconds: reports older than
     /// this belong to an earlier turn.
     turn: u64,
-    /// When its current stop started, or its program cleared its records.
+    /// When its current stop started.
     since: u64,
-    /// Whether its current stop was printed. A stop not yet printed is held,
-    /// and so is the exit of a worker that is `starting`.
+    /// Whether its current stop was printed. A stop not yet printed is held.
     printed: bool,
     /// Whether its current stop is a new worker's first: worded `ready`.
     ready: bool,
     /// Its meta record, which its block may no longer hold.
     meta: Option<Meta>,
+    /// Set once its program exited, which was printed, or with `false` may
+    /// have.
+    exited: Option<bool>,
     /// Whether it was loaded from a state file and not yet found again.
     restored: bool,
 }
 
 impl Seen {
     /// A worker as the state file holds it: `None` if a field is missing or
-    /// of the wrong type. `host` and `meta` are optional, and a malformed
-    /// one is none.
+    /// of the wrong type. `host`, `meta` and `exited` are optional, and
+    /// a malformed one is none.
     fn from_json(w: &Value) -> Option<Seen> {
         let s = |k: &str| w.get(k)?.as_str().map(str::to_owned);
         let n = |k: &str| w.get(k)?.as_u64();
@@ -78,25 +79,13 @@ impl Seen {
             printed: b("printed")?,
             ready: b("ready")?,
             meta: w.get("meta").and_then(Meta::from_json),
+            exited: b("exited"),
             restored: true,
         })
     }
 
     fn held(&self) -> bool {
         stopped(&self.state) && !self.printed
-    }
-
-    /// Whether its program cleared its records and may have ended.
-    fn ending(&self) -> bool {
-        self.state == "starting" && !self.printed
-    }
-
-    /// The line it holds, if it holds one.
-    fn held_line(&self, reports: Option<&Path>) -> Option<String> {
-        if self.ending() {
-            return Some(exit_line(&self.name()));
-        }
-        self.held().then(|| stop_line(self, reports))
     }
 
     /// The name lines give: the label, after `<host>/` for another source.
@@ -172,6 +161,9 @@ impl Tracker {
                 if let Some(meta) = &w.meta {
                     v["meta"] = meta.to_json();
                 }
+                if let Some(exited) = w.exited {
+                    v["exited"] = exited.into();
+                }
                 (block.clone(), v)
             })
             .collect();
@@ -192,17 +184,19 @@ impl Tracker {
     /// again within that drops it.
     #[cfg(test)]
     fn diff(&mut self, rows: &[Row], now: u64, reports: Option<&Path>) -> Vec<String> {
-        self.diff_keeping(rows, now, reports, |_| false)
+        self.diff_keeping(rows, now, reports, |_| false, |_| false)
     }
 
     /// [`Tracker::diff`], except that a worker whose key is `unknown` is not
-    /// taken for closed when it is missing from `rows`.
+    /// taken for closed when it is missing from `rows`, and one that is
+    /// `forgotten` is there no more because its program exited.
     fn diff_keeping(
         &mut self,
         rows: &[Row],
         now: u64,
         reports: Option<&Path>,
         unknown: impl Fn(&str) -> bool,
+        forgotten: impl Fn(&str) -> bool,
     ) -> Vec<String> {
         let mut out = Vec::new();
         let fresh = !self.primed;
@@ -224,6 +218,7 @@ impl Tracker {
                 printed: true,
                 ready: false,
                 meta: None,
+                exited: None,
                 restored: false,
             });
             w.restored = false;
@@ -250,24 +245,18 @@ impl Tracker {
                         _ => {}
                     }
                     w.printed = true;
-                    if let Some(line) = word(row, was.as_deref(), fresh) {
-                        if row.cleared {
-                            (w.since, w.printed) = (now, false);
-                        } else {
-                            out.push(line);
-                        }
+                    if let Some(line) = word(row) {
+                        out.push(line);
                     }
                 }
                 w.state.clone_from(&row.state);
             }
-            // Tagged again: a new program runs there.
-            if w.ending() && !row.cleared {
-                w.printed = true;
+            if row.exited == Some(true) && w.exited != Some(true) {
+                out.push(format!("{} exited", w.name()));
             }
-            if now.saturating_sub(w.since) >= SETTLE
-                && let Some(line) = w.held_line(reports)
-            {
-                out.push(line);
+            w.exited = row.exited;
+            if w.held() && now.saturating_sub(w.since) >= SETTLE {
+                out.push(stop_line(&w, reports));
                 w.printed = true;
             }
             self.seen.insert(row.block.clone(), w);
@@ -282,7 +271,16 @@ impl Tracker {
         gone.sort();
         for block in gone {
             let w = self.seen.remove(&block).expect("listed above");
-            out.extend(w.held_line(reports));
+            if w.held() {
+                out.push(stop_line(&w, reports));
+            }
+            let forgotten = forgotten(&block);
+            if w.exited == Some(false) || (forgotten && w.exited.is_none()) {
+                out.push(format!("{} exited", w.name()));
+            }
+            if forgotten {
+                continue;
+            }
             // A worker that closed while no watcher ran may have reported.
             let report = (w.restored && w.state == "working")
                 .then(|| reports.and_then(|dir| report_line(dir, &w.label, w.turn)))
@@ -305,10 +303,6 @@ impl Tracker {
     }
 }
 
-fn exit_line(name: &str) -> String {
-    format!("{name} exited")
-}
-
 /// The line for a held stop.
 fn stop_line(w: &Seen, reports: Option<&Path>) -> String {
     let name = w.name();
@@ -325,16 +319,11 @@ fn stop_line(w: &Seen, reports: Option<&Path>) -> String {
     }
 }
 
-/// The line for a worker leaving a stop or its start, if the lead needs one
-/// at once.
-fn word(row: &Row, was: Option<&str>, fresh: bool) -> Option<String> {
+/// The line for a worker's new state, if the lead needs one at once.
+fn word(row: &Row) -> Option<String> {
     let name = display_name(row.host.as_deref(), &row.label);
     match row.state.as_str() {
         "blocked" | "error" => Some(format!("{name} {}: {}", row.state, row.msg)),
-        _ if fresh => None,
-        // The root record went away: the worker's program exited, its block
-        // stayed open.
-        "starting" if was.is_some_and(|w| w != "starting") => Some(exit_line(&name)),
         _ => None,
     }
 }
@@ -514,9 +503,11 @@ impl<'a> Follow<'a> {
             .map(|f| source::qualify(f.source.name(), ""))
             .collect();
         let mut unsure = Vec::new();
+        let mut forgotten = HashSet::new();
         let mut rows = Vec::new();
         for (i, feed) in self.feeds.iter().enumerate() {
             unsure.extend(feed.model.unsure(now).map(|b| key(i, feed, b)));
+            forgotten.extend(feed.model.forgotten(now).map(|b| key(i, feed, b)));
             for mut row in feed.rows(now, i == 0) {
                 row.block = key(i, feed, &row.block);
                 rows.push(row);
@@ -529,8 +520,10 @@ impl<'a> Follow<'a> {
         let unknown = |b: &str| {
             unlisted.iter().any(|host| b.starts_with(host)) || unsure.iter().any(|u| u == b)
         };
+        let forgotten = |b: &str| forgotten.contains(b);
+        let reports = self.reports.as_deref();
         self.tracker
-            .diff_keeping(&rows, now, self.reports.as_deref(), unknown)
+            .diff_keeping(&rows, now, reports, unknown, forgotten)
     }
 }
 
@@ -630,7 +623,7 @@ mod tests {
             msg: msg.to_owned(),
             task: None,
             meta: Meta::default(),
-            cleared: false,
+            exited: None,
             host: None,
         }
     }
@@ -676,7 +669,14 @@ mod tests {
         let mut t = Tracker::default();
         t.diff(&[row("a", "working", "")], 10, None);
         assert_eq!(
-            t.diff(&[row("a", "starting", "")], 11, None),
+            t.diff(
+                &[Row {
+                    exited: Some(true),
+                    ..row("a", "starting", "")
+                }],
+                11,
+                None
+            ),
             ["w-a exited"]
         );
     }
@@ -1579,6 +1579,18 @@ mod tests {
             assert_eq!(rex.params(STATUS).len(), 1);
         }
 
+        /// What Rex answers for `block:a`'s pane with its own shell in front.
+        fn at_prompt(rex: &Fake) {
+            let shell = json!({"pid": 7, "name": "zsh", "argv0": "-zsh"});
+            rex.on(PROCESS, json!({"child": shell, "foreground": shell}));
+        }
+
+        const PROCESS: &str = "block:a process";
+
+        fn closed() -> Message {
+            (0, 1, labelled("block_closed", "block:a", "fix"))
+        }
+
         #[test]
         fn a_program_that_ends_after_a_clear_exited() {
             let rex = server("block:a", "fix");
@@ -1587,14 +1599,26 @@ mod tests {
             f.start(&mut ok, 100).unwrap();
             assert!(f.message(removed(ALL, "clear"), 110).unwrap().is_empty());
             assert!(f.tick(&mut ok, 119).is_empty());
+            assert!(!f.done(119));
             assert_eq!(f.tick(&mut ok, 120), ["fix exited"]);
-            for now in 121..200 {
-                assert!(f.tick(&mut ok, now).is_empty());
+            // What the user runs there next is theirs, a clear included.
+            assert!(f.done(120));
+            for event in [
+                root("blocked", None),
+                removed(&[""], "clear"),
+                root("idle", None),
+                closed(),
+            ] {
+                assert!(f.message(event, 125).unwrap().is_empty());
+                assert!(f.tick(&mut ok, 140).is_empty());
+                assert!(f.done(140));
             }
-            assert!(!f.done(200), "its block is open");
-            let closed = || (0, 1, labelled("block_closed", "block:a", "fix"));
-            assert_eq!(f.message(closed(), 200).unwrap(), ["fix closed"]);
-            assert!(f.done(200));
+            // Even if it starts before the exit was printed.
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(ALL, "clear"), 110).unwrap();
+            let lines = f.message(root("blocked", None), 121).unwrap();
+            assert_eq!(lines, ["fix exited"]);
             // Its block may close first.
             let mut f = alone(&rex);
             f.start(&mut ok, 100).unwrap();
@@ -1607,15 +1631,46 @@ mod tests {
 
         #[test]
         fn a_program_that_ends_without_a_clear_exited_at_once() {
-            for reason in ["foreground", "child_exited"] {
+            for (ids, reason) in [
+                (&[""][..], "foreground"),
+                (&[""], "child_exited"),
+                (&["meta"], "foreground"),
+                (ALL, "foreground"),
+            ] {
                 let rex = server("block:a", "fix");
                 let mut f = alone(&rex);
                 f.start(&mut ok, 100).unwrap();
-                assert_eq!(
-                    f.message(removed(&[""], reason), 110).unwrap(),
-                    ["fix exited"]
-                );
-                assert!(f.tick(&mut ok, 130).is_empty());
+                let lines = f.message(removed(ids, reason), 110).unwrap();
+                assert_eq!(lines, ["fix exited"]);
+                // What the user runs there next is theirs.
+                assert!(f.message(root("blocked", None), 111).unwrap().is_empty());
+                assert!(f.tick(&mut ok, 119).is_empty());
+                assert!(!f.done(119), "its block may be closing");
+                assert!(f.tick(&mut ok, 120).is_empty());
+                assert!(f.done(120));
+                assert!(f.message(closed(), 121).unwrap().is_empty());
+                // A block of its own closes with it.
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                f.message(removed(ids, reason), 110).unwrap();
+                assert_eq!(f.message(closed(), 110).unwrap(), ["fix closed"]);
+            }
+        }
+
+        #[test]
+        fn a_tag_after_an_exit_makes_a_new_worker() {
+            // Within the hold, and once the last one is forgotten.
+            for at in [112, 130] {
+                let rex = server("block:a", "fix");
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                f.message(removed(&[""], "foreground"), 110).unwrap();
+                f.tick(&mut ok, at);
+                f.message(removed(&["meta"], "clear"), at).unwrap();
+                f.message((0, 1, meta_record("block:a")), at).unwrap();
+                f.message(root("idle", None), at).unwrap();
+                assert!(!f.done(at + 9));
+                assert_eq!(f.tick(&mut ok, at + 10), ["fix ready"]);
             }
         }
 
@@ -1803,6 +1858,137 @@ mod tests {
             let closed = (0, 1, labelled("block_closed", "block:a", "fix"));
             assert_eq!(f.message(closed, 121).unwrap(), ["fix closed"]);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_restart_forgets_a_worker_whose_program_is_gone() {
+            let dir = reports_dir("restart-program-gone");
+            let process = |child: Value, front: Value| json!({"child": child, "foreground": front});
+            let shell = json!({"pid": 7, "name": "zsh", "argv0": "-zsh"});
+            let claude = json!({"pid": 8, "name": "2.1.358", "argv0": "claude"});
+            let script = json!({"pid": 7, "name": "bash", "argv0": "/bin/bash"});
+            let (kept, gone) = (["fix blocked: t"], ["fix exited"]);
+            for (process, app, want) in [
+                (
+                    Some(process(shell.clone(), shell.clone())),
+                    "claude-code",
+                    gone,
+                ),
+                (Some(process(shell, claude.clone())), "claude-code", kept),
+                (Some(process(script.clone(), script)), "claude-code", kept),
+                (Some(json!({})), "claude-code", kept),
+                (None, "claude-code", kept),
+                // The user's own, of another kind.
+                (Some(process(claude.clone(), claude)), "codex", gone),
+            ] {
+                let rex = server("block:a", "fix");
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                f.message(removed(ALL, "clear"), 110).unwrap();
+                f.message(root("working", None), 111).unwrap();
+                let blocked = json!({"app": app, "state": "blocked"});
+                rex.on(STATUS, json!({"records": [blocked]}));
+                match &process {
+                    Some(answer) => rex.on(PROCESS, answer.clone()),
+                    None => rex.fail(PROCESS),
+                }
+                let mut next = rerun(&rex, &f, &dir);
+                assert_eq!(next.start(&mut ok, 120).unwrap(), want, "{process:?} {app}");
+                assert_eq!(next.tracker.seen.is_empty(), want == gone);
+                assert!(next.tick(&mut ok, 140).is_empty());
+                assert!(rex.params(PROCESS).len() <= 1);
+                // Nor does the next run bring it back.
+                let mut last = rerun(&rex, &next, &dir);
+                assert!(last.start(&mut ok, 150).unwrap().is_empty());
+                assert_eq!(last.tracker.seen.is_empty(), want == gone);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_program_that_ended_while_a_source_was_away_exited() {
+            // On a reconnect, and for a restart whose first read fails.
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            f.start(&mut ok, 100).unwrap();
+            f.message((1, 1, None), 110).unwrap();
+            let shell = json!({"pid": 7, "name": "zsh", "argv0": "-zsh"});
+            let process = json!({"child": shell, "foreground": shell});
+            bert.on("block:b process", process);
+            let left = json!({"app": "claude-code", "state": "done"});
+            bert.on("block:b program_status", json!({"records": [left]}));
+            let lines = f.tick(&mut ok, 110 + RETRY_SECS);
+            assert_eq!(lines[1..], ["bert/docs exited"]);
+
+            let dir = reports_dir("restart-unread-gone");
+            let mut f = alone(&local);
+            f.start(&mut ok, 100).unwrap();
+            only_root(&local, "working", None);
+            at_prompt(&local);
+            local.fail(STATUS);
+            let mut f = rerun(&local, &f, &dir);
+            assert!(f.start(&mut ok, 120).unwrap().is_empty());
+            local.heal();
+            assert_eq!(f.tick(&mut ok, 121), ["fix exited"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_meta_record_left_by_an_ended_program_makes_no_worker() {
+            // Rex keeps it when it drops the root record.
+            let dir = reports_dir("restart-meta-left");
+            let rex = server("block:a", "fix");
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            let meta = json!({"id": "meta", "state": "idle", "app": "rexlead",
+                "msg": json!({"lead": LEAD}).to_string()});
+            rex.on(STATUS, json!({"records": [meta]}));
+            at_prompt(&rex);
+            let mut next = rerun(&rex, &f, &dir);
+            assert_eq!(next.start(&mut ok, 120).unwrap(), ["fix exited"]);
+            // An exit already printed isn't printed again.
+            f.message(removed(&[""], "foreground"), 110).unwrap();
+            let mut next = rerun(&rex, &f, &dir);
+            assert!(next.start(&mut ok, 112).unwrap().is_empty());
+            assert!(next.done(112 + 30));
+            // A run that never knew it doesn't take it for a worker.
+            let mut fresh = alone(&rex);
+            assert!(fresh.start(&mut ok, 120).unwrap().is_empty());
+            assert!(fresh.tracker.seen.is_empty());
+            // Nobody's block isn't asked about.
+            let user = server("block:a", "fix");
+            only_root(&user, "working", None);
+            alone(&user).start(&mut ok, 120).unwrap();
+            assert!(user.params(PROCESS).is_empty());
+            // One that has yet to report runs on.
+            rex.fail(PROCESS);
+            let mut fresh = alone(&rex);
+            fresh.start(&mut ok, 120).unwrap();
+            assert!(!fresh.done(200));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_cleared_worker_does_not_outlive_a_failed_read_and_a_rex_restart() {
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            f.start(&mut ok, 100).unwrap();
+            let cleared = Event::StatusRemoved {
+                block: "block:b".into(),
+                ids: vec![String::new(), "meta".into()],
+                clear: true,
+            };
+            f.message((1, 1, Some(cleared)), 110).unwrap();
+            f.message((1, 1, None), 110).unwrap();
+            bert.fail("block:b program_status");
+            let lines = f.tick(&mut ok, 110 + RETRY_SECS);
+            assert_eq!(lines, ["rexroster events: bert: reconnected"]);
+            bert.heal();
+            bert.on("block:b program_status", json!({"records": []}));
+            assert_eq!(
+                f.tick(&mut ok, 111 + RETRY_SECS),
+                ["bert/docs exited", "bert/docs closed"]
+            );
         }
 
         #[test]
