@@ -36,9 +36,12 @@ rexroster spawn "$REX_BLOCK" <name> --task '<the task in one line>' --cwd <dir> 
 ```
 
 - `<name>` is the block label shown in the roster. Name it after the work.
-- `--task` is shown in the roster until the worker reports a message.
+- `--task` is shown in the roster until the worker reports a message. Write a
+  task that starts with `-` as `--task='-…'`.
 - `--cwd` is the worker's working directory. Without it the worker starts in
-  the user's home directory.
+  the user's home directory. If it isn't a directory the worker can start in,
+  `spawn` fails and starts nothing. In `--cwd=~/dir` the shell may leave `~` as
+  it is: write `--cwd ~/dir`.
 - The command runs with `exec`, not through a shell, so give an absolute path
   (as above) or a name on the server's `PATH`. Pipes, `&&` and `~` are not
   expanded; wrap them in `sh -c '…'` if you need them.
