@@ -3027,6 +3027,7 @@ mod tests {
         let rows: Vec<&Row> = rows.iter().collect();
         let text = |width| off_screen_line(&rows, width).to_string();
         assert_eq!(text(40), " +6 more ◐1 ✗1 ✓1 ○1 ·1");
+        assert_eq!(text(20), " +6 more ◐1 ✗1 ✓1 ○1");
         assert_eq!(text(19), " +6 more ◐1 ✗1 ✓1");
         assert_eq!(text(10), " +6 more");
         assert_eq!(text(3), " +…");
