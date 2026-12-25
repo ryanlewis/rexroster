@@ -89,8 +89,6 @@ pub struct Meta {
     /// The process that set its last record: the same one when a suspended
     /// program goes on. Not saved, as a restarted Rex starts new ones.
     pub pid: Option<u64>,
-    /// When the worker was tagged, in Unix seconds. Not saved either.
-    pub at: Option<u64>,
 }
 
 impl Meta {
@@ -99,8 +97,7 @@ impl Meta {
             return None;
         }
         let meta = Self::from_json(&serde_json::from_str(r.msg.as_deref()?).ok()?)?;
-        let (pid, at) = (r.pid, r.updated_at);
-        Some(Self { pid, at, ..meta })
+        Some(Self { pid: r.pid, ..meta })
     }
 
     pub fn from_json(v: &Value) -> Option<Self> {
@@ -116,7 +113,6 @@ impl Meta {
                 .map(str::to_owned),
             app: v["app"].as_str().map(str::to_owned),
             pid: None,
-            at: None,
         })
     }
 
@@ -1954,7 +1950,7 @@ mod tests {
             "block:a program_status",
             json!({"records": [
                 {"state": "working", "app": "claude-code", "msg": "Reading", "updated_at": "1970-01-01T00:00:10Z"},
-                {"id": "meta", "state": "idle", "app": "rexlead", "msg": format!("{{\"lead\":\"{LEAD}\",\"task\":\"t\"}}"), "updated_at": "1970-01-01T00:00:05Z"},
+                {"id": "meta", "state": "idle", "app": "rexlead", "msg": format!("{{\"lead\":\"{LEAD}\",\"task\":\"t\"}}")},
             ]}),
         );
         let mut m = Model::new(LEAD.into(), None, 0);
@@ -1980,7 +1976,6 @@ mod tests {
                     cwd: None,
                     app: Some("claude-code".into()),
                     pid: None,
-                    at: Some(5),
                 },
                 exited: None,
             }]

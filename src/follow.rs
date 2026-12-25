@@ -120,16 +120,6 @@ impl Seen {
         stopped(&self.state) && again && self.missed(row, SETTLE)
     }
 
-    /// When the turn that `row` shows started, if it is a new one: right after
-    /// the last stop, or once tagged again. A report written since then is its
-    /// own, unless an earlier turn's line had it. `now` if neither time is
-    /// known, or by a server's clock that is ahead.
-    fn next_turn(&self, row: &Row, now: u64) -> u64 {
-        let last = self.at.map(|at| at + 1);
-        let start = last.max(row.meta.at).map_or(now, |at| at.min(now));
-        start.max(self.turn)
-    }
-
     /// The name lines give: the label, after `<host>/` for another source.
     fn name(&self) -> String {
         display_name(self.host.as_deref(), &self.label)
@@ -264,15 +254,11 @@ impl Tracker {
             let late = self.late.remove(&row.block);
             let changed = row.changed.is_some_and(|at| at >= self.started);
             let fresh = fresh || (late && !changed);
-            // The first turn since it was tagged. At a fresh start it may be a
-            // later one: that began by when it was last set to work.
-            let turn = row.at.filter(|_| fresh && !stopped(&row.state));
-            let turn = turn.or(row.meta.at).map(|at| at.min(now));
             let mut w = prev.unwrap_or_else(|| Seen {
                 label: row.label.clone(),
                 host: row.host.clone(),
                 state: String::new(),
-                turn: turn.unwrap_or(if late { self.started } else { now }),
+                turn: if late { self.started } else { now },
                 since: now,
                 at: None,
                 prompt: None,
@@ -288,22 +274,11 @@ impl Tracker {
             w.meta = Some(row.meta.clone());
             let another = w.prompt.is_some() && w.prompt != row.prompt || w.missed(row, 0);
             if w.stopped_again(row) {
-                if w.printed {
-                    w.turn = w.next_turn(row, now);
-                }
+                // Its turn is over, so a report since the last stop is its own.
+                w.turn = w.turn.max(w.since + 1);
                 (w.since, w.printed, w.ready) = (now, false, false);
                 w.state.clone_from(&row.state);
             } else if was.as_deref() != Some(row.state.as_str()) {
-                // One that was suspended may go on with its turn.
-                let goes_on = w.exited == Some(true) && row.state != "working";
-                let new = match was.as_deref() {
-                    Some("starting") => !goes_on,
-                    Some("error") => row.state == "working" || w.missed(row, 0),
-                    _ => false,
-                };
-                if new {
-                    w.turn = w.next_turn(row, now);
-                }
                 let stop = was.as_deref().is_some_and(stopped);
                 if stopped(&row.state) {
                     if !stop {
@@ -316,18 +291,15 @@ impl Tracker {
                             && w.exited != Some(true);
                     }
                 } else {
-                    if w.held() && w.missed(row, SETTLE) {
-                        // It stayed stopped while nobody looked.
-                        out.push(stop_line(&mut w, reports));
-                        w.printed = true;
-                    }
                     let held = was.is_some() && w.held();
+                    let works = row.state == "working" && was.as_deref() != Some("blocked");
                     match row.state.as_str() {
                         // Back to work within the settle: the same turn.
                         "working" | "blocked" | "error" if held => {}
                         // The program ended: its stop stands.
                         _ if held => out.push(stop_line(&mut w, reports)),
-                        _ if stop => w.turn = w.next_turn(row, now),
+                        // One read late may have reported since the start.
+                        _ if !late && (stop || works) => w.turn = now.max(w.turn),
                         _ => {}
                     }
                     w.printed = true;
@@ -410,7 +382,7 @@ fn stop_line(w: &mut Seen, reports: Option<&Path>) -> String {
                 return format!("{name} {s}: no report");
             };
             let line = format!("{name} {s}: {report}");
-            // Told once, it is no later turn's.
+            // Told once, neither it nor an older one is a later turn's.
             w.turn = secs + 1;
             line
         }
@@ -1023,17 +995,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A row whose root record was set at `at` and read by a call, of a worker
-    /// tagged at 100.
+    /// A row whose root record was set at `at` and read by a call.
     fn row_at(block: &str, state: &str, at: u64) -> Row {
-        let meta = Meta {
-            at: Some(100),
-            ..Meta::default()
-        };
         Row {
             at: Some(at),
             late: true,
-            meta,
             ..row(block, state, "")
         }
     }
@@ -1120,56 +1086,43 @@ mod tests {
     #[test]
     fn a_worker_first_seen_done_has_had_its_turn() {
         let dir = reports_dir("first-done");
-        // Another worker's of that name, from before this one was tagged.
-        write_report(&dir.join("w-a#1.md"), "w-a#1 failed\n", 99);
-        for (report, want) in [(None, "no report".to_owned()), (Some(120), String::new())] {
-            let path = dir.join("w-a#2.md");
-            let want = report.map_or(want, |at| {
-                write_report(&path, "w-a#2 succeeded\n", at);
-                format!("w-a#2 succeeded ({})", path.display())
-            });
-            for before in [None, Some("starting")] {
-                let mut t = Tracker::default();
-                t.diff(&[], 90, Some(&dir));
-                if let Some(state) = before {
-                    let starting = Row {
-                        at: None,
-                        ..row_at("a", state, 0)
-                    };
-                    t.diff(&[starting], 101, Some(&dir));
-                }
-                t.diff(&[row_at("a", "done", 130)], 131, Some(&dir));
-                assert_eq!(
-                    t.diff(&[row_at("a", "done", 130)], 141, Some(&dir)),
-                    [format!("w-a done: {want}")]
-                );
+        // It may be another worker's of that name.
+        let path = dir.join("w-a#1.md");
+        write_report(&path, "w-a#1 succeeded\n", 120);
+        let its_own = format!("w-a#1 succeeded ({})", path.display());
+        for (seen, want) in [(false, "no report"), (true, &its_own)] {
+            let mut t = Tracker::default();
+            t.diff(&[], 90, Some(&dir));
+            if seen {
+                t.diff(&[row("a", "starting", "")], 101, Some(&dir));
             }
+            t.diff(&[row_at("a", "done", 130)], 131, Some(&dir));
+            assert_eq!(
+                t.diff(&[row_at("a", "done", 130)], 141, Some(&dir)),
+                [format!("w-a done: {want}")]
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_turn_starts_when_the_last_one_stopped_however_late_that_is_seen() {
-        let dir = reports_dir("late-turn");
-        let path = dir.join("w-a#1.md");
-        write_report(&path, "w-a#1 succeeded\n", 207);
-        let line = format!("w-a done: w-a#1 succeeded ({})", path.display());
-        // First seen in the middle of it, or read 20 s behind.
-        for first in [("working", 206), ("idle", 201)] {
+    fn a_missed_turn_s_report_is_not_the_next_one_s() {
+        // It finished a turn while no watcher ran, and is in another.
+        for state in ["working", "blocked"] {
+            let dir = reports_dir("missed-then-next");
             let mut t = Tracker::default();
-            t.diff(&[row_at("a", first.0, first.1)], 220, Some(&dir));
-            t.diff(&[row_at("a", "working", 206)], 220, Some(&dir));
-            t.diff(&[row_at("a", "done", 207)], 221, Some(&dir));
-            let lines = t.diff(&[row_at("a", "done", 207)], 231, Some(&dir));
-            assert_eq!(lines, [line.as_str()], "{first:?}");
-            // The next turn is another, also if only its prompt was seen.
-            t.diff(&[row_at("a", "blocked", 300)], 300, Some(&dir));
-            t.diff(&[row_at("a", "working", 301)], 301, Some(&dir));
-            t.diff(&[row_at("a", "done", 302)], 302, Some(&dir));
-            let lines = t.diff(&[row_at("a", "done", 302)], 312, Some(&dir));
-            assert_eq!(lines, ["w-a done: no report"], "{first:?}");
+            t.diff(&[row_at("a", "working", 190)], 190, Some(&dir));
+            t.diff(&[row_at("a", "done", 200)], 200, Some(&dir));
+            t.diff(&[row_at("a", "done", 200)], 210, Some(&dir));
+            write_report(&dir.join("w-a#2.md"), "w-a#2 succeeded\n", 300);
+            let mut t = restart(&t, &dir);
+            t.diff(&[row_at("a", state, 590)], 600, Some(&dir));
+            t.diff(&[row_at("a", "working", 610)], 610, Some(&dir));
+            t.diff(&[row_at("a", "done", 700)], 700, Some(&dir));
+            let lines = t.diff(&[row_at("a", "done", 700)], 710, Some(&dir));
+            assert_eq!(lines, ["w-a done: no report"], "{state}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// What `events` prints once restarted on a worker it last saw as `was`:
@@ -1193,18 +1146,11 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_after_a_held_stop_loses_no_turn() {
+    fn a_first_turn_missed_is_not_ready() {
         // The first turn's end was the stop that `ready` waited on.
         let new = [row_at("a", "starting", 101), row_at("a", "idle", 110)];
         let lines = after_a_gap("gap-ready", &new, 190, row_at("a", "done", 200));
         assert_eq!(lines, ["w-a done: w-a#1 failed"]);
-        // It is in its next turn by now.
-        let done = [row_at("a", "working", 190), row_at("a", "done", 200)];
-        let lines = after_a_gap("gap-held", &done, 199, row_at("a", "working", 290));
-        assert_eq!(lines, ["w-a done: w-a#1 failed"]);
-        // Or in the same, as a subagent of its woke it.
-        let lines = after_a_gap("gap-same", &done, 199, row_at("a", "working", 205));
-        assert!(lines.is_empty(), "{lines:?}");
     }
 
     #[test]
@@ -1216,10 +1162,6 @@ mod tests {
             let lines = after_a_gap("gap-same-text", &was, 1, row_at("a", state, 200));
             assert!(lines.is_empty(), "{lines:?}");
         }
-        // A turn after the error, seen only once it was done.
-        let was = [row_at("a", "working", 190), row_at("a", "error", 200)];
-        let lines = after_a_gap("gap-error", &was, 199, row_at("a", "done", 250));
-        assert_eq!(lines, ["w-a done: no report"]);
     }
 
     #[test]
@@ -1244,20 +1186,24 @@ mod tests {
 
     #[test]
     fn a_report_is_printed_for_one_turn() {
-        // Written after the root record's `done`, while a subagent went on,
-        // or by the clock of a machine that is ahead of the worker's.
+        // Written while its stop settled, so after that was first seen.
         let dir = reports_dir("one-turn");
         let path = dir.join("w-a#1.md");
-        write_report(&path, "w-a#1 succeeded\n", 255);
+        write_report(&path, "w-a#1 succeeded\n", 205);
         let mut t = Tracker::default();
         t.diff(&[row_at("a", "working", 190)], 190, Some(&dir));
-        t.diff(&[row_at("a", "done", 200)], 260, Some(&dir));
+        t.diff(&[row_at("a", "done", 200)], 200, Some(&dir));
         let line = format!("w-a done: w-a#1 succeeded ({})", path.display());
-        assert_eq!(t.diff(&[row_at("a", "done", 200)], 270, Some(&dir)), [line]);
+        assert_eq!(t.diff(&[row_at("a", "done", 200)], 210, Some(&dir)), [line]);
+        // The next turn is missed. It wrote none.
         let mut t = restart(&t, &dir);
-        t.diff(&[row_at("a", "working", 400)], 400, Some(&dir));
-        t.diff(&[row_at("a", "done", 410)], 410, Some(&dir));
-        let lines = t.diff(&[row_at("a", "done", 410)], 420, Some(&dir));
+        t.diff(&[row_at("a", "done", 410)], 500, Some(&dir));
+        let lines = t.diff(&[row_at("a", "done", 410)], 510, Some(&dir));
+        assert_eq!(lines, ["w-a done: no report"]);
+        // Nor did one that seems to start before it, as the clock was set back.
+        t.diff(&[row_at("a", "working", 150)], 150, Some(&dir));
+        t.diff(&[row_at("a", "done", 160)], 160, Some(&dir));
+        let lines = t.diff(&[row_at("a", "done", 160)], 170, Some(&dir));
         assert_eq!(lines, ["w-a done: no report"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1275,16 +1221,6 @@ mod tests {
             let lines = t.diff(&[row_at("a", "done", 1100)], 1110, Some(&dir));
             assert_eq!(lines, ["w-a done: no report"]);
         }
-        // A new worker's first turn began before its prompt was answered.
-        let mut t = Tracker::default();
-        t.diff(&[], 200, Some(&dir));
-        t.diff(&[row_at("a", "working", 310)], 311, Some(&dir));
-        t.diff(&[row_at("a", "done", 320)], 320, Some(&dir));
-        let lines = t.diff(&[row_at("a", "done", 320)], 330, Some(&dir));
-        assert!(
-            lines[0].starts_with("w-a done: w-a#1 succeeded ("),
-            "{lines:?}"
-        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2633,20 +2569,17 @@ mod tests {
 
         #[test]
         fn a_run_that_starts_right_after_a_clear_is_a_new_turn() {
-            // Also if its first record seen is its stop.
-            for first in ["working", "done"] {
-                let dir = reports_dir("clear-turn");
-                write_report(&dir.join("fix#1.md"), "fix#1 succeeded\n", 105);
-                let rex = server("block:a", "fix");
-                let mut f = alone(&rex);
-                f.reports = Some(dir.clone());
-                f.start(&mut ok, 100).unwrap();
-                f.message(removed(ALL, "clear"), 110).unwrap();
-                f.message(root(first, None), 111).unwrap();
-                f.message(root("done", None), 112).unwrap();
-                assert_eq!(f.tick(&mut ok, 122), ["fix done: no report"], "{first}");
-                let _ = std::fs::remove_dir_all(&dir);
-            }
+            let dir = reports_dir("clear-turn");
+            write_report(&dir.join("fix#1.md"), "fix#1 succeeded\n", 105);
+            let rex = server("block:a", "fix");
+            let mut f = alone(&rex);
+            f.reports = Some(dir.clone());
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(ALL, "clear"), 110).unwrap();
+            f.message(root("working", None), 111).unwrap();
+            f.message(root("done", None), 112).unwrap();
+            assert_eq!(f.tick(&mut ok, 122), ["fix done: no report"]);
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
