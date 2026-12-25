@@ -1266,11 +1266,25 @@ mod tests {
     fn a_report_from_before_the_turn_events_starts_in_is_not_its_own() {
         let dir = reports_dir("later-turn");
         write_report(&dir.join("w-a#1.md"), "w-a#1 succeeded\n", 300);
+        // It starts in the next turn, or after the one that wrote it.
+        for first in [row_at("a", "working", 900), row_at("a", "done", 300)] {
+            let mut t = Tracker::default();
+            t.diff(&[first], 1000, Some(&dir));
+            t.diff(&[row_at("a", "working", 1010)], 1010, Some(&dir));
+            t.diff(&[row_at("a", "done", 1100)], 1100, Some(&dir));
+            let lines = t.diff(&[row_at("a", "done", 1100)], 1110, Some(&dir));
+            assert_eq!(lines, ["w-a done: no report"]);
+        }
+        // A new worker's first turn began before its prompt was answered.
         let mut t = Tracker::default();
-        t.diff(&[row_at("a", "working", 900)], 1000, Some(&dir));
-        t.diff(&[row_at("a", "done", 1100)], 1100, Some(&dir));
-        let lines = t.diff(&[row_at("a", "done", 1100)], 1110, Some(&dir));
-        assert_eq!(lines, ["w-a done: no report"]);
+        t.diff(&[], 200, Some(&dir));
+        t.diff(&[row_at("a", "working", 310)], 311, Some(&dir));
+        t.diff(&[row_at("a", "done", 320)], 320, Some(&dir));
+        let lines = t.diff(&[row_at("a", "done", 320)], 330, Some(&dir));
+        assert!(
+            lines[0].starts_with("w-a done: w-a#1 succeeded ("),
+            "{lines:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1281,7 +1295,11 @@ mod tests {
         let mut t = Tracker::default();
         t.diff(&[row_at("a", "working", 200)], 200, Some(&dir));
         t.diff(&[row_at("a", "error", 206)], 206, Some(&dir));
-        t.diff(&[row_at("a", "working", 220)], 220, Some(&dir));
+        let again = Row {
+            late: false,
+            ..row_at("a", "working", 220)
+        };
+        t.diff(&[again], 220, Some(&dir));
         t.diff(&[row_at("a", "done", 230)], 230, Some(&dir));
         assert_eq!(
             t.diff(&[row_at("a", "done", 230)], 240, Some(&dir)),
