@@ -34,14 +34,19 @@ end
 -- The session's workers, as the roster reads them: blocks whose `meta`
 -- record comes from rexlead and names a lead block in this session. Each is
 -- { id, label, placed, lead, task, state }, with the state the roster shows.
+-- One that cleared its records, as Claude Code does when its folder is
+-- trusted, is missing. Also returns the leads whose roster is open.
 local function workers()
   local list, err = rex.session.list_blocks{}
   if not list then error("list_blocks: " .. tostring(err), 0) end
-  local labels, found = {}, {}
+  local labels, found, taken, leads = {}, {}, {}, {}
   for _, b in ipairs(list.blocks or {}) do
     labels[b.block_id] = b.label or b.block_id
+    taken[labels[b.block_id]] = true
   end
   for _, b in ipairs(list.blocks or {}) do
+    -- The roster's label: src/launch.rs roster_label.
+    if taken["roster-" .. b.block_id:sub(-6)] then leads[#leads + 1] = b.block_id end
     local status = b.creator_name == TERMINAL
       and rex.block.call(TERMINAL, "program_status", { block_id = b.block_id })
     local records = {}
@@ -72,7 +77,7 @@ local function workers()
       }
     end
   end
-  return found
+  return found, leads
 end
 
 -- The Rex server's address, as Rex sets REX_SERVER in its terminals. The pin
@@ -115,9 +120,12 @@ rex.action{
     name = name and name:match("^%s*(.-)%s*$")
     if not name or name == "" then return end
     -- Every lead in the session with live workers holds a pin, and each
-    -- one's roster reverts to its own, so all of them take the new name.
-    local seen, leads = {}, {}
-    for _, w in ipairs(workers()) do
+    -- one's roster reverts to its own, so all of them take the new name. An
+    -- open roster may know of workers that no record shows.
+    local found, leads = workers()
+    local seen = {}
+    for _, lead in ipairs(leads) do seen[lead] = true end
+    for _, w in ipairs(found) do
       if not seen[w.lead] then
         seen[w.lead] = true
         leads[#leads + 1] = w.lead

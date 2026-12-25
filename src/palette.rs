@@ -128,6 +128,7 @@ mod tests {
     /// `CALL [method, args]`. With `workers` false the session has none.
     /// Returns whether it succeeded, the calls, and the action's result.
     fn run_action(workers: &str, action: &str, arg: &str) -> (bool, Vec<String>, String) {
+        let roster = crate::launch::roster_label("block:lead");
         let stub = format!(
             r#"
 local real = rex
@@ -154,6 +155,10 @@ local status = {{
   ["block:w2"] = {{ records = {{ meta("block:lead", nil) }} }},
 }}
 if WORKERS == "none" then status["block:w1"], status["block:w2"] = nil, nil end
+if WORKERS == "cleared" then
+  status["block:w1"].records[3], status["block:w2"] = nil, nil
+  blocks[#blocks + 1] = {{ block_id = "block:roster", label = "{roster}", placement = "placed", creator_name = T }}
+end
 if WORKERS == "two" then
   blocks[#blocks + 1] = {{ block_id = "block:lead2", label = "lead2", placement = "placed", creator_name = T }}
   blocks[#blocks + 1] = {{ block_id = "block:w3", label = "w3", placement = "detached", creator_name = T }}
@@ -231,6 +236,12 @@ rex = setmetatable({{
                 serde_json::json!(["/opt/bin/rexroster", "pin", "block:lead2", "new"]),
             ]
         );
+
+        // One whose workers cleared their records: its roster still knows
+        // them, and would revert a plain rename.
+        let (ok, calls, result) = run_action("cleared", "roster_rename_session", "name=new name");
+        assert!(ok, "{result}");
+        assert_eq!(calls, [pin.to_string()]);
 
         // No workers: a plain rename.
         let (ok, calls, _) = run_action("none", "roster_rename_session", "name=new");
