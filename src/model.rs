@@ -370,6 +370,18 @@ impl Block {
         )
     }
 
+    /// See [`Row::prompt`].
+    fn prompt(&self) -> Option<String> {
+        let app = &self.records.get("")?.app;
+        let blocked = self
+            .records
+            .iter()
+            .filter(|(id, r)| *id != "meta" && r.app == *app && r.state == "blocked");
+        let (id, record) = blocked.min_by_key(|(id, _)| *id)?;
+        let msg = record.msg.as_deref().unwrap_or_default();
+        (self.state() == Some("blocked")).then(|| format!("{id} {msg}").trim().to_owned())
+    }
+
     /// Run `change` and restart the age at `at` if the effective state
     /// changed, which `changed` is known to be the time of.
     fn track(&mut self, at: u64, changed: Option<u64>, change: impl FnOnce(&mut Self)) {
@@ -509,6 +521,9 @@ pub struct Row {
     /// Whether that record may have come late, with others missed before it:
     /// a call brought it, or an event while the calls fail.
     pub late: bool,
+    /// The prompt it is blocked on: its own, or a subagent's with that one's
+    /// id.
+    pub prompt: Option<String>,
     /// The root record's message, falling back to the task.
     pub msg: String,
     /// The task from the meta record.
@@ -953,6 +968,7 @@ impl Model {
                     changed: b.changed,
                     at: root.and_then(|r| r.updated_at),
                     late: b.late,
+                    prompt: b.prompt(),
                     msg: {
                         let msg = root
                             .and_then(|r| r.msg.clone())
@@ -1954,6 +1970,7 @@ mod tests {
                 changed: Some(10),
                 at: Some(10),
                 late: true,
+                prompt: None,
                 msg: "Reading".into(),
                 task: Some("t".into()),
                 host: None,
@@ -2156,6 +2173,22 @@ mod tests {
         let row = &m.rows(30)[0];
         assert_eq!(row.state, "blocked");
         assert_eq!(row.age, Some(10));
+        // Which prompt it is doesn't change with the root's message.
+        let prompt = |m: &Model| m.rows(30)[0].prompt.clone();
+        let app = "claude-code";
+        assert_eq!(prompt(&m).as_deref(), Some("sub2"));
+        m.apply(status("block:a", "", app, "done", Some("All done")), 21);
+        assert_eq!(prompt(&m).as_deref(), Some("sub2"));
+        m.apply(
+            status("block:a", "sub2", app, "blocked", Some("Allow?")),
+            22,
+        );
+        assert_eq!(prompt(&m).as_deref(), Some("sub2 Allow?"));
+        // Its own comes first, and at work it has none.
+        m.apply(status("block:a", "", app, "blocked", Some("Mine?")), 23);
+        assert_eq!(prompt(&m).as_deref(), Some("Mine?"));
+        m.apply(status("block:a", "", app, "working", None), 24);
+        assert_eq!(prompt(&m), None);
     }
 
     #[test]

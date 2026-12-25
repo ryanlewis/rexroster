@@ -180,7 +180,7 @@ rexroster events "$REX_BLOCK" --reports <dir>
 
 | Line | Means |
 | --- | --- |
-| `<name> ready` | a new worker reached its prompt: brief it. One that had already finished a turn when `events` first saw it gets a `done` line instead |
+| `<name> ready` | a new worker reached its prompt: brief it. One that has already finished a turn by then gets a `done` line instead |
 | `<name> done: <first line> (<path>)` | it stopped, and wrote that report this turn |
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
@@ -208,7 +208,8 @@ finishing does not wake you. With `--reports`, it keeps what it knew in
 `<dir>/.rexroster-events.json`, so after a restart (say, a monitor timeout) it
 prints the stops, prompts and closes it missed, once, and repeats no line it
 already printed, a worker still blocked on the same prompt included. Of several
-turns a worker finished meanwhile, it reports the last. Without `--reports`, a restart
+turns a worker finished meanwhile, it reports the last. A stop from before the
+very first start gets no line. Without `--reports`, a restart
 reports only the workers already blocked or in error.
 
 Claude Code clears a worker's status, the record that names you included, when
