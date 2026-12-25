@@ -550,6 +550,8 @@ fn every_name_of_a_rex_server_gives_one_watcher() {
             run_as(server, &["open", LEAD]);
         }
         assert_eq!(started(), 1, "{lock:?}");
+        // Closed only, it would stay locked while another test starts a child.
+        held.unlock().unwrap();
     }
 
     // Another server has its own, here and on another host.
