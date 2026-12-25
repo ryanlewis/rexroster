@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::events::Event;
+use crate::events::{Event, Removal};
 use crate::rex::{self, Rex};
 
 /// How long after a failed call it is made again. Each further failure
@@ -39,16 +39,13 @@ const UNTRIED_GRACE_SECS: u64 = 300;
 /// `open` runs right after the first `spawn`, before its meta record lands.
 pub const STARTUP_GRACE_SECS: u64 = 30;
 
-/// How long a program that cleared its records may take to set a root record
-/// before it counts as ended. Claude Code clears them both as it exits and as
-/// it goes on from its folder prompt, and took up to 2 s then. A worker whose
-/// program ended stays as long, as its block may be about to close.
-const END_GRACE_SECS: u64 = 10;
-
-/// How long a worker of an earlier run may hold no records before it is given
-/// up. After a restart, Rex brings its block back as a shell and then resumes
-/// the program in it; Claude Code took up to 3 s to set a record.
-const RESUME_GRACE_SECS: u64 = 10;
+/// How long a worker may go without a root record before Rex is asked whether
+/// its program is gone, and how long one whose program ended stays a worker, as
+/// its block may be about to close. Claude Code clears its records both as it
+/// exits and as it goes on from its folder prompt, and then took up to 2 s to
+/// set one. After a restart, Rex brings blocks back as shells and resumes the
+/// program in them; Claude Code took up to 3 s.
+const HOLD_SECS: u64 = 10;
 
 /// One program-status record.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +55,8 @@ pub struct Record {
     pub msg: Option<String>,
     /// Unix seconds, from the record's `updated_at`.
     pub updated_at: Option<u64>,
+    /// The process that set it.
+    pub pid: Option<u64>,
 }
 
 impl Record {
@@ -70,6 +69,7 @@ impl Record {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             updated_at: v["updated_at"].as_str().and_then(parse_utc),
+            pid: v["owner"]["pid"].as_u64(),
         })
     }
 }
@@ -83,6 +83,9 @@ pub struct Meta {
     pub cwd: Option<String>,
     /// The app its last root record named. Not in the record: noted since.
     pub app: Option<String>,
+    /// The process that set that record: the same one when a suspended
+    /// program goes on.
+    pub pid: Option<u64>,
 }
 
 impl Meta {
@@ -105,6 +108,7 @@ impl Meta {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             app: v["app"].as_str().map(str::to_owned),
+            pid: None,
         })
     }
 
@@ -180,6 +184,12 @@ struct Retry {
     at: u64,
 }
 
+/// Whether `at` has come, for a wait of at most `max` seconds: one that seems
+/// longer means that the clock was set back.
+fn due(at: u64, now: u64, max: u64) -> bool {
+    now >= at || at > now + max
+}
+
 impl Retry {
     /// The retry after a failure at `now`, given the one that was pending. A
     /// failure before that was due, of a call some event asked for, doesn't
@@ -194,10 +204,9 @@ impl Retry {
         Self { since, wait, at }
     }
 
-    /// Whether to make the call. No wait is longer than [`RETRY_MAX_SECS`],
-    /// so one that seems to be means that the clock was set back.
+    /// Whether to make the call.
     fn due(&self, now: u64) -> bool {
-        now >= self.at || self.at > now + RETRY_MAX_SECS
+        due(self.at, now, RETRY_MAX_SECS)
     }
 
     /// Whether it was made again since it first failed.
@@ -222,16 +231,6 @@ impl Retry {
     }
 }
 
-/// What is known of a worker's program having ended.
-#[derive(Debug, Clone, Copy)]
-struct End {
-    /// When the block stops being a worker, in Unix seconds.
-    forget: u64,
-    /// Whether it did end. A program that cleared its records may run on,
-    /// which a root record before `forget` shows.
-    sure: bool,
-}
-
 #[derive(Debug, Clone, Default)]
 struct Block {
     label: String,
@@ -241,16 +240,18 @@ struct Block {
     /// program may clear its records and run on, as Claude Code does when
     /// the user trusts its folder.
     meta: Option<Meta>,
-    /// What an earlier run knew as `meta`. It counts once the block turns
-    /// out to hold a record: a restarted Rex brings blocks back as shells,
-    /// which hold none unless it resumes their program.
+    /// The `meta` it had before all its records were gone: in an earlier run,
+    /// before a source was lost, or in this session before its window moved
+    /// away. It counts again once the block holds a record. A restarted Rex
+    /// brings blocks back as shells, which hold none unless it resumes their
+    /// program.
     recalled: Option<Meta>,
-    /// When a read first found no records to go with `recalled`, in Unix
+    /// When to ask Rex next whether its program is gone, in Unix seconds, as
+    /// it holds no root record to show that it runs.
+    ask: Option<u64>,
+    /// Set once its program ended: when it stops being a worker, in Unix
     /// seconds.
-    vacant: Option<u64>,
-    /// Set once its program ended, or may have, until a meta record names a
-    /// lead again.
-    end: Option<End>,
+    forget: Option<u64>,
     /// When the effective state last changed, in Unix seconds.
     since: Option<u64>,
     /// See [`Row::changed`].
@@ -273,33 +274,37 @@ impl Block {
         self.retry.is_some() && self.meta.is_none()
     }
 
-    /// Whether it may still turn out to be the worker it was in an earlier
-    /// run.
-    fn awaited(&self, now: u64) -> bool {
-        let waits = |t| now.saturating_sub(t) < RESUME_GRACE_SECS;
-        self.recalled.is_some() && self.vacant.is_none_or(waits)
-    }
-
-    /// Whether what runs there now, if anything, is not the worker's program.
-    fn ended(&self, now: u64) -> bool {
-        self.end.is_some_and(|e| e.sure || now >= e.forget)
-    }
-
     /// Whether it was a worker and is none now that its program ended.
     fn forgotten(&self, now: u64) -> bool {
-        self.end.is_some_and(|e| now >= e.forget)
+        self.forget.is_some_and(|at| due(at, now, HOLD_SECS))
     }
 
-    /// Rex removed the records `ids`, as the program asked if `clear`.
-    fn remove_records(&mut self, ids: &[String], clear: bool, now: u64) {
-        for id in ids {
-            self.remove_record(id, now, Some(now));
+    /// Rex says its program is gone.
+    fn gone(&mut self, now: u64) {
+        self.ask = None;
+        // One without `meta` has shown no sign of the worker it was.
+        self.recalled = None;
+        if self.meta.is_some() {
+            self.remove_record("", now, None);
+            self.forget = Some(now);
         }
-        let main = ids.iter().any(|id| matches!(id.as_str(), "" | "meta"));
-        if main && self.meta.is_some() && !self.ended(now) {
-            let forget = now + END_GRACE_SECS;
-            let sure = !clear;
-            self.end = Some(End { forget, sure });
+    }
+
+    /// Rex removed the records `ids`.
+    fn remove_records(&mut self, ids: &[String], why: Removal, now: u64) {
+        for id in ids {
+            let main = matches!(id.as_str(), "" | "meta");
+            // Its program still stands by one that made room for others.
+            if main && why == Removal::Evicted {
+                continue;
+            }
+            self.remove_record(id, now, Some(now));
+            if main && self.meta.is_some() && self.forget.is_none() {
+                match why {
+                    Removal::Ended => (self.ask, self.forget) = (None, Some(now + HOLD_SECS)),
+                    _ => self.ask = Some(now + HOLD_SECS),
+                }
+            }
         }
     }
 
@@ -347,30 +352,47 @@ impl Block {
     fn set_record(&mut self, id: String, record: Record, now: u64, changed: Option<u64>) {
         let named = (id == "meta").then(|| Meta::from_record(&record));
         if let Some(meta) = named.flatten() {
-            (self.meta, self.recalled, self.end) = (Some(meta), None, None);
-        } else if self.ended(now) {
-            // Another program's.
-            return;
-        }
-        let awaited = self.awaited(now);
-        let recalled = self.recalled.take().filter(|_| awaited);
-        self.meta = self.meta.take().or(recalled);
-        if id.is_empty() {
-            self.end = None;
-            if let Some(meta) = &mut self.meta {
-                meta.app = Some(record.app.clone());
+            self.meta = Some(meta);
+            (self.recalled, self.ask, self.forget) = (None, None, None);
+        } else if self.forget.is_some() {
+            // Another program's, unless the worker's was only suspended.
+            let pid = self.meta.as_ref().and_then(|m| m.pid);
+            if !id.is_empty() || pid.is_none() || pid != record.pid {
+                return;
             }
+            self.forget = None;
         }
         self.track(record.updated_at.unwrap_or(now), changed, |b| {
             b.records.insert(id, record);
         });
+        self.claim();
+    }
+
+    /// Take a block that holds records for the worker it was.
+    fn claim(&mut self) {
+        if self.records.is_empty() {
+            return;
+        }
+        self.meta = self.meta.take().or(self.recalled.take());
+        if let Some(root) = self.records.get("") {
+            self.ask = None;
+            if let Some(meta) = &mut self.meta {
+                (meta.app, meta.pid) = (Some(root.app.clone()), root.pid);
+            }
+        }
+    }
+
+    /// What it was, if it was a worker as it left the session.
+    fn leave(self) -> Option<Meta> {
+        let meta = self.meta.or(self.recalled);
+        meta.filter(|_| self.forget.is_none())
     }
 
     /// Take `records` from a `program_status` answer. With `all` they
     /// replace the block's own: those missing are removed and changed ones
-    /// set, and a block left with none is nobody's worker. Without, only
-    /// records the block hasn't got are set, as an event may already have
-    /// brought a newer one.
+    /// set, and one left with none has yet to show that it is a worker still.
+    /// Without, only records the block hasn't got are set, as an event may
+    /// already have brought a newer one.
     fn load_records(&mut self, mut records: Vec<(String, Record)>, now: u64, all: bool) {
         // It says whose the others are.
         records.sort_by_key(|(rid, _)| rid != "meta");
@@ -384,8 +406,9 @@ impl Block {
             for rid in gone {
                 self.remove_record(&rid, now, None);
             }
-            if records.is_empty() {
-                self.meta = None;
+            if records.is_empty() && self.forget.is_none() {
+                self.recalled = self.meta.take().or(self.recalled.take());
+                self.ask = None;
             }
         }
         for (rid, record) in records {
@@ -395,7 +418,15 @@ impl Block {
                 self.set_record(rid, record, now, at);
             }
         }
+        self.claim();
     }
+}
+
+/// Whether nothing of the worker's program is left in its pane. Without an
+/// answer it isn't gone: losing a worker is worse than listing one too many.
+fn is_gone(rex: &dyn Rex, session: &str, block: &str) -> bool {
+    let process = rex.block_call(session, block, "process");
+    process.is_ok_and(|p| rex::at_prompt(&p))
 }
 
 /// The records in a `program_status` answer, with their ids. Entries
@@ -477,6 +508,9 @@ pub struct Model {
     /// Blocks that closed, for as long as the listing still has them: a
     /// listing may be behind the events, and must not bring them back.
     closed: HashSet<String>,
+    /// What the workers were whose blocks left the session: one whose window
+    /// moved to another session may come back, by then without its record.
+    left: HashMap<String, Meta>,
 }
 
 impl Model {
@@ -492,12 +526,12 @@ impl Model {
             retry_from: 0,
             dropped: HashMap::new(),
             closed: HashSet::new(),
+            left: HashMap::new(),
         }
     }
 
     /// Take `block` for the worker `meta` says it was in an earlier run, if
-    /// the first listing has it and it holds a record then, or within
-    /// [`RESUME_GRACE_SECS`].
+    /// the first listing has it: see [`Block::recalled`].
     pub fn recall(&mut self, block: String, meta: Meta) {
         if meta.lead == self.lead {
             self.blocks.entry(block).or_default().recalled = Some(meta);
@@ -554,7 +588,9 @@ impl Model {
                 view: true,
             },
             Event::BlockClosed(block, _) => {
-                self.blocks.remove(&block);
+                if let Some(meta) = self.blocks.remove(&block).and_then(Block::leave) {
+                    self.left.insert(block.clone(), meta);
+                }
                 self.dropped.remove(&block);
                 self.closed.insert(block);
                 Needs::default()
@@ -565,9 +601,9 @@ impl Model {
                 self.entry(block).set_record(id, record, now, Some(now));
                 Needs::default()
             }
-            Event::StatusRemoved { block, ids, clear } => {
+            Event::StatusRemoved { block, ids, why } => {
                 if let Some(b) = self.blocks.get_mut(&block) {
-                    b.remove_records(&ids, clear, now);
+                    b.remove_records(&ids, why, now);
                 }
                 Needs::default()
             }
@@ -599,6 +635,7 @@ impl Model {
         for id in self.take_listing(list, now, all) {
             self.read(rex, session, &id, now, start, all);
         }
+        self.ask(rex, session, now, start);
         self.listed = true;
         self.note_workers(now);
         self.rest(start, now, 1);
@@ -643,24 +680,44 @@ impl Model {
         let known = block.meta.as_ref().or(block.recalled.as_ref());
         let known = known.and_then(|m| m.app.clone());
         block.load_records(records, now, replace);
-        block.vacant.get_or_insert(read);
+        if block.recalled.is_some() {
+            block.ask.get_or_insert(read + HOLD_SECS);
+        }
         let ours = block.meta.as_ref().is_some_and(|m| m.lead == self.lead);
-        if !doubtful || !ours || block.ended(now) {
+        if !doubtful || !ours || block.forget.is_some() {
             return;
         }
         let other = !meta && known.is_some() && root.is_some() && known != root;
-        // Without an answer it stays: losing a worker is worse than listing
-        // one too many.
-        if other
-            || rex
-                .block_call(session, id, "process")
-                .is_ok_and(|p| rex::at_prompt(&p))
-        {
-            block.remove_record("", now, None);
-            block.end = Some(End {
-                forget: now,
-                sure: true,
-            });
+        if other || is_gone(rex, session, id) {
+            block.gone(now);
+        }
+    }
+
+    /// Ask whether the program is gone of each worker that has gone without a
+    /// root record for a while. It may wait in a dialog: Claude Code has more
+    /// after its folder prompt, and sets no record for them. Those not reached
+    /// within [`RETRY_PASS`] of `start`, when it was `now`, wait for the next
+    /// pass.
+    fn ask(&mut self, rex: &dyn Rex, session: &str, now: u64, start: Instant) {
+        let blocks = self.blocks.iter();
+        let mut due: Vec<(u64, String)> = blocks
+            .filter(|(_, b)| b.recalled.is_some() || self.is_ours(b, now))
+            .filter_map(|(id, b)| Some((b.ask?, id.clone())))
+            .filter(|(at, _)| due(*at, now, RETRY_MAX_SECS))
+            .collect();
+        due.sort();
+        for (_, id) in due {
+            if start.elapsed() >= RETRY_PASS {
+                break;
+            }
+            let gone = is_gone(rex, session, &id);
+            let next = now + start.elapsed().as_secs() + RETRY_MAX_SECS;
+            let block = self.blocks.get_mut(&id).expect("listed above");
+            if gone {
+                block.gone(now);
+            } else {
+                block.ask = Some(next);
+            }
         }
     }
 
@@ -677,10 +734,11 @@ impl Model {
         }
     }
 
-    /// Make the failed calls that are due again, the listing or blocks'
-    /// records: those not retried yet first, then the longest due. Those not
-    /// reached within [`RETRY_PASS`] wait for the next pass. Gives how the
-    /// listing went if it was made.
+    /// Make the calls that are due: those that failed before, the listing or
+    /// blocks' records, and then [`Model::ask`]. Of the failed ones, those not
+    /// retried yet go first, then the longest due. Those not reached within
+    /// [`RETRY_PASS`] wait for the next pass. Gives how the listing went if it
+    /// was made.
     pub fn retry(&mut self, rex: &dyn Rex, session: &str, now: u64) -> Option<Result<()>> {
         // A rest longer than any is one from before the clock was set back.
         if self.retry_from > now + RETRY_MAX_SECS + 2 {
@@ -711,6 +769,7 @@ impl Model {
                 Some(_) => {}
             }
         }
+        self.ask(rex, session, now, start);
         self.note_workers(now);
         self.rest(start, now, RETRY_REST);
         listed
@@ -732,8 +791,11 @@ impl Model {
         self.blocks.retain(|id, block| {
             let keep = list.iter().any(|b| &b.id == id);
             if !keep {
-                let label = std::mem::take(&mut block.label);
-                self.dropped.insert(id.clone(), label);
+                let block = std::mem::take(block);
+                self.dropped.insert(id.clone(), block.label.clone());
+                if let Some(meta) = block.leave() {
+                    self.left.insert(id.clone(), meta);
+                }
             }
             keep
         });
@@ -752,6 +814,9 @@ impl Model {
             }
             if all || (!block.fetched && block.retry.is_none_or(|r| r.overdue(now))) {
                 fresh.push(info.id.clone());
+            }
+            if block.meta.is_none() && block.recalled.is_none() {
+                block.recalled = self.left.remove(&info.id);
             }
             block.label = info.label;
             block.placed = info.placed;
@@ -821,7 +886,7 @@ impl Model {
                     },
                     task,
                     meta,
-                    exited: b.end.map(|e| e.sure),
+                    exited: b.forget.map(|_| true).or(b.ask.map(|_| false)),
                     host: None,
                 }
             })
@@ -850,10 +915,10 @@ impl Model {
     }
 
     /// The blocks that may be workers for all we know: see [`Block::unread`]
-    /// and [`Block::awaited`].
-    pub fn unsure(&self, now: u64) -> impl Iterator<Item = &str> {
+    /// and [`Block::recalled`].
+    pub fn unsure(&self) -> impl Iterator<Item = &str> {
         let blocks = self.blocks.iter();
-        let unsure = blocks.filter(move |(_, b)| b.unread() || b.awaited(now));
+        let unsure = blocks.filter(|(_, b)| b.unread() || b.recalled.is_some());
         unsure.map(|(id, _)| id.as_str())
     }
 
@@ -864,7 +929,8 @@ impl Model {
     /// The roster is done once it has had workers and has none left, or when
     /// it never got one within the startup grace. Either way, a block created
     /// within the grace that hasn't sent a meta record yet may be a worker
-    /// still starting, so it keeps the roster open. So does a block whose
+    /// still starting, so it keeps the roster open. So does one that may turn
+    /// out to be a worker still, see [`Block::recalled`], and a block whose
     /// records can't be read, for a while: see [`Retry::holds`].
     pub fn should_exit(&self, now: u64) -> bool {
         let starting = self.blocks.values().any(|b| {
@@ -879,7 +945,8 @@ impl Model {
         } else {
             now.saturating_sub(self.started) >= STARTUP_GRACE_SECS
         };
-        done && !starting && !unread
+        let recalled = self.blocks.values().any(|b| b.recalled.is_some());
+        done && !starting && !unread && !recalled
     }
 }
 
@@ -993,6 +1060,7 @@ mod tests {
                 state: state.into(),
                 msg: msg.map(Into::into),
                 updated_at: None,
+                pid: None,
             },
         }
     }
@@ -1548,7 +1616,7 @@ mod tests {
             Event::StatusRemoved {
                 block: "block:a".into(),
                 ids: vec!["sub".into()],
-                clear: false,
+                why: Removal::Ended,
             },
             22,
         );
@@ -1693,7 +1761,7 @@ mod tests {
             m
         };
         let mut m = read(100);
-        assert_eq!(m.unsure(0).collect::<Vec<_>>(), ["block:a"]);
+        assert_eq!(m.unsure().collect::<Vec<_>>(), ["block:a"]);
         // Until it is retried it may only be waiting its turn.
         assert!(!m.should_exit(100 + UNTRIED_GRACE_SECS - 1));
         assert!(m.should_exit(100 + UNTRIED_GRACE_SECS));
@@ -1702,7 +1770,7 @@ mod tests {
         assert!(m.should_exit(100 + UNREAD_GRACE_SECS));
         // Another lead's worker is not ours, whatever else it holds.
         m.apply(meta("block:a", "block:other", None), 101);
-        assert_eq!(m.unsure(0).count(), 0);
+        assert_eq!(m.unsure().count(), 0);
         assert!(m.should_exit(101));
         // Nor is one that has gone.
         let mut m = read(100);
@@ -1801,6 +1869,7 @@ mod tests {
                     task: Some("t".into()),
                     cwd: None,
                     app: Some("claude-code".into()),
+                    pid: None,
                 },
                 exited: None,
             }]
@@ -1911,7 +1980,7 @@ mod tests {
             Event::StatusRemoved {
                 block: "block:a".into(),
                 ids: vec![String::new()],
-                clear: false,
+                why: Removal::Ended,
             },
             600,
         );
@@ -1924,7 +1993,7 @@ mod tests {
         Event::StatusRemoved {
             block: block.into(),
             ids: vec![id.into()],
-            clear: false,
+            why: Removal::Ended,
         }
     }
 

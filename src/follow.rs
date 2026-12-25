@@ -111,6 +111,9 @@ pub struct Tracker {
     /// Blocks that couldn't be read at that diff, and haven't been since:
     /// their workers may be as old as any it saw.
     late: HashSet<String>,
+    /// Workers whose program exited, their block still open: one that was
+    /// only suspended may go on, or a new worker may start there.
+    left: HashMap<String, Seen>,
 }
 
 fn stopped(state: &str) -> bool {
@@ -202,7 +205,8 @@ impl Tracker {
         let fresh = !self.primed;
         self.primed = true;
         for row in rows {
-            let prev = self.seen.get(&row.block).cloned();
+            let left = self.left.remove(&row.block);
+            let prev = self.seen.get(&row.block).cloned().or(left);
             let was = prev.as_ref().map(|p| p.state.clone());
             // A worker read late is part of the fresh start, unless its state
             // is known to have changed since.
@@ -231,7 +235,9 @@ impl Tracker {
                         w.since = now;
                         w.printed = fresh;
                         w.ready = was.as_deref().is_none_or(|s| s == "starting")
-                            && !(late && row.state == "done");
+                            && !(late && row.state == "done")
+                            // Not one that goes on after it was suspended.
+                            && w.exited != Some(true);
                     }
                 } else {
                     let held = was.is_some() && w.held();
@@ -270,7 +276,7 @@ impl Tracker {
             .collect();
         gone.sort();
         for block in gone {
-            let w = self.seen.remove(&block).expect("listed above");
+            let mut w = self.seen.remove(&block).expect("listed above");
             if w.held() {
                 out.push(stop_line(&w, reports));
             }
@@ -279,6 +285,8 @@ impl Tracker {
                 out.push(format!("{} exited", w.name()));
             }
             if forgotten {
+                w.exited = Some(true);
+                self.left.insert(block, w);
                 continue;
             }
             // A worker that closed while no watcher ran may have reported.
@@ -506,7 +514,7 @@ impl<'a> Follow<'a> {
         let mut forgotten = HashSet::new();
         let mut rows = Vec::new();
         for (i, feed) in self.feeds.iter().enumerate() {
-            unsure.extend(feed.model.unsure(now).map(|b| key(i, feed, b)));
+            unsure.extend(feed.model.unsure().map(|b| key(i, feed, b)));
             forgotten.extend(feed.model.forgotten(now).map(|b| key(i, feed, b)));
             for mut row in feed.rows(now, i == 0) {
                 row.block = key(i, feed, &row.block);
@@ -1007,6 +1015,7 @@ mod tests {
                     state: state.into(),
                     msg: msg.map(Into::into),
                     updated_at: None,
+                    pid: None,
                 },
             })
         }
@@ -1187,6 +1196,7 @@ mod tests {
                     state: "idle".into(),
                     msg: Some(json!({ "lead": LEAD }).to_string()),
                     updated_at: None,
+                    pid: None,
                 },
             })
         }
@@ -1579,10 +1589,15 @@ mod tests {
             assert_eq!(rex.params(STATUS).len(), 1);
         }
 
-        /// What Rex answers for `block:a`'s pane with its own shell in front.
-        fn at_prompt(rex: &Fake) {
+        /// What Rex answers for a pane with its own shell in front.
+        fn shell_in_front() -> Value {
             let shell = json!({"pid": 7, "name": "zsh", "argv0": "-zsh"});
-            rex.on(PROCESS, json!({"child": shell, "foreground": shell}));
+            json!({"child": shell, "foreground": shell})
+        }
+
+        /// `block:a`'s pane has its own shell in front.
+        fn at_prompt(rex: &Fake) {
+            rex.on(PROCESS, shell_in_front());
         }
 
         const PROCESS: &str = "block:a process";
@@ -1595,6 +1610,7 @@ mod tests {
         fn a_program_that_ends_after_a_clear_exited() {
             let rex = server("block:a", "fix");
             // In a pane that stays open, Rex says nothing more.
+            at_prompt(&rex);
             let mut f = alone(&rex);
             f.start(&mut ok, 100).unwrap();
             assert!(f.message(removed(ALL, "clear"), 110).unwrap().is_empty());
@@ -1613,12 +1629,6 @@ mod tests {
                 assert!(f.tick(&mut ok, 140).is_empty());
                 assert!(f.done(140));
             }
-            // Even if it starts before the exit was printed.
-            let mut f = alone(&rex);
-            f.start(&mut ok, 100).unwrap();
-            f.message(removed(ALL, "clear"), 110).unwrap();
-            let lines = f.message(root("blocked", None), 121).unwrap();
-            assert_eq!(lines, ["fix exited"]);
             // Its block may close first.
             let mut f = alone(&rex);
             f.start(&mut ok, 100).unwrap();
@@ -1654,6 +1664,202 @@ mod tests {
                 f.start(&mut ok, 100).unwrap();
                 f.message(removed(ids, reason), 110).unwrap();
                 assert_eq!(f.message(closed(), 110).unwrap(), ["fix closed"]);
+            }
+        }
+
+        /// What Rex answers for `block:a`'s pane with Claude Code in front.
+        fn claude_in_front(rex: &Fake) {
+            let shell = json!({"pid": 7, "name": "zsh", "argv0": "-zsh"});
+            let claude = json!({"pid": 8, "name": "2.1.358", "argv0": "claude"});
+            rex.on(PROCESS, json!({"child": shell, "foreground": claude}));
+        }
+
+        /// `block:a`'s root record as the program `pid` sets it.
+        fn root_by(pid: u64, state: &str) -> Message {
+            let record = json!({"app": "claude-code", "state": state, "owner": {"pid": pid}});
+            let payload = json!({"block_id": "block:a", "name": "program_status_changed",
+                "payload": {"record": record}});
+            let line = json!({"type": "session_event",
+                "payload": {"event": {"type": "block_event", "payload": payload}}});
+            (0, 1, crate::events::parse(&line.to_string()))
+        }
+
+        #[test]
+        fn a_worker_that_waits_in_a_dialog_without_a_record_is_kept() {
+            // Claude Code asks about an MCP server after the folder prompt.
+            let rex = server("block:a", "fix");
+            claude_in_front(&rex);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(ALL, "clear"), 110).unwrap();
+            for now in 110..200 {
+                assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+                assert!(!f.done(now));
+            }
+            // Asked at 120, 150 and 180.
+            assert_eq!(rex.params(PROCESS).len(), 3);
+            f.message(root("idle", None), 200).unwrap();
+            assert_eq!(f.tick(&mut ok, 210), ["fix ready"]);
+            f.tick(&mut ok, 300);
+            assert_eq!(rex.params(PROCESS).len(), 3);
+            // One that ends in the dialog is noticed, though nothing says so,
+            // and a call that fails is no end.
+            f.message(removed(&[""], "clear"), 300).unwrap();
+            rex.fail(PROCESS);
+            assert!((301..340).all(|now| f.tick(&mut ok, now).is_empty()));
+            rex.heal();
+            at_prompt(&rex);
+            assert_eq!(f.tick(&mut ok, 340), ["fix exited"]);
+            assert!(f.done(340));
+        }
+
+        #[test]
+        fn a_restart_keeps_a_worker_that_waits_in_a_dialog() {
+            let dir = reports_dir("restart-dialog");
+            let rex = server("block:a", "fix");
+            let mut f = after_rex_restart(&rex, &dir, Some(removed(ALL, "clear")));
+            claude_in_front(&rex);
+            for now in 120..200 {
+                let lines = if now == 120 {
+                    f.start(&mut ok, now).unwrap()
+                } else {
+                    f.tick(&mut ok, now)
+                };
+                assert!(lines.is_empty(), "{now}: {lines:?}");
+                assert!(!f.done(now));
+            }
+            f.message(root("idle", None), 200).unwrap();
+            assert_eq!(f.tick(&mut ok, 210), ["fix ready"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_suspended_program_that_goes_on_is_the_worker_again() {
+            // Ctrl-Z, then `fg`: within 10 s, and after it was forgotten.
+            for back in [113, 140] {
+                let dir = reports_dir("suspended");
+                let path = dir.join("fix#1.md");
+                write_report(&path, "fix#1 succeeded\n", 108);
+                let rex = server("block:a", "fix");
+                let mut f = alone(&rex);
+                f.reports = Some(dir.clone());
+                f.start(&mut ok, 100).unwrap();
+                f.message(root_by(8, "working"), 105).unwrap();
+                let lines = f.message(removed(&[""], "foreground"), 110).unwrap();
+                assert_eq!(lines, ["fix exited"]);
+                f.tick(&mut ok, back - 1);
+                // Another program's record is not the worker's.
+                let lines = f.message(root_by(9, "blocked"), back - 1).unwrap();
+                assert!(lines.is_empty(), "{lines:?}");
+                f.message(root_by(8, "done"), back).unwrap();
+                assert!(!f.done(back + 9));
+                let done = format!("fix done: fix#1 succeeded ({})", path.display());
+                assert_eq!(f.tick(&mut ok, back + 10), [done]);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        #[test]
+        fn records_lost_for_another_reason_are_no_exit() {
+            for reason in ["reset", "prompt", "something new"] {
+                let rex = server("block:a", "fix");
+                claude_in_front(&rex);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                f.message(removed(ALL, reason), 110).unwrap();
+                assert!((111..150).all(|now| f.tick(&mut ok, now).is_empty()));
+                // It ends, and its shell says so.
+                at_prompt(&rex);
+                assert_eq!(f.tick(&mut ok, 150), ["fix exited"], "{reason}");
+            }
+            // Rex keeps so many records per block, and drops the oldest.
+            let rex = server("block:a", "fix");
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            f.message(removed(&["meta"], "evicted"), 110).unwrap();
+            f.message(removed(&[""], "evicted"), 110).unwrap();
+            assert!((111..150).all(|now| f.tick(&mut ok, now).is_empty()));
+            assert!(rex.params(PROCESS).is_empty());
+            f.message(root("done", None), 150).unwrap();
+            assert_eq!(f.tick(&mut ok, 160), ["fix done"]);
+        }
+
+        #[test]
+        fn a_reconnect_waits_for_a_worker_whose_records_are_not_back() {
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            f.start(&mut ok, 100).unwrap();
+            f.message((1, 1, None), 110).unwrap();
+            bert.on("block:b program_status", json!({"records": []}));
+            let lines = f.tick(&mut ok, 115);
+            assert_eq!(lines, ["rexroster events: bert: reconnected"]);
+            assert!(!f.feeds[1].done(116));
+            let lines = f.message((1, 2, status("block:b", "blocked", None)), 116);
+            assert_eq!(lines.unwrap(), ["bert/docs blocked: t"]);
+        }
+
+        #[test]
+        fn a_reconnect_does_not_wait_for_a_worker_that_exited() {
+            let (local, bert) = (server("block:a", "fix"), server("block:b", "docs"));
+            let mut f = follow(&local, &bert);
+            f.start(&mut ok, 100).unwrap();
+            let ended = Event::StatusRemoved {
+                block: "block:b".into(),
+                ids: vec![String::new()],
+                why: crate::events::Removal::Ended,
+            };
+            let lines = f.message((1, 1, Some(ended)), 105).unwrap();
+            assert_eq!(lines, ["bert/docs exited"]);
+            f.message((1, 1, None), 110).unwrap();
+            bert.on("block:b program_status", json!({"records": []}));
+            let lines = f.tick(&mut ok, 115);
+            assert_eq!(lines, ["rexroster events: bert: reconnected"]);
+            assert!(f.feeds[1].done(116));
+            // Nor is what runs there now the worker.
+            let blocked = (1, 2, status("block:b", "blocked", None));
+            assert!(f.message(blocked, 116).unwrap().is_empty());
+        }
+
+        #[test]
+        fn a_cleared_worker_whose_window_moves_away_and_back_is_followed_again() {
+            let listed = json!({"blocks": [{"block_id": "block:a", "label": "fix"}]});
+            for closes in [true, false] {
+                let rex = server("block:a", "fix");
+                claude_in_front(&rex);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                f.message(removed(ALL, "clear"), 110).unwrap();
+                f.message(root("working", None), 111).unwrap();
+                rex.on("session.list_blocks", json!({"blocks": []}));
+                let moved = || (0, 1, Some(Event::ViewChanged));
+                let mut lines = Vec::new();
+                if closes {
+                    lines.extend(f.message(closed(), 120).unwrap());
+                }
+                lines.extend(f.message(moved(), 120).unwrap());
+                assert_eq!(lines, ["fix closed"]);
+                // Rex sends its record before it says the block is there.
+                f.message(root("blocked", None), 130).unwrap();
+                only_root(&rex, "blocked", None);
+                rex.on("session.list_blocks", listed.clone());
+                let created = (0, 1, labelled("block_created", "block:a", "fix"));
+                assert_eq!(f.message(created, 130).unwrap(), ["fix blocked: t"]);
+                assert!(!f.done(200));
+            }
+        }
+
+        #[test]
+        fn a_clock_set_back_does_not_hold_an_exit_up() {
+            for (ids, reason) in [(ALL, "clear"), (&[""][..], "foreground")] {
+                let rex = server("block:a", "fix");
+                at_prompt(&rex);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 10_000).unwrap();
+                f.message(removed(ids, reason), 10_100).unwrap();
+                for now in 6_400..6_440 {
+                    f.tick(&mut ok, now);
+                }
+                assert!(f.tracker.seen.is_empty() && f.done(6_440), "{reason}");
             }
         }
 
@@ -1771,6 +1977,7 @@ mod tests {
                 f.message(last, 110).unwrap();
             }
             rex.on(STATUS, json!({"records": []}));
+            at_prompt(rex);
             rerun(rex, &f, dir)
         }
 
@@ -1840,6 +2047,13 @@ mod tests {
                 assert!(f.tick(&mut ok, now).is_empty(), "{now}");
             }
             assert_eq!(f.tick(&mut ok, 131), ["fix closed"]);
+            // A slow answer counts from when it came.
+            block_a(&rex);
+            let mut f = after_rex_restart(&rex, &dir, None);
+            rex.on_call(STATUS, |_| std::thread::sleep(Duration::from_millis(1100)));
+            assert!(f.start(&mut ok, 120).unwrap().is_empty());
+            assert!(f.tick(&mut ok, 130).is_empty());
+            assert_eq!(f.tick(&mut ok, 135), ["fix closed"]);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -1912,9 +2126,7 @@ mod tests {
             let mut f = follow(&local, &bert);
             f.start(&mut ok, 100).unwrap();
             f.message((1, 1, None), 110).unwrap();
-            let shell = json!({"pid": 7, "name": "zsh", "argv0": "-zsh"});
-            let process = json!({"child": shell, "foreground": shell});
-            bert.on("block:b process", process);
+            bert.on("block:b process", shell_in_front());
             let left = json!({"app": "claude-code", "state": "done"});
             bert.on("block:b program_status", json!({"records": [left]}));
             let lines = f.tick(&mut ok, 110 + RETRY_SECS);
@@ -1976,7 +2188,7 @@ mod tests {
             let cleared = Event::StatusRemoved {
                 block: "block:b".into(),
                 ids: vec![String::new(), "meta".into()],
-                clear: true,
+                why: crate::events::Removal::Cleared,
             };
             f.message((1, 1, Some(cleared)), 110).unwrap();
             f.message((1, 1, None), 110).unwrap();
@@ -1985,10 +2197,12 @@ mod tests {
             assert_eq!(lines, ["rexroster events: bert: reconnected"]);
             bert.heal();
             bert.on("block:b program_status", json!({"records": []}));
-            assert_eq!(
-                f.tick(&mut ok, 111 + RETRY_SECS),
-                ["bert/docs exited", "bert/docs closed"]
-            );
+            bert.on("block:b process", shell_in_front());
+            for now in 116..126 {
+                assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+            }
+            let lines = f.tick(&mut ok, 126);
+            assert_eq!(lines, ["bert/docs exited", "bert/docs closed"]);
         }
 
         #[test]
@@ -2026,15 +2240,19 @@ mod tests {
                 f.start(&mut ok, 100).unwrap();
                 // Also in a run that only has the state file to go by.
                 bert.on("block:b program_status", json!({ "records": records }));
+                if want.is_some() {
+                    bert.on("block:b process", shell_in_front());
+                }
                 let mut next = follow(&local, &bert);
                 next.tracker = restart(&f.tracker, &dir);
                 let want: Vec<&str> = want.into_iter().collect();
                 assert!(next.start(&mut ok, 105).unwrap().is_empty());
                 assert_eq!(next.tick(&mut ok, 115), want);
                 f.message((1, 1, None), 110).unwrap();
-                let lines = f.tick(&mut ok, 110 + RETRY_SECS);
-                assert_eq!(lines[0], "rexroster events: bert: reconnected");
-                assert_eq!(lines[1..], want);
+                let lines = f.tick(&mut ok, 115);
+                assert_eq!(lines, ["rexroster events: bert: reconnected"]);
+                assert!(f.tick(&mut ok, 124).is_empty());
+                assert_eq!(f.tick(&mut ok, 125), want);
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }

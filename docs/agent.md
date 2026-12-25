@@ -183,7 +183,7 @@ rexroster events "$REX_BLOCK" --reports <dir>
 | `<name> done: no report` | it stopped without one: read its screen |
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
 | `<name> error: <msg>` | Claude Code reported an error, or the worker's command couldn't be started (`running <command>: …`) |
-| `<name> exited` | its program exited; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported |
+| `<name> exited` | its program exited, or was suspended with Ctrl-Z; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported, unless a suspended program goes on |
 | `<name> closed` | its block closed. It can follow `exited` by up to 10 s. After a restart of `events` it can also mean that the block, though open, has no status left: the program ended meanwhile, or Rex restarted (see [Traps](#traps)) |
 
 `idle` may stand in for `done`. A worker waiting on its own subagent counts as
@@ -207,8 +207,12 @@ reports only the workers already blocked or in error.
 Claude Code clears a worker's status, the record that names you included, when
 its "trust this folder" prompt is answered and when it exits. A running
 `events` or roster still knows the worker is yours, and so does an `events`
-restarted with the same `--reports`. `<name> exited` comes 10 s late then, as
-the worker may run on. An `events` or roster started fresh after the prompt was
+restarted with the same `--reports`. As the worker may run on, `<name> exited`
+comes at least 10 s late then, once the pane's own shell is in front again
+(asked every 30 s). If its block closes first, both lines come at once. Claude
+Code can ask more before it is ready, such as whether to use the project's MCP
+servers, and sets no status for that: no line tells you, so read the screen of
+a worker that doesn't get to `ready`. An `events` or roster started fresh after the prompt was
 answered can't tell and leaves the worker out, so start `events` before you
 answer it. If someone quits a worker's Claude Code and starts their own in the
 same pane while `events` is down, the next `events` takes it for the worker.

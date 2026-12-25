@@ -203,6 +203,7 @@ mod tests {
                 state: "idle".into(),
                 msg: Some(r#"{"lead":"block:lead"}"#.into()),
                 updated_at: None,
+                pid: None,
             },
         };
         assert!(!feed.take(1, Some(meta), now));

@@ -2125,6 +2125,7 @@ mod tests {
             state: "idle".into(),
             msg: Some(r#"{"lead":"block:lead"}"#.into()),
             updated_at: None,
+            pid: None,
         };
         a.model.apply(
             Event::Status {
@@ -2150,6 +2151,7 @@ mod tests {
             state: "idle".into(),
             msg: Some(r#"{"lead":"block:lead"}"#.into()),
             updated_at: None,
+            pid: None,
         };
         a.model.apply(
             Event::Status {
@@ -2476,6 +2478,7 @@ mod tests {
             state: "idle".into(),
             msg: Some(r#"{"lead":"block:lead"}"#.into()),
             updated_at: None,
+            pid: None,
         };
         tx.send(Msg::Rex(Some(Event::Status {
             block: "block:w2".into(),
@@ -2681,15 +2684,19 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].state, "starting");
         assert_eq!(rows[0].task.as_deref(), Some("t"));
-        // With no new root record its program has ended.
-        assert!(a.rows(now() + 11).is_empty());
-        assert!(a.done(now() + 11));
-        // It lists the block again, and closes with it.
         a.model.refresh(&local, "s", now()).unwrap();
         assert!(!a.done(now()));
-        local.on("session.list_blocks", json!({"blocks": []}));
-        a.model.refresh(&local, "s", now()).unwrap();
-        assert!(a.done(now()));
+        // It goes once Rex says that its program is gone.
+        a.model.retry(&local, "s", now() + 11);
+        assert!(!a.done(now() + 11));
+        let shell = json!({"pid": 7, "name": "zsh", "argv0": "-zsh"});
+        local.on(
+            "block:a process",
+            json!({"child": shell, "foreground": shell}),
+        );
+        a.model.retry(&local, "s", now() + 42);
+        assert!(a.rows(now() + 42).is_empty());
+        assert!(a.done(now() + 42));
     }
 
     #[test]
@@ -2979,6 +2986,7 @@ mod tests {
                 state: "idle".into(),
                 msg: Some(r#"{"lead":"block:lead"}"#.into()),
                 updated_at: None,
+                pid: None,
             };
             a.model.apply(
                 Event::Status {
@@ -5369,6 +5377,7 @@ mod tests {
             state: "idle".into(),
             msg: Some(r#"{"lead":"block:lead"}"#.into()),
             updated_at: None,
+            pid: None,
         };
         let (tx, rx) = mpsc::channel();
         // A worker starts while every listing fails; Enter and q wait behind it.
