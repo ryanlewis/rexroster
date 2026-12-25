@@ -1734,7 +1734,14 @@ mod tests {
 
         const MODES: &str = "block:a modes";
         const TITLE: &str = "block:a title";
-        const RESUME: &str = "block:a program_resume_records";
+        const DIALOG: &str = "❯ Continue without it\n\nenter to confirm · esc to reject\n";
+        const MAIN: &str =
+            "enter to confirm\n────\n❯ Try \"fix lint errors\"\n────\n manual mode on\n";
+
+        /// What Rex answers for the text on any block's screen.
+        fn screen(rex: &Fake, text: &str) {
+            rex.on("block.method", json!({ "content": text }));
+        }
         const STUCK: &str = "fix blocked: no status yet, read its screen";
 
         /// What Rex answers for `block:a`'s terminal modes: as Claude Code
@@ -1744,8 +1751,7 @@ mod tests {
             rex.on(MODES, json!({ "modes": [paste] }));
             // The shell it was started from may have set one.
             rex.on(TITLE, json!({"title": "~/repo", "owner": {"pid": 7}}));
-            // And another program may have run there.
-            rex.on(RESUME, json!({"records": [{"owner": {"pid": 6}}]}));
+            screen(rex, if shown { DIALOG } else { "" });
         }
 
         /// The lines of a tick every second, with their times.
@@ -1811,6 +1817,30 @@ mod tests {
         }
 
         #[test]
+        fn a_dialog_is_known_by_the_keys_it_names_last() {
+            for (text, stuck) in [
+                (DIALOG, true),
+                ("[✔] two\n\n  space to select · esc to reject all", true),
+                (
+                    "↑/↓ to navigate · Enter to\ncontinue · ctrl+t to disable",
+                    true,
+                ),
+                (MAIN, false),
+                ("❯ fix it\n manual mode on · esc to interrupt", false),
+                ("", false),
+            ] {
+                let rex = server("block:a", "fix");
+                records_by(&rex, 8, true, None);
+                claude_in_front(&rex);
+                dialog(&rex, true);
+                screen(&rex, text);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 100).unwrap();
+                assert_eq!(!ticks(&mut f, 100..200).is_empty(), stuck, "{text}");
+            }
+        }
+
+        #[test]
         fn a_second_dialog_without_a_status_is_reported_too() {
             let rex = server("block:a", "fix");
             claude_in_front(&rex);
@@ -1822,7 +1852,7 @@ mod tests {
             dialog(&rex, false);
             assert!(ticks(&mut f, 161..200).is_empty());
             dialog(&rex, true);
-            assert_eq!(ticks(&mut f, 200..400), [(280, STUCK.into())]);
+            assert_eq!(ticks(&mut f, 200..400), [(250, STUCK.into())]);
         }
 
         #[test]
@@ -1849,34 +1879,6 @@ mod tests {
         }
 
         #[test]
-        fn a_dialog_counts_once_it_lasted_as_long_as_it_took_to_show() {
-            // Claude Code that sets no title, on a busy machine: its main
-            // screen looks like a dialog until it says how to resume it.
-            for (shown, resumes, line) in [
-                (125, Some(155), None),
-                (125, None, Some(160)),
-                // At least 20 s and at most 60.
-                (105, None, Some(130)),
-                (225, None, Some(310)),
-            ] {
-                let rex = server("block:a", "fix");
-                records_by(&rex, 8, true, None);
-                claude_in_front(&rex);
-                dialog(&rex, false);
-                let mut f = alone(&rex);
-                f.start(&mut ok, 100).unwrap();
-                assert!(ticks(&mut f, 100..shown).is_empty());
-                dialog(&rex, true);
-                let until = resumes.unwrap_or(400);
-                let mut lines = ticks(&mut f, shown..until);
-                rex.on(RESUME, json!({"records": [{"owner": {"pid": 8}}]}));
-                lines.extend(ticks(&mut f, until..500));
-                let times: Vec<u64> = lines.iter().map(|(at, _)| *at).collect();
-                assert_eq!(times, Vec::from_iter(line), "{shown} {resumes:?}");
-            }
-        }
-
-        #[test]
         fn a_program_that_never_sends_a_status_is_not_blocked() {
             let front = |name: &str, argv0: &str| json!({"pid": 8, "name": name, "argv0": argv0});
             let on = json!({"name": "bracketed_paste", "number": 2004, "set": true});
@@ -1892,18 +1894,31 @@ mod tests {
                 rex.on(PROCESS, json!({"child": front, "foreground": front}));
                 rex.on(MODES, json!({ "modes": [on] }));
                 rex.on(TITLE, json!({"title": ""}));
+                screen(&rex, DIALOG);
                 let mut f = alone(&rex);
                 f.start(&mut ok, 100).unwrap();
                 assert!(ticks(&mut f, 100..300).is_empty(), "{front}");
                 assert!(!f.done(300));
             }
-            // Nor is Claude Code told to set no title, at work: it sets no
-            // status then either, but says how to resume it.
+            // Nor is `claude -p`, whatever it prints.
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, false);
+            let off = json!({"name": "bracketed_paste", "number": 2004, "set": false});
+            let other = json!({"name": "wraparound", "number": 7, "set": true});
+            rex.on(MODES, json!({ "modes": [off, other] }));
+            screen(&rex, DIALOG);
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..300).is_empty());
+            // Nor is Claude Code told to set no title, on its main screen: it
+            // never sets a status then either.
             let rex = server("block:a", "fix");
             records_by(&rex, 8, true, None);
             claude_in_front(&rex);
             dialog(&rex, true);
-            rex.on(RESUME, json!({"records": [{"owner": {"pid": 8}}]}));
+            screen(&rex, MAIN);
             let mut f = alone(&rex);
             f.start(&mut ok, 100).unwrap();
             assert!(ticks(&mut f, 100..300).is_empty());
@@ -1915,10 +1930,7 @@ mod tests {
                 dialog(&rex, true);
                 match answer {
                     Some(answer) => rex.on(MODES, answer),
-                    None => {
-                        rex.fail(TITLE);
-                        rex.fail(RESUME);
-                    }
+                    None => rex.fail(TITLE),
                 }
                 let mut f = alone(&rex);
                 f.start(&mut ok, 100).unwrap();

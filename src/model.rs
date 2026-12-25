@@ -49,11 +49,9 @@ const HOLD_SECS: u64 = 10;
 /// How long Rex is asked that every [`HOLD_SECS`], and not every
 /// [`RETRY_MAX_SECS`].
 const ASK_OFTEN_SECS: u64 = 60;
-/// How long Claude Code must seem to be in a startup dialog before it counts as
-/// stuck there: as long as it took to show it, within these bounds. Its main
-/// screen can seem one too at first, for longer the slower the machine is: up
-/// to 11 s when it took 25 s to show.
-const STUCK_SECS: std::ops::RangeInclusive<u64> = 20..=60;
+/// How long after the first look that found Claude Code in a startup dialog it
+/// counts as stuck there. That look is [`HOLD_SECS`] after its start, or later.
+const STUCK_SECS: u64 = 20;
 
 /// One program-status record.
 #[derive(Debug, Clone, PartialEq)]
@@ -282,12 +280,8 @@ impl Ask {
     fn looked(self, dialog: bool, now: u64) -> Self {
         let dialog = dialog.then(|| self.dialog.unwrap_or(now));
         let stuck = match dialog {
-            Some(shown) => {
-                let took = shown.saturating_sub(self.since);
-                let wait = took.clamp(*STUCK_SECS.start(), *STUCK_SECS.end());
-                let long = now.saturating_sub(shown) >= wait;
-                long.then_some(true).or(self.stuck)
-            }
+            Some(at) if now.saturating_sub(at) >= STUCK_SECS => Some(true),
+            Some(_) => self.stuck,
             None => Some(false),
         };
         Self {
@@ -504,8 +498,8 @@ fn is_gone(process: Option<&Value>, pid: Option<u64>) -> Option<bool> {
 /// answer. A program that can't be told to be Claude Code never is: it may
 /// never set a status. Nor is Claude Code while it loads, or on its main
 /// screen: on a busy machine its status can come long after that. It sets the
-/// terminal's title with it, and some time later says how to resume it. Told
-/// to set no title, it does only the latter, and never sets a status.
+/// terminal's title with that screen. Told to set none, it never sets a status
+/// either, so only the text tells.
 fn in_dialog(rex: &dyn Rex, session: &str, block: &str, process: Option<&Value>) -> Option<bool> {
     let process = process?;
     if !rex::claude_in_front(process) {
@@ -516,15 +510,23 @@ fn in_dialog(rex: &dyn Rex, session: &str, block: &str, process: Option<&Value>)
         return Some(false);
     }
     let title = rex.block_call(session, block, "title").ok()?;
-    let its = |v: &Value| v["owner"]["pid"] == process["foreground"]["pid"];
-    if its(&title) {
+    if title["owner"]["pid"] == process["foreground"]["pid"] {
         return Some(false);
     }
-    let resume = rex
-        .block_call(session, block, "program_resume_records")
-        .ok()?;
-    let resume = resume["records"].as_array();
-    Some(!resume.is_some_and(|r| r.iter().any(its)))
+    let text = rex::screen_text(rex, session, block).ok()?;
+    Some(names_dialog_keys(&text))
+}
+
+/// Whether a screen ends as Claude Code's startup dialogs do, with the keys
+/// that answer them. A narrow pane may wrap that line.
+fn names_dialog_keys(text: &str) -> bool {
+    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let last: Vec<&str> = lines.rev().take(2).collect();
+    let end = last.into_iter().rev().collect::<Vec<_>>().join(" ");
+    let end = end.to_lowercase();
+    ["enter to confirm", "enter to continue", "space to select"]
+        .iter()
+        .any(|keys| end.contains(keys))
 }
 
 /// The records in a `program_status` answer, with their ids. Entries

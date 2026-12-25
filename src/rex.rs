@@ -292,6 +292,20 @@ pub fn is_gone(process: &Value, pid: Option<u64>) -> bool {
             || started_by.is_some_and(|a| a.iter().all(|p| p["pid"] != pid)))
 }
 
+/// The text on a block's screen, without what scrolled off it.
+pub fn screen_text(rex: &dyn Rex, session: &str, block: &str) -> Result<String> {
+    let area = json!({"from": {"tag": "active", "x": 0, "y": 0}});
+    let params = json!({
+        "session_id": session,
+        "block_id": block,
+        "method": "format",
+        "args": {"area": area, "trim": true},
+    });
+    let answer = rex.call("block.method", params)?;
+    let text = answer["content"].as_str();
+    text.map(str::to_owned).context("no text in the answer")
+}
+
 /// Whether Claude Code is in front in a pane, by its `process` answer. Its
 /// executable is named by version, so what it was started as tells.
 pub fn claude_in_front(process: &Value) -> bool {
