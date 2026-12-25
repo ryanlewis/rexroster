@@ -2074,19 +2074,6 @@ mod tests {
         }
 
         #[test]
-        fn a_rare_look_is_made_sure_of_whenever_it_comes() {
-            for first in 1000..1120 {
-                let rex = server("block:a", "fix");
-                records_by(&rex, 8, true, None);
-                claude_in_front(&rex);
-                dialog(&rex, true);
-                let mut f = alone(&rex);
-                f.start(&mut ok, 100).unwrap();
-                assert_eq!(ticks(&mut f, first..first + 400).len(), 1, "{first}");
-            }
-        }
-
-        #[test]
         fn looks_for_a_dialog_become_rare_but_do_not_end() {
             let rex = server("block:a", "fix");
             records_by(&rex, 8, true, None);

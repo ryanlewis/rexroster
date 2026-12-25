@@ -299,7 +299,7 @@ impl Ask {
     /// Whether to look for a dialog when Rex is asked at `now`.
     fn looks(&self, now: u64) -> bool {
         let age = now.saturating_sub(self.since);
-        self.sure(now) || age < LOOK_OFTEN_SECS || age % LOOK_RARE_SECS < RETRY_MAX_SECS
+        age < LOOK_OFTEN_SECS || age % LOOK_RARE_SECS < RETRY_MAX_SECS
     }
 
     /// Whether a look at `now` makes sure of the last one: see [`SURE_SECS`].
