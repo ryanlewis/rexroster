@@ -25,7 +25,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::{self, Border, Key, Options, View};
 use crate::events::{self, Event};
-use crate::feed::{Connect, Feed, Message, Streams};
+use crate::feed::{Answers, Connect, Feed, Message, Streams};
 use crate::launch::{self, LEAVING_LABEL};
 use crate::lock::Lock;
 use crate::model::{Model, Needs, Row, short_age};
@@ -88,6 +88,8 @@ enum Msg {
     Feed(Message),
     /// Whether another source's server answered a probe, by index.
     Reachable(usize, Result<(), String>),
+    /// What another source's server answered to calls made again, by index.
+    Answers(usize, Answers),
     Term(TermEvent),
 }
 
@@ -120,6 +122,10 @@ fn now() -> u64 {
 /// Starts a check, off the loop's thread, that a remote's server answers.
 type Probe<'a> = dyn FnMut(usize, &Source) + 'a;
 
+/// Makes failed calls to a remote's server again, off the loop's thread:
+/// called with its index, its source, the stream's generation and the calls.
+type Fetch<'a> = dyn FnMut(usize, &Source, u64, Vec<Option<String>>) + 'a;
+
 struct App<'a> {
     rex: &'a dyn Rex,
     session: String,
@@ -132,6 +138,8 @@ struct App<'a> {
     /// answer comes back as [`Msg::Reachable`]. A remote is only connected
     /// once it has, so a host that is down never stalls the roster.
     probe: Box<Probe<'a>>,
+    /// The answers come back as [`Msg::Answers`].
+    fetch: Box<Fetch<'a>>,
     /// The remotes with a probe out.
     probing: Vec<bool>,
     /// Each remote's current problem, for the footer.
@@ -391,6 +399,7 @@ impl<'a> App<'a> {
     ) -> Self {
         let mut streams = Streams::new(tx.clone(), Msg::Feed);
         let count = settings.sources.len();
+        let answers_tx = tx.clone();
         let remotes = settings
             .sources
             .into_iter()
@@ -412,6 +421,13 @@ impl<'a> App<'a> {
                         .map(drop)
                         .map_err(|err| format!("{err:#}"));
                     let _ = tx.send(Msg::Reachable(i, res));
+                });
+            }),
+            fetch: Box::new(move |i, source: &Source, generation, due| {
+                let (source, tx) = (source.clone(), answers_tx.clone());
+                std::thread::spawn(move || {
+                    let answers = Answers::fetch(&source.cli(), &source.session, generation, due);
+                    let _ = tx.send(Msg::Answers(i, answers));
                 });
             }),
             probing: vec![false; count],
@@ -639,6 +655,11 @@ impl App<'_> {
             Msg::Rex(None) => bail!("rex events stopped"),
             Msg::Feed(message) => self.on_feed(message),
             Msg::Reachable(i, res) => self.on_reachable(i, res, now()),
+            Msg::Answers(i, answers) => {
+                if let Some(feed) = self.remotes.get_mut(i) {
+                    feed.take_answers(&answers, now());
+                }
+            }
             Msg::Term(ev) => return Ok(self.on_terminal_event(&ev, rows)),
         }
         Ok(false)
@@ -695,9 +716,14 @@ impl App<'_> {
 
     /// Make the calls that failed in the lead's own session again, once due.
     /// A listing's error goes when it works, and hides no other. Another
-    /// source's calls wait for its next listing: its server may hang, and
+    /// source's calls are made off this thread: its server may hang, and
     /// would keep the roster from drawing.
     fn retry(&mut self, now: u64) {
+        for (i, feed) in self.remotes.iter_mut().enumerate() {
+            if let Some(due) = feed.start_fetch(now) {
+                (self.fetch)(i, &feed.source, feed.generation, due);
+            }
+        }
         let Some(listed) = self.model.retry(self.rex, &self.session, now) else {
             return;
         };
@@ -2175,6 +2201,7 @@ mod tests {
             remotes: Vec::new(),
             connect: Box::new(|_, _, _| Ok(())),
             probe: Box::new(|_, _| {}),
+            fetch: Box::new(|_, _, _, _| {}),
             probing: Vec::new(),
             remote_errors: Vec::new(),
             selected: None,
@@ -2810,8 +2837,31 @@ mod tests {
         bert.on("session.list_blocks", listing);
         a.on_feed((0, 1, Some(Event::ViewChanged)));
         let calls = bert.methods().len();
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = asked.clone();
+        a.fetch = Box::new(move |i, _, generation, due| {
+            log.borrow_mut().push((i, generation, due));
+        });
         a.retry(now() + 100);
         assert_eq!(bert.methods().len(), calls);
+        // Another thread makes them, and the loop takes the answers.
+        let (i, generation, due) = asked.borrow_mut().pop().unwrap();
+        assert_eq!(due, [Some("block:c".to_owned())]);
+        bert.heal();
+        let meta = json!({"lead": "block:lead"}).to_string();
+        bert.on(
+            "block:c program_status",
+            json!({"records": [
+                {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
+                {"app": "claude-code", "state": "blocked"},
+            ]}),
+        );
+        let answers = Answers::fetch(&bert, "session:away", generation, due);
+        a.handle(Msg::Answers(i, answers), &[], &mut Needs::default())
+            .unwrap();
+        let rows = a.rows(now());
+        let new = rows.iter().find(|r| r.label == "new").unwrap();
+        assert_eq!(new.state, "blocked");
     }
 
     #[test]

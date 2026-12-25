@@ -25,7 +25,7 @@ const RETRY_MAX_SECS: u64 = 30;
 /// long or more is followed by a rest of [`RETRY_REST`] times its own length,
 /// up to [`RETRY_MAX_SECS`], so calls that hang leave most of the time for
 /// events: a server that takes 5 s to fail holds them up once in 30 s.
-const RETRY_PASS: Duration = Duration::from_millis(500);
+pub const RETRY_PASS: Duration = Duration::from_millis(500);
 const RETRY_REST: u32 = 5;
 /// How long a block whose records can't be read may be a worker for all we
 /// know, and keeps the roster open. That covers the first five retries, and
@@ -821,11 +821,33 @@ impl Model {
         }
     }
 
+    /// The calls that failed and are due again: the records of a block, or
+    /// `None` for the listing. Those not retried yet go first, then the
+    /// longest due.
+    pub fn failed(&self, now: u64) -> Vec<Option<String>> {
+        let blocks = self.blocks.iter().map(|(id, b)| (b.retry, Some(id)));
+        let mut due: Vec<(bool, u64, Option<String>)> = blocks
+            .chain([(self.relist, None)])
+            .filter_map(|(retry, id)| Some((retry.filter(|r| r.due(now))?, id)))
+            .map(|(r, id)| (r.retried(), r.at, id.cloned()))
+            .collect();
+        due.sort();
+        due.into_iter().map(|(_, _, id)| id).collect()
+    }
+
+    /// Take the records of `id`, asked for since the last try failed, from
+    /// `rex`. It may have closed, or been read, meanwhile.
+    pub fn read_again(&mut self, rex: &dyn Rex, session: &str, id: &str, now: u64) {
+        if self.blocks.get(id).is_some_and(|b| b.retry.is_some()) {
+            self.read(rex, session, id, now, Instant::now(), false);
+            self.note_workers(now);
+        }
+    }
+
     /// Make the calls that are due: those that failed before, the listing or
-    /// blocks' records, and then [`Model::ask`]. Of the failed ones, those not
-    /// retried yet go first, then the longest due. Those not reached within
-    /// [`RETRY_PASS`] wait for the next pass. Gives how the listing went if it
-    /// was made.
+    /// blocks' records, in the order of [`Model::failed`], and then
+    /// [`Model::ask`]. Those not reached within [`RETRY_PASS`] wait for the
+    /// next pass. Gives how the listing went if it was made.
     pub fn retry(&mut self, rex: &dyn Rex, session: &str, now: u64) -> Option<Result<()>> {
         // A rest longer than any is one from before the clock was set back.
         if self.retry_from > now + RETRY_MAX_SECS + 2 {
@@ -835,15 +857,8 @@ impl Model {
             return None;
         }
         let start = Instant::now();
-        let blocks = self.blocks.iter().map(|(id, b)| (b.retry, Some(id)));
-        let mut due: Vec<(bool, u64, Option<String>)> = blocks
-            .chain([(self.relist, None)])
-            .filter_map(|(retry, id)| Some((retry.filter(|r| r.due(now))?, id)))
-            .map(|(r, id)| (r.retried(), r.at, id.cloned()))
-            .collect();
-        due.sort();
         let mut listed = None;
-        for (_, _, id) in due {
+        for id in self.failed(now) {
             if start.elapsed() >= RETRY_PASS {
                 break;
             }
