@@ -567,6 +567,17 @@ fn every_name_of_a_rex_server_gives_one_watcher() {
 }
 
 #[test]
+fn a_default_rex_server_in_another_place_keeps_the_empty_name() {
+    let rig = Rig::new("watch-runtime-dir");
+    std::fs::create_dir_all(rig.root.join("run")).unwrap();
+    let out = run(rig.cmd(&["watch"]).env("REX_RUNTIME_DIR", "/run/x"));
+    assert_eq!(out.code, Some(0));
+    let locks = rig.lock_files(|name| name.starts_with("watch-"));
+    let want = rig.root.join("run/rexroster/watch-af63bd4c8601b7df.lock");
+    assert_eq!(locks, [want]);
+}
+
+#[test]
 fn watch_with_cases_and_a_remote_source_runs_rex_do_as_a_child() {
     let rig = Rig::new("watch-child");
     rig.config("notify = \"cases\"\nsources = [\"bert:session:1\"]\n");
