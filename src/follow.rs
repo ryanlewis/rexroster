@@ -57,6 +57,8 @@ struct Seen {
     ready: bool,
     /// Its meta record, which its block may no longer hold.
     meta: Option<Meta>,
+    /// Whether it was loaded from a state file and not yet found again.
+    restored: bool,
 }
 
 impl Seen {
@@ -76,6 +78,7 @@ impl Seen {
             printed: b("printed")?,
             ready: b("ready")?,
             meta: w.get("meta").and_then(Meta::from_json),
+            restored: true,
         })
     }
 
@@ -114,8 +117,6 @@ fn display_name(host: Option<&str>, label: &str) -> String {
 pub struct Tracker {
     seen: HashMap<String, Seen>,
     primed: bool,
-    /// Loaded from a state file and not yet diffed.
-    restored: bool,
     /// When a fresh tracker's first diff was, in Unix seconds.
     started: u64,
     /// Blocks that couldn't be read at that diff, and haven't been since:
@@ -135,7 +136,6 @@ impl Tracker {
             Some(seen) => Tracker {
                 seen,
                 primed: true,
-                restored: true,
                 ..Tracker::default()
             },
             None => Tracker::default(),
@@ -206,7 +206,6 @@ impl Tracker {
     ) -> Vec<String> {
         let mut out = Vec::new();
         let fresh = !self.primed;
-        let restored = std::mem::take(&mut self.restored);
         self.primed = true;
         for row in rows {
             let prev = self.seen.get(&row.block).cloned();
@@ -225,7 +224,9 @@ impl Tracker {
                 printed: true,
                 ready: false,
                 meta: None,
+                restored: false,
             });
+            w.restored = false;
             w.label.clone_from(&row.label);
             w.meta = Some(row.meta.clone());
             if was.as_deref() != Some(row.state.as_str()) {
@@ -283,7 +284,7 @@ impl Tracker {
             let w = self.seen.remove(&block).expect("listed above");
             out.extend(w.held_line(reports));
             // A worker that closed while no watcher ran may have reported.
-            let report = (restored && w.state == "working")
+            let report = (w.restored && w.state == "working")
                 .then(|| reports.and_then(|dir| report_line(dir, &w.label, w.turn)))
                 .flatten();
             out.push(match report {
@@ -504,7 +505,7 @@ impl<'a> Follow<'a> {
     fn diff(&mut self, now: u64) -> Vec<String> {
         // A source never listed (down since the start) says nothing about
         // the workers a restored tracker knew there, nor does a block whose
-        // records can't be read.
+        // records can't be read or may yet come.
         let unlisted: Vec<String> = self
             .feeds
             .iter()
@@ -512,10 +513,10 @@ impl<'a> Follow<'a> {
             .filter(|f| !f.model.listed())
             .map(|f| source::qualify(f.source.name(), ""))
             .collect();
-        let mut unread = Vec::new();
+        let mut unsure = Vec::new();
         let mut rows = Vec::new();
         for (i, feed) in self.feeds.iter().enumerate() {
-            unread.extend(feed.model.unread().map(|b| key(i, feed, b)));
+            unsure.extend(feed.model.unsure(now).map(|b| key(i, feed, b)));
             for mut row in feed.rows(now, i == 0) {
                 row.block = key(i, feed, &row.block);
                 rows.push(row);
@@ -523,10 +524,10 @@ impl<'a> Follow<'a> {
         }
         if !self.tracker.primed {
             self.tracker.started = now;
-            self.tracker.late.extend(unread.iter().cloned());
+            self.tracker.late.extend(unsure.iter().cloned());
         }
         let unknown = |b: &str| {
-            unlisted.iter().any(|host| b.starts_with(host)) || unread.iter().any(|u| u == b)
+            unlisted.iter().any(|host| b.starts_with(host)) || unsure.iter().any(|u| u == b)
         };
         self.tracker
             .diff_keeping(&rows, now, self.reports.as_deref(), unknown)
@@ -917,7 +918,7 @@ mod tests {
         )
         .unwrap();
         let t = Tracker::load(&path);
-        assert!(t.primed && t.restored);
+        assert!(t.primed);
         assert_eq!(t.seen.len(), 2);
         let a = &t.seen["block:a"];
         assert_eq!(
@@ -931,7 +932,7 @@ mod tests {
         // An empty object is a restart with no workers, not a fresh start.
         std::fs::write(&path, "{}").unwrap();
         let t = Tracker::load(&path);
-        assert!(t.primed && t.restored && t.seen.is_empty());
+        assert!(t.primed && t.seen.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -958,13 +959,13 @@ mod tests {
             let state = json!({"block:good": good, "block:bad": worker});
             std::fs::write(&path, state.to_string()).unwrap();
             let t = Tracker::load(&path);
-            assert!(!t.primed && !t.restored && t.seen.is_empty(), "{state}");
+            assert!(!t.primed && t.seen.is_empty(), "{state}");
         }
         // So is a file that isn't an object of workers.
         for text in ["[]", "3", "null", r#"{"block:a":3}"#] {
             std::fs::write(&path, text).unwrap();
             let t = Tracker::load(&path);
-            assert!(!t.primed && !t.restored && t.seen.is_empty(), "{text}");
+            assert!(!t.primed && t.seen.is_empty(), "{text}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1312,7 +1313,9 @@ mod tests {
             f.tracker = tracker;
             assert!(f.start(&mut ok, 110).unwrap().is_empty());
             rex.heal();
-            rex.on(STATUS, json!({"records": []}));
+            let other = json!({"lead": "block:other"}).to_string();
+            let meta = json!({"id": "meta", "state": "idle", "app": "rexlead", "msg": other});
+            rex.on(STATUS, json!({"records": [{"state": "idle"}, meta]}));
             assert_eq!(f.tick(&mut ok, 111), ["fix closed"]);
             assert!(f.done(111));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1703,26 +1706,102 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
+        /// A run of `events` that starts at 120, as a restarted Rex has brought
+        /// `block:a` back as a shell: with the state of one that followed the
+        /// worker, last told `last`.
+        fn after_rex_restart<'a>(rex: &'a Fake, dir: &Path, last: Option<Message>) -> Follow<'a> {
+            let mut f = alone(rex);
+            f.start(&mut ok, 100).unwrap();
+            if let Some(last) = last {
+                f.message(last, 110).unwrap();
+            }
+            rex.on(STATUS, json!({"records": []}));
+            rerun(rex, &f, dir)
+        }
+
         #[test]
-        fn a_restart_closes_a_worker_whose_block_has_no_records_left() {
-            // Rex brings blocks back as shells after a restart of its own.
+        fn a_restart_keeps_a_worker_that_rex_resumes() {
+            let dir = reports_dir("restart-resumed");
+            let rex = server("block:a", "fix");
+            let mut f = after_rex_restart(&rex, &dir, None);
+            assert!(f.start(&mut ok, 120).unwrap().is_empty());
+            assert!(f.tick(&mut ok, 129).is_empty());
+            assert!(!f.done(129));
+            // Claude Code no longer waits on the prompt it was blocked on.
+            assert!(f.message(root("idle", None), 129).unwrap().is_empty());
+            assert!(f.tick(&mut ok, 138).is_empty());
+            assert_eq!(f.tick(&mut ok, 139), ["fix idle: no report"]);
+            let lines = f.message(root("blocked", None), 140).unwrap();
+            assert_eq!(lines, ["fix blocked: t"]);
+            // A stop the last run printed isn't printed again.
+            block_a(&rex);
+            let mut f = after_rex_restart(&rex, &dir, Some(root("done", None)));
+            f.tracker.seen.get_mut("block:a").unwrap().printed = true;
+            f.start(&mut ok, 120).unwrap();
+            f.message(root("idle", None), 121).unwrap();
+            for now in 122..150 {
+                assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_restart_closes_a_worker_that_rex_does_not_resume() {
             let dir = reports_dir("restart-shell");
             let rex = server("block:a", "fix");
-            let mut f = alone(&rex);
-            f.start(&mut ok, 100).unwrap();
-            rex.on(STATUS, json!({"records": []}));
-            let mut next = rerun(&rex, &f, &dir);
-            assert_eq!(next.start(&mut ok, 120).unwrap(), ["fix closed"]);
+            let mut f = after_rex_restart(&rex, &dir, None);
+            assert!(f.start(&mut ok, 120).unwrap().is_empty());
+            assert!(f.tick(&mut ok, 129).is_empty());
+            assert!(!f.done(129));
+            assert_eq!(f.tick(&mut ok, 130), ["fix closed"]);
+            assert!(f.done(130));
             // What the user runs in that shell is theirs.
-            assert!(next.message(root("working", None), 121).unwrap().is_empty());
-            assert!(next.message(root("blocked", None), 122).unwrap().is_empty());
+            assert!(f.message(root("blocked", None), 131).unwrap().is_empty());
             // One that ended after a clear had exited too.
-            f.message(removed(ALL, "clear"), 110).unwrap();
-            let mut next = rerun(&rex, &f, &dir);
-            assert_eq!(
-                next.start(&mut ok, 112).unwrap(),
-                ["fix exited", "fix closed"]
-            );
+            let path = dir.join("fix#1.md");
+            write_report(&path, "fix#1 succeeded\n", 115);
+            block_a(&rex);
+            let mut f = after_rex_restart(&rex, &dir, Some(removed(ALL, "clear")));
+            assert!(f.start(&mut ok, 120).unwrap().is_empty());
+            assert_eq!(f.tick(&mut ok, 130), ["fix exited", "fix closed"]);
+            // The report of one that was working comes with it.
+            block_a(&rex);
+            let mut f = after_rex_restart(&rex, &dir, Some(root("working", None)));
+            assert!(f.start(&mut ok, 120).unwrap().is_empty());
+            let closed = format!("fix closed: fix#1 succeeded ({})", path.display());
+            assert_eq!(f.tick(&mut ok, 130), [closed]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_restart_waits_for_a_resume_only_from_when_it_read_the_block() {
+            let dir = reports_dir("restart-unread");
+            let rex = server("block:a", "fix");
+            let mut f = after_rex_restart(&rex, &dir, None);
+            rex.fail(STATUS);
+            assert!(f.start(&mut ok, 120).unwrap().is_empty());
+            rex.heal();
+            for now in 121..131 {
+                assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+            }
+            assert_eq!(f.tick(&mut ok, 131), ["fix closed"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_restart_closes_a_worker_whose_block_is_gone_at_once() {
+            let dir = reports_dir("restart-gone");
+            let rex = server("block:a", "fix");
+            let mut f = after_rex_restart(&rex, &dir, None);
+            rex.on("session.list_blocks", json!({"blocks": []}));
+            assert_eq!(f.start(&mut ok, 120).unwrap(), ["fix closed"]);
+            // So it does one that is closed while it waits.
+            let rex = server("block:a", "fix");
+            block_a(&rex);
+            let mut f = after_rex_restart(&rex, &dir, None);
+            f.start(&mut ok, 120).unwrap();
+            let closed = (0, 1, labelled("block_closed", "block:a", "fix"));
+            assert_eq!(f.message(closed, 121).unwrap(), ["fix closed"]);
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -1735,14 +1814,16 @@ mod tests {
             Tracker::save(&dir.join(STATE_FILE), &f.tracker.to_json()).unwrap();
             let text = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
             let mut state: Value = serde_json::from_str(&text).unwrap();
-            only_root(&rex, "working", None);
             // Another lead's, and one from a version that didn't say whose.
             for meta in [json!({"lead": "block:other"}), Value::Null] {
                 state["block:a"]["meta"] = meta;
                 std::fs::write(dir.join(STATE_FILE), state.to_string()).unwrap();
-                let mut f = alone(&rex);
-                f.tracker = Tracker::load(&dir.join(STATE_FILE));
-                assert_eq!(f.start(&mut ok, 120).unwrap(), ["fix closed"]);
+                for records in [json!([{"state": "working"}]), json!([])] {
+                    rex.on(STATUS, json!({ "records": records }));
+                    let mut f = alone(&rex);
+                    f.tracker = Tracker::load(&dir.join(STATE_FILE));
+                    assert_eq!(f.start(&mut ok, 120).unwrap(), ["fix closed"]);
+                }
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1762,7 +1843,8 @@ mod tests {
                 let mut next = follow(&local, &bert);
                 next.tracker = restart(&f.tracker, &dir);
                 let want: Vec<&str> = want.into_iter().collect();
-                assert_eq!(next.start(&mut ok, 105).unwrap(), want);
+                assert!(next.start(&mut ok, 105).unwrap().is_empty());
+                assert_eq!(next.tick(&mut ok, 115), want);
                 f.message((1, 1, None), 110).unwrap();
                 let lines = f.tick(&mut ok, 110 + RETRY_SECS);
                 assert_eq!(lines[0], "rexroster events: bert: reconnected");
