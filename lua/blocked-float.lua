@@ -3,7 +3,8 @@
 -- When a detached block reports `blocked` (a Claude Code permission prompt,
 -- say), move it into its session's active window as a floating layer, so you
 -- see it. When it reports anything else, or exits, put it back out of sight.
--- Blocks that are already placed are left alone: you can see those.
+-- Blocks that are already placed are left alone: you can see those. A block
+-- whose session has no window floats once it has one.
 --
 -- What it floated is kept in a state file, so the next watcher can put it
 -- back, or keep it and its case. On start it also looks for blocks that are
@@ -35,12 +36,16 @@ local RUN
 local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
 
 -- block_id -> { session = id, case = id, label = text, msg = text, asking = bool,
---               moving = bool, ending = bool, check = bool }
+--               moving = bool, ending = bool, unseen = bool, by_hand = bool,
+--               check = bool, told = bool }
 -- `case` is nil until `cases` was asked for one, and false if it gave none.
 -- `msg` is the prompt it was floated for, which tells it from a later one.
 -- `asking` is set from before `cases` is asked until it gives an id.
 -- `moving` is set from before the block is moved into view until it floats.
 -- `ending` is set once the block moved on, until it is out of view.
+-- `unseen` marks a block that couldn't be floated yet.
+-- `by_hand` marks one that was placed by hand meanwhile. It isn't ours to hide.
+-- `told` is set once the log says that the session has no window.
 -- `check` marks a block the scan is to look at: one from the state file, or one
 -- a failed call left in doubt.
 local floated = {}
@@ -74,7 +79,7 @@ local function save()
   for id, f in pairs(floated) do
     blocks[id] = {
       session = f.session, case = f.case or nil, msg = f.msg, asking = f.asking and f.label or nil,
-      moving = f.moving, ending = f.ending,
+      moving = f.moving, ending = f.ending, unseen = f.unseen, by_hand = f.by_hand,
     }
   end
   local tmp = STATE .. ".tmp"
@@ -163,34 +168,52 @@ local function open_missing_case(f)
   save()
 end
 
--- Returns an error if a call failed and the block may still need floating.
+-- Float a detached block that is blocked on `msg`. One that can't be floated
+-- is `unseen`, and gets its case all the same. Returns an error if a call
+-- failed and the block may still need floating.
 local function float(session_id, block_id, msg)
   local at = { session_id = session_id, block_id = block_id }
   local d, err = rex.session.describe_block(at)
   if not d then return err end
-  if d.block.placement ~= "detached" then return end
-  local label = d.block.label or block_id
+  local f = floated[block_id] or {}
+  if d.block.placement ~= "detached" then
+    if f.unseen then
+      f.unseen, f.by_hand = nil, true
+      save()
+    end
+    return
+  end
+  floated[block_id] = f
+  f.session, f.label, f.msg = session_id, d.block.label or block_id, msg
   local a, _
   a, err = anchor(session_id)
-  if not a then return err end
-  local f = { session = session_id, label = label, msg = msg, moving = true }
-  floated[block_id] = f
-  save()
-  _, err = rex.session.move_block{ session_id = session_id, block_id = block_id, anchor_block_id = a }
-  if err then
-    -- Rex may have moved it and only the reply got lost.
-    d = rex.session.describe_block(at)
-    if not d or d.block.placement == "detached" then
-      floated[block_id] = nil
-      save()
-      return err
+  if a then
+    f.moving, f.unseen, f.by_hand = true, nil, nil
+    save()
+    _, err = rex.session.move_block{ session_id = session_id, block_id = block_id, anchor_block_id = a }
+    if err then
+      -- Rex may have moved it and only the reply got lost.
+      d = rex.session.describe_block(at)
+      if not d then
+        f.check = true
+        return err
+      end
+      if d.block.placement ~= "detached" then err = nil end
     end
+  elseif not err and not f.told then
+    f.told = true
+    rex.log("warn", f.label .. " is blocked, and floats once its session has a window")
+  end
+  if not a or err then
+    f.moving, f.unseen = nil, true
+    save()
+    return err
   end
   _, err = rex.session.float_block{ session_id = session_id, block_id = block_id, bounds = BOUNDS }
   if err then rex.log("warn", "float_block: " .. err) end
   f.moving = nil
   save()
-  print("floated " .. label .. ": " .. (msg or ""))
+  print("floated " .. f.label .. ": " .. (msg or ""))
 end
 
 -- `session_id` is the session the block is in now, or nil if it closed. Its
@@ -199,7 +222,8 @@ local function sink(session_id, block_id)
   local f = floated[block_id]
   if not f then return end
   owe(f)
-  if session_id then
+  local ours = not (f.unseen or f.by_hand)
+  if session_id and ours then
     f.ending = true
     save()
     local _, err = rex.session.detach_block{ session_id = session_id, block_id = block_id }
@@ -211,7 +235,7 @@ local function sink(session_id, block_id)
   end
   floated[block_id] = nil
   save()
-  print("sank " .. block_id)
+  if ours then print("sank " .. block_id) end
 end
 
 -- Where a block is now: a table with its `session_id` and `label`, and a
@@ -287,6 +311,18 @@ rex.on("block_closed", function(_, ev)
   save()
 end)
 
+-- The session may have a window now.
+rex.on("session_view_changed", function(ctx)
+  local unseen = {}
+  for id, f in pairs(floated) do
+    if f.unseen and not f.check and f.session == ctx.session_id then unseen[id] = f end
+  end
+  for id, f in pairs(unseen) do
+    local err = float(ctx.session_id, id, f.msg)
+    if err then look_again(err) end
+  end
+end)
+
 -- Read what the last watcher floated. Returns the run it was in.
 local function load()
   if not STATE then return end
@@ -303,7 +339,8 @@ local function load()
     local case = type(f) == "table" and type(f.case) == "string" and f.case or nil
     if type(f) == "table" then
       waiting[id] = {
-        session = f.session, case = case, msg = f.msg, moving = f.moving, ending = f.ending, check = true,
+        session = f.session, case = case, msg = f.msg, moving = f.moving, ending = f.ending, unseen = f.unseen,
+        by_hand = f.by_hand, check = true,
       }
       if not case and type(f.asking) == "string" then
         rex.log("warn", "a case opened earlier for " .. f.asking .. " may still be open")
@@ -350,17 +387,18 @@ end
 local function keep(id, f, now, msg)
   local same = not f.ending and (f.msg or "") == (msg or "")
   if not same then owe(f) end
+  f.session, f.label, f.msg = now.session_id, now.label or id, msg
+  f.ending, f.check = nil, nil
   -- One you put out of sight stays there, until another prompt.
-  if not now.window_id and (f.moving or not same) then
-    floated[id] = nil
-    local err = float(now.session_id, id, msg)
+  if not now.window_id and (f.moving or f.unseen or not same) then
+    f.moving, f.unseen = nil, true
     save()
-    return err
+    return float(now.session_id, id, msg)
   end
+  if now.window_id and f.unseen then f.unseen, f.by_hand = nil, true end
   -- Killed before it floated, or before that was saved: then this fails.
   if f.moving then rex.session.float_block{ session_id = now.session_id, block_id = id, bounds = BOUNDS } end
-  f.session, f.label, f.msg = now.session_id, now.label or id, msg
-  f.moving, f.ending, f.check = nil, nil, nil
+  f.moving = nil
   save()
 end
 
@@ -387,7 +425,7 @@ function scan()
   end
   local check = {}
   for id, f in pairs(floated) do
-    if f.check then check[id] = f end
+    if f.check or f.unseen then check[id] = f end
   end
   for id, f in pairs(check) do
     local now, err = find(id)
