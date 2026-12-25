@@ -76,6 +76,14 @@ jobs:
           test -n "$msrv"
           rustup toolchain install "$msrv" --profile minimal
           echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          # The action runs plain `rustc` and `cargo`. Without this they would
+          # install the pinned toolchain, and its version would be in the key.
+          RUSTUP_TOOLCHAIN: ${{ env.MSRV }}
+        with:
+          cache-targets: ${{ !(vars.BERT == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo +"$MSRV" test --locked
 
   deny:
