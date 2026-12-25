@@ -2737,6 +2737,18 @@ end
             "floated a: p|open a: p|log: looking again in 30 s: server.status broke|floated b: q|open b: q|a is placed|in the background:|withdraw case-1|floated a: r|open a: r",
         ),
         (
+            "nor does it float again what the user hid",
+            r#"block("a", "s1", "blocked", "p"); start(); blocks.a.placement = "detached"
+               broken = { ["server.status"] = true }; start(); set("a", "blocked", "q"); where("a"); broken = {}; tick(); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|a is detached|a is detached",
+        ),
+        (
+            "nor does it lose what is saved, though killed before it could tell",
+            r#"block("a", "s1", "blocked", "p"); start(); kill(); block("b", "s1", "blocked", "q")
+               broken = { ["server.status"] = true }; start(); broken = {}; start(); set("a", "working"); where("a")"#,
+            "floated a: p|open a: p|log: looking again in 30 s: server.status broke|floated b: q|open b: q|sank a|withdraw case-1|a is detached",
+        ),
+        (
             "killed while a case opens",
             r#"block("a", "s1", "blocked", "p"); broken = { killed = true }; pcall(start); broken = {}; start(); start()"#,
             "floated a: p|open a: p|log: a case opened earlier for a may still be open|open a: p",
