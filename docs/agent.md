@@ -130,7 +130,8 @@ rex api call block.close "$(jq -nc --arg s "$REX_SESSION" --arg b <block_id> \
 ```
 
 This ends the program in the block. The roster keeps `done` workers listed
-until their block closes or their program exits, and exits by itself once its list is empty.
+until their block closes or their program exits, and exits by itself once its
+list is empty.
 
 ## Bring the roster back
 
@@ -183,7 +184,7 @@ rexroster events "$REX_BLOCK" --reports <dir>
 | `<name> blocked: <msg>` | a prompt is waiting; read the screen and answer it or raise it |
 | `<name> error: <msg>` | Claude Code reported an error, or the worker's command couldn't be started (`running <command>: …`) |
 | `<name> exited` | its program exited; the block is still open. rexroster then forgets the worker: nothing that runs there later is reported |
-| `<name> closed` | its block closed, within 10 s if it follows `exited`. Or Rex restarted and didn't resume the worker: see [Traps](#traps) |
+| `<name> closed` | its block closed. It can follow `exited` by up to 10 s. After a restart of `events` it can also mean that the block, though open, has no status left: the program ended meanwhile, or Rex restarted (see [Traps](#traps)) |
 
 `idle` may stand in for `done`. A worker waiting on its own subagent counts as
 working, so a long review is not a stop. With `--reports`, have each worker
