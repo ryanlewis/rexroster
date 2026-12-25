@@ -1074,7 +1074,7 @@ mod tests {
         assert!(t.diff(&[row_at("a", "done", 203)], 400, None).is_empty());
         // One since then.
         let mut t = Tracker::load(&path);
-        write_report(&dir.join("w-a#1.md"), "w-a#1 succeeded\n", 199);
+        write_report(&dir.join("w-a#1.md"), "w-a#1 succeeded\n", 200);
         t.diff(&[row_at("a", "done", 250)], 300, Some(&dir));
         assert_eq!(
             t.diff(&[row_at("a", "done", 250)], 310, Some(&dir)),

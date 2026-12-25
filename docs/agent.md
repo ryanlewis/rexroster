@@ -208,9 +208,9 @@ finishing does not wake you. With `--reports`, it keeps what it knew in
 `<dir>/.rexroster-events.json`, so after a restart (say, a monitor timeout) it
 prints the stops, prompts and closes it missed, once, and repeats no line it
 already printed, a worker still blocked on the same prompt included. Of several
-turns a worker finished meanwhile, it reports the last, and none if the worker is
-in another turn by then. A stop from before the
-very first start gets no line. Without `--reports`, a restart
+turns a worker finished meanwhile, it reports the last, and none if the worker
+is in another turn by then. A stop from before the very first start gets no
+line. Without `--reports`, a restart
 reports only the workers already blocked or in error.
 
 Claude Code clears a worker's status, the record that names you included, when
