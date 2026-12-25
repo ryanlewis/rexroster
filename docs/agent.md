@@ -220,9 +220,10 @@ so close its block yourself.
 
 The `no status yet` line is only for Claude Code, started as `claude`: a shell,
 a build or a script under `tag` never gets it, nor does a worker that runs
-inside a shell script. It comes once per dialog, unless one follows another so
-fast that `events` sees no gap (it looks every 10 s for the first minute, then
-every 30 s).
+inside a shell script. A dialog is known by the keys on its last lines, such as
+"enter to confirm", so one that names other keys gets no line. The line comes
+once per dialog, unless one follows another so fast that `events` sees no gap
+(it looks every 10 s for the first minute, then every 30 s).
 
 An `events` or roster started fresh after the prompt was answered can't tell
 and leaves the worker out, so start `events` before you answer it. If someone

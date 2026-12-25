@@ -810,11 +810,10 @@ impl Model {
     }
 
     /// Ask whether the program is gone of each worker that nothing has shown to
-    /// run for a while. It may wait in a dialog: Claude Code has more
-    /// after its folder prompt, and sets no record for them, so look for one if
-    /// it holds no root record. Those not reached
-    /// within [`RETRY_PASS`] of `start`, when it was `now`, wait for the next
-    /// pass.
+    /// run for a while. It may wait in a dialog: Claude Code has more after its
+    /// folder prompt, and sets no record for them, so look for one if it holds
+    /// no root record. Those not reached within [`RETRY_PASS`] of `start`, when
+    /// it was `now`, wait for the next pass.
     fn ask(&mut self, rex: &dyn Rex, session: &str, now: u64, start: Instant) {
         let blocks = self.blocks.iter();
         let mut due: Vec<(u64, String)> = blocks
