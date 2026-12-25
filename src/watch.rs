@@ -709,6 +709,8 @@ pub struct Notifier<'a> {
     owed: Vec<Owed>,
     /// How long calls to `cases` may take before a pause.
     slow: Duration,
+    /// How long that pause is.
+    pause: Duration,
     /// How long they took since `cases` was last left alone, and when the
     /// last one ended.
     spent: Duration,
@@ -734,6 +736,7 @@ impl<'a> Notifier<'a> {
             state: None,
             owed: Vec::new(),
             slow: SLOW,
+            pause: PAUSE,
             spent: Duration::ZERO,
             last_call: None,
             paused: None,
@@ -1048,14 +1051,14 @@ impl<'a> Notifier<'a> {
     /// be left alone now.
     fn called(&mut self, start: Instant) -> bool {
         let now = Instant::now();
-        if self.last_call.is_none_or(|at| start >= at + PAUSE) {
+        if self.last_call.is_none_or(|at| start >= at + self.pause) {
             self.spent = Duration::ZERO;
         }
         self.spent += now - start;
         self.last_call = Some(now);
         let slow = self.spent >= self.slow;
         if slow {
-            self.paused = Some(now + PAUSE);
+            self.paused = Some(now + self.pause);
         }
         slow
     }
@@ -1247,6 +1250,11 @@ fn follow_remote_with(streams: &Streams, cli: &rex::Cli, mut notifier: Notifier,
 /// is only there to save a process: the new watcher's own lock is what keeps it
 /// to one.
 pub fn start(exe: &Path, args: &[String], locks: &[PathBuf]) -> Result<bool> {
+    start_within(exe, args, locks, STARTING)
+}
+
+/// [`start`], waiting up to `limit`, and twice that for another start.
+fn start_within(exe: &Path, args: &[String], locks: &[PathBuf], limit: Duration) -> Result<bool> {
     let lock = &locks[0];
     let taken = || -> Result<bool> {
         let free = hold(locks, Duration::ZERO).context(NOT_STARTED)?;
@@ -1258,7 +1266,7 @@ pub fn start(exe: &Path, args: &[String], locks: &[PathBuf]) -> Result<bool> {
     // One start at a time, so that none clears the log another one reads. Not
     // for ever, as the one that has it may be suspended.
     let starting = lock.with_extension("starting");
-    let starting = Lock::acquire_within(&starting, STARTING * 2).context(NOT_STARTED)?;
+    let starting = Lock::acquire_within(&starting, limit * 2).context(NOT_STARTED)?;
     if taken()? {
         return Ok(false);
     }
@@ -1298,7 +1306,7 @@ pub fn start(exe: &Path, args: &[String], locks: &[PathBuf]) -> Result<bool> {
         let path = log_path.display();
         format!("can't tell whether the watcher started: writing {path}")
     })?;
-    let deadline = Instant::now() + STARTING;
+    let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         let ended = child.try_wait().context(NOT_STARTED)?;
         let log = std::fs::read(&log_path).unwrap_or_default();
@@ -1375,6 +1383,11 @@ mod tests {
 
     use super::*;
     use crate::events::{self, Event};
+
+    /// [`super::start`] with a limit that a busy machine doesn't reach.
+    fn start(exe: &Path, args: &[String], locks: &[PathBuf]) -> Result<bool> {
+        start_within(exe, args, locks, Duration::from_secs(60))
+    }
 
     #[test]
     fn the_preamble_sets_notify() {
@@ -2052,17 +2065,35 @@ esac"#,
                 format!("couldn't start the watcher: {why}")
             );
         }
-        sh_script(&exe, "echo 'listening: 5 handlers' >&2; sleep 1");
-        let began = Instant::now();
+        // False if it waits on until this one ends.
+        sh_script(&exe, "echo 'listening: 5 handlers' >&2; sleep 5");
         assert!(start().unwrap());
-        assert!(began.elapsed() < Duration::from_millis(900), "waited on");
-        // One that neither runs nor ends.
-        sh_script(&exe, "echo 'warn: slow' >&2; sleep 4");
-        let err = format!("{:#}", start().unwrap_err());
+    }
+
+    #[test]
+    fn start_gives_up_on_a_watcher_that_neither_runs_nor_ends() {
+        // As the README says.
+        assert_eq!(STARTING, Duration::from_secs(2));
+        let dir = lock::temp_dir("watch-start-slow");
+        lock::make_dir(&dir).unwrap();
+        let (path, exe) = (dir.join("watch.lock"), dir.join("rexroster"));
+        sh_script(&exe, "echo 'warn: slow' >&2; sleep 5");
+        let limit = Duration::from_millis(100);
+        let began = Instant::now();
+        let err = start_within(&exe, &[], from_ref(&path), limit).unwrap_err();
+        assert!(began.elapsed() >= limit, "{:?}", began.elapsed());
         let log = path.with_extension("log");
-        assert!(err.starts_with("the watcher isn't up yet; see "), "{err}");
-        assert!(err.contains(log.to_str().unwrap()), "{err}");
-        assert_eq!(std::fs::read_to_string(log).unwrap(), "\nwarn: slow\n");
+        let want = format!("the watcher isn't up yet; see {}", log.display());
+        assert_eq!(format!("{err:#}"), want);
+        // It goes on, and what it says is there to see.
+        let said = || std::fs::read_to_string(&log).unwrap();
+        for _ in 0..1000 {
+            if said().ends_with("slow\n") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(said(), "\nwarn: slow\n");
     }
 
     #[test]
@@ -2077,12 +2108,12 @@ esac"#,
         sh_script(
             &exe,
             &format!(
-                "printf 'warn: \\377\\n' >&2; {clears}; printf 'listening \\377\\n' >&2; sleep 1"
+                "printf 'warn: \\377\\n' >&2; {clears}; printf 'listening \\377\\n' >&2; sleep 5"
             ),
         );
         assert!(start().unwrap());
         assert_eq!(std::fs::read(&log).unwrap(), b"listening \xff\n");
-        sh_script(&exe, "printf 'warn: \\377\\nlistening\\n' >&2; sleep 1");
+        sh_script(&exe, "printf 'warn: \\377\\nlistening\\n' >&2; sleep 5");
         assert!(start().unwrap());
         let long = "x".repeat(1000);
         sh_script(
@@ -2096,10 +2127,9 @@ esac"#,
         // Nor one that can't be written.
         std::fs::remove_file(&log).unwrap();
         std::fs::create_dir(&log).unwrap();
+        // No error if it waits on until this one ends.
         sh_script(&exe, "echo 'listening' >&2; sleep 1");
-        let began = Instant::now();
         let err = format!("{:#}", start().unwrap_err());
-        assert!(began.elapsed() < Duration::from_millis(900), "waited on");
         assert!(
             err.starts_with("can't tell whether the watcher started: "),
             "{err}"
@@ -2111,7 +2141,11 @@ esac"#,
         let dir = lock::temp_dir("watch-start-stuck");
         let path = dir.join("watch.lock");
         let _starting = Lock::acquire(&path.with_extension("starting")).unwrap();
-        let err = start(Path::new("/nonexistent/x"), &[], from_ref(&path)).unwrap_err();
+        let (exe, limit) = (Path::new("/nonexistent/x"), Duration::from_millis(50));
+        let began = Instant::now();
+        let err = start_within(exe, &[], from_ref(&path), limit).unwrap_err();
+        // Longer than the other one may take.
+        assert!(began.elapsed() >= limit * 2, "{:?}", began.elapsed());
         assert!(
             format!("{err:#}").contains("is still starting it"),
             "{err:#}"
@@ -2370,23 +2404,32 @@ exit {code}"#,
         // A `cases` that hangs, and a wrapper whose child does, holding
         // stdout open.
         for (name, body) in [
-            ("hung", "echo $$ > \"$0.pid\"\nexec sleep 30"),
-            ("wrapper", "sleep 30 &\necho $! > \"$0.pid\"\nwait"),
+            ("hung", "echo $$ > \"$0.$1\"\nexec sleep 30"),
+            ("wrapper", "sleep 30 &\necho $! > \"$0.$1\"\nwait"),
         ] {
+            sh_script(&dir.join(name), body);
+        }
+        let ends = |name: &str, call: &str| {
             let bin = dir.join(name);
-            sh_script(&bin, body);
             let cases = cases_for(bin.clone(), Duration::from_secs(1));
             let t = Instant::now();
-            assert_eq!(cases.open("w", None), Opened::Unknown, "{name}");
-            assert!(!cases.withdraw("c-1"));
-            assert!(
-                t.elapsed() < Duration::from_secs(4),
-                "{name}: {:?}",
-                t.elapsed()
-            );
+            match call {
+                "open" => assert_eq!(cases.open("w", None), Opened::Unknown, "{name}"),
+                _ => assert!(!cases.withdraw("c-1"), "{name}"),
+            }
+            let took = t.elapsed();
+            assert!(took < Duration::from_secs(3), "{name} {call}: {took:?}");
             // Ended, with its children.
-            assert!(gone(&bin.with_extension("pid")), "{name}");
-        }
+            assert!(gone(&bin.with_extension(call)), "{name} {call}");
+        };
+        // At the same time, as each takes the whole second.
+        std::thread::scope(|s| {
+            for name in ["hung", "wrapper"] {
+                for call in ["open", "withdraw"] {
+                    s.spawn(move || ends(name, call));
+                }
+            }
+        });
     }
 
     fn away() -> Source {
@@ -3347,6 +3390,7 @@ exit {code}"#,
             let sent = SentCases(cases_tx);
             let mut notifier = Notifier::new(away(), &cli, &sent).with_streams(&follower);
             notifier.slow = Duration::ZERO;
+            notifier.pause = Duration::from_millis(100);
             follow_remote_with(&follower, &cli, notifier, RETRY);
         });
         // Long before a failed read would be tried again.
