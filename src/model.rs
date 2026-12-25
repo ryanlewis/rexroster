@@ -497,11 +497,13 @@ fn is_gone(process: Option<&Value>, pid: Option<u64>) -> Option<bool> {
 
 /// Whether the worker is Claude Code in a startup dialog. `None` without an
 /// answer. A program that can't be told to be Claude Code never is: it may
-/// never set a status. Nor is Claude Code while it loads, or once it has set
-/// the terminal's title: it does that with its main screen, and on a busy
-/// machine its status can come long after.
+/// never set a status. Nor is Claude Code while it loads, or on its main
+/// screen: on a busy machine its status can come long after that. It sets the
+/// terminal's title with it, and some time later says how to resume it. Told
+/// to set no title, it does only the latter, and never sets a status.
 fn in_dialog(rex: &dyn Rex, session: &str, block: &str, process: Option<&Value>) -> Option<bool> {
-    if !rex::claude_in_front(process?) {
+    let process = process?;
+    if !rex::claude_in_front(process) {
         return Some(false);
     }
     let modes = rex.block_call(session, block, "modes").ok()?;
@@ -509,7 +511,15 @@ fn in_dialog(rex: &dyn Rex, session: &str, block: &str, process: Option<&Value>)
         return Some(false);
     }
     let title = rex.block_call(session, block, "title").ok()?;
-    Some(title["owner"]["pid"] != process?["foreground"]["pid"])
+    let its = |v: &Value| v["owner"]["pid"] == process["foreground"]["pid"];
+    if its(&title) {
+        return Some(false);
+    }
+    let resume = rex
+        .block_call(session, block, "program_resume_records")
+        .ok()?;
+    let resume = resume["records"].as_array();
+    Some(!resume.is_some_and(|r| r.iter().any(its)))
 }
 
 /// The records in a `program_status` answer, with their ids. Entries

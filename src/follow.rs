@@ -1734,6 +1734,7 @@ mod tests {
 
         const MODES: &str = "block:a modes";
         const TITLE: &str = "block:a title";
+        const RESUME: &str = "block:a program_resume_records";
         const STUCK: &str = "fix blocked: no status yet, read its screen";
 
         /// What Rex answers for `block:a`'s terminal modes: as Claude Code
@@ -1743,6 +1744,8 @@ mod tests {
             rex.on(MODES, json!({ "modes": [paste] }));
             // The shell it was started from may have set one.
             rex.on(TITLE, json!({"title": "~/repo", "owner": {"pid": 7}}));
+            // And another program may have run there.
+            rex.on(RESUME, json!({"records": [{"owner": {"pid": 6}}]}));
         }
 
         /// The lines of a tick every second, with their times.
@@ -1866,7 +1869,17 @@ mod tests {
                 assert!(ticks(&mut f, 100..300).is_empty(), "{front}");
                 assert!(!f.done(300));
             }
-            // Nor is Claude Code when Rex doesn't say how its terminal is.
+            // Nor is Claude Code told to set no title, at work: it sets no
+            // status then either, but says how to resume it.
+            let rex = server("block:a", "fix");
+            records_by(&rex, 8, true, None);
+            claude_in_front(&rex);
+            dialog(&rex, true);
+            rex.on(RESUME, json!({"records": [{"owner": {"pid": 8}}]}));
+            let mut f = alone(&rex);
+            f.start(&mut ok, 100).unwrap();
+            assert!(ticks(&mut f, 100..300).is_empty());
+            // Nor when Rex doesn't say how its terminal is.
             for answer in [None, Some(json!({})), Some(json!({"modes": null}))] {
                 let rex = server("block:a", "fix");
                 records_by(&rex, 8, true, None);
@@ -1874,7 +1887,10 @@ mod tests {
                 dialog(&rex, true);
                 match answer {
                     Some(answer) => rex.on(MODES, answer),
-                    None => rex.fail(TITLE),
+                    None => {
+                        rex.fail(TITLE);
+                        rex.fail(RESUME);
+                    }
                 }
                 let mut f = alone(&rex);
                 f.start(&mut ok, 100).unwrap();
