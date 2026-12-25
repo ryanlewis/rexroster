@@ -493,7 +493,7 @@ impl Model {
             if start.elapsed() >= RETRY_PASS {
                 break;
             }
-            self.read(rex, session, &id, now + start.elapsed().as_secs(), false);
+            self.read(rex, session, &id, now, false);
         }
         self.note_workers();
         let took = start.elapsed();
@@ -1274,6 +1274,22 @@ mod tests {
         assert!(asked(13).is_empty());
         assert_eq!(asked(30), ["block:b program_status"]);
         assert_eq!(asked(60), ["block:a program_status"]);
+    }
+
+    #[test]
+    fn a_retry_waits_from_the_end_of_the_call_that_failed() {
+        let rex = Fake::default();
+        rex.on("session.list_blocks", listing(&["block:a"]));
+        let slow = |_: &Fake| std::thread::sleep(Duration::from_millis(1100));
+        rex.on_call("block:a program_status", slow);
+        rex.fail("block:a program_status");
+        let mut m = Model::new(LEAD.into(), None, 0);
+        m.refresh(&rex, "s", 10).unwrap();
+        assert!(m.blocks["block:a"].retry.unwrap().at >= 12);
+        rex.on_call("session.list_blocks", slow);
+        rex.fail("session.list_blocks");
+        assert!(m.refresh(&rex, "s", 20).is_err());
+        assert!(m.relist.unwrap().at >= 22);
     }
 
     #[test]

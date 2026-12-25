@@ -1198,6 +1198,10 @@ mod tests {
             let mut f = follow(&local, &bert);
             f.reports = Some(dir.clone());
             f.start(&mut ok, 100).unwrap();
+            // The state file's keys: the lead's own blocks go by their ids.
+            let mut keys: Vec<_> = f.tracker.seen.keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["bert/block:b", "block:a"]);
             let tracker = restart(&f.tracker, &dir);
             local.fail(STATUS);
             bert.fail("block:b program_status");
