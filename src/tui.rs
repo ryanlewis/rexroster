@@ -3111,6 +3111,9 @@ mod tests {
         assert_eq!(last(&mut a, 60), format!(" +4 more ◐1 ✓1 {FOOTER}"));
         assert_eq!(last(&mut a, 26), format!(" +4 more ◐1 ✓1 {FOOTER_SHORT}"));
         assert_eq!(last(&mut a, 25), " +4 more ◐1 ✓1");
+        // With no worker off screen, the short hints are cut.
+        let screen = render_at(&mut a, &eight(), 8, 9);
+        assert!(screen.ends_with("⏎ v o l…"), "{screen}");
         a.error = Some("calling session.view: no route".into());
         assert_eq!(last(&mut a, 20), " +4 more ◐1 calling…");
         // A pane of a line and the footer still tells of all the others.
