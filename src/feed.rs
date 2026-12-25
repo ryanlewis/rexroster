@@ -6,7 +6,7 @@
 //! last seen until then, so they are neither dropped nor taken for closed.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::process::Child;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
@@ -41,9 +41,11 @@ pub struct Feed<'a> {
     pub live: bool,
     /// When to try to reconnect, in Unix seconds, while it is down.
     pub retry_at: u64,
-    /// While [`Answers`] are fetched: what events told of since, a block or
-    /// `None` for the listing. An answer may be older than the event.
-    fetching: Option<HashSet<Option<String>>>,
+    /// While [`Answers`] are fetched: the events since, with their times. An
+    /// answer may be older than they are.
+    fetching: Option<Vec<(Event, u64)>>,
+    /// Whether one of them had the blocks listed anew.
+    listed: bool,
 }
 
 /// What a source's server answered when calls that had failed were made
@@ -124,6 +126,7 @@ impl<'a> Feed<'a> {
             live: false,
             retry_at: 0,
             fetching: None,
+            listed: false,
         }
     }
 
@@ -173,12 +176,11 @@ impl<'a> Feed<'a> {
             self.lost(now);
             return true;
         };
-        let block = event.block().map(str::to_owned);
-        let list = self.model.apply(event, now).blocks;
-        if let Some(told) = &mut self.fetching {
-            told.extend(block.map(Some));
-            told.extend(list.then_some(None));
+        if let Some(since) = &mut self.fetching {
+            since.push((event.clone(), now));
         }
+        let list = self.model.apply(event, now).blocks;
+        self.listed |= list;
         // A failed listing leaves the rows as they were; it is tried again.
         if list {
             let _ = self.model.refresh(self.rex, &self.source.session, now);
@@ -202,30 +204,24 @@ impl<'a> Feed<'a> {
             return None;
         }
         let due = Some(self.model.failed(now)).filter(|due| !due.is_empty())?;
-        self.fetching = Some(HashSet::new());
+        (self.fetching, self.listed) = (Some(Vec::new()), false);
         Some(due)
     }
 
-    /// Take the answers to [`Feed::start_fetch`]'s calls into the model. A
-    /// block an event told of meanwhile is asked again later, as one that
-    /// failed. The listing isn't: that event had it listed anew.
+    /// Take the answers to [`Feed::start_fetch`]'s calls into the model. What
+    /// events told of meanwhile stands. A listing is left out if an event
+    /// had a newer one made.
     pub fn take_answers(&mut self, answers: &Answers, now: u64) {
         if !self.current(answers.generation) {
             return;
         }
-        let told = self.fetching.take().unwrap_or_default();
-        for block in told.iter().flatten() {
-            let status = format!("{block} program_status");
-            answers.got.borrow_mut().remove(&status);
-        }
+        let since = self.fetching.take().unwrap_or_default();
         let session = &self.source.session;
         for id in &answers.made {
             match id {
-                None if told.contains(id) => {}
-                None => {
-                    let _ = self.model.refresh(answers, session, now);
-                }
-                Some(block) => self.model.read_again(answers, session, block, now),
+                None if self.listed => {}
+                None => self.model.list_again(answers, session, now),
+                Some(id) => self.model.read_again(answers, session, id, now, &since),
             }
         }
     }
@@ -418,43 +414,108 @@ mod tests {
         assert!(feed.start_fetch(100).is_none());
     }
 
+    /// `state` for a record of `block:w`, and one cleared.
+    fn set(id: &str, state: &str) -> Event {
+        let record = json!({"app": "claude", "state": state});
+        Event::Status {
+            block: "block:w".into(),
+            id: id.into(),
+            record: crate::model::Record::from_json(&record).unwrap(),
+        }
+    }
+
+    fn cleared(ids: &[&str]) -> Event {
+        Event::StatusRemoved {
+            block: "block:w".into(),
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            why: crate::events::Removal::Cleared,
+        }
+    }
+
+    /// The worker's state after a read at 0 that failed and one at 1 that
+    /// answers `records`, with `events` while that was out.
+    fn read_amid(records: &Value, events: Vec<Event>) -> Vec<String> {
+        let rex = Fake::default();
+        worker(&rex, "done");
+        rex.fail("block:w program_status");
+        let mut feed = feed(&rex);
+        rex.heal();
+        rex.on("block:w program_status", json!({ "records": records }));
+        let answers = fetch(&mut feed, &rex, 1);
+        for event in events {
+            assert!(!feed.take(1, Some(event), 1));
+        }
+        feed.take_answers(&answers, 1);
+        assert!(feed.start_fetch(100).is_none(), "asked again");
+        states(&feed, 1)
+    }
+
     #[test]
-    fn an_answer_older_than_an_event_or_of_a_lost_stream_is_not_taken() {
+    fn an_answer_is_taken_under_the_events_since_it_was_asked_for() {
+        let meta = json!({"lead": "block:lead"}).to_string();
+        let meta = json!({"id": "meta", "app": "rexlead", "state": "idle", "msg": meta});
+        let root = |state| json!({"app": "claude", "state": state});
+        let sub = json!({"id": "sub", "app": "claude", "state": "blocked"});
+        // A busy worker's row shows at once, with its newest state.
+        let busy = vec![set("", "working"), set("", "blocked"), set("", "working")];
+        assert_eq!(read_amid(&json!([meta, root("done")]), busy), ["working"]);
+        // A record cleared meanwhile stays cleared.
+        let records = json!([meta, root("done"), sub]);
+        assert_eq!(read_amid(&records, vec![]), ["blocked"]);
+        assert_eq!(read_amid(&records, vec![cleared(&["sub"])]), ["done"]);
+        // A worker that clears them all is one still, as at home.
+        let all = vec![cleared(&["", "meta", "sub"])];
+        assert_eq!(read_amid(&records, all), ["starting"]);
+    }
+
+    #[test]
+    fn an_answer_for_a_stream_that_was_lost_is_not_taken() {
         let rex = Fake::default();
         worker(&rex, "blocked");
         rex.fail("block:w program_status");
         let mut feed = feed(&rex);
-        tag(&mut feed, 0);
         rex.heal();
         let answers = fetch(&mut feed, &rex, 1);
-        // It moves on before the answer is taken.
-        let root = Event::Status {
-            block: "block:w".into(),
-            id: String::new(),
-            record: crate::model::Record {
-                app: "claude".into(),
-                state: "working".into(),
-                msg: None,
-                updated_at: None,
-                pid: None,
-            },
-        };
-        assert!(!feed.take(1, Some(root), 1));
-        feed.take_answers(&answers, 1);
-        assert_eq!(states(&feed, 1), ["working"]);
-        // It is asked again; the source drops out before that is answered.
-        worker(&rex, "error");
-        let answers = fetch(&mut feed, &rex, 10);
+        feed.lost(2);
+        feed.take_answers(&answers, 2);
+        assert!(states(&feed, 2).is_empty());
         rex.fail("block:w program_status");
-        feed.lost(10);
-        feed.take_answers(&answers, 10);
-        feed.connect(1, &mut |_, _, _| Ok(()), 20).unwrap();
-        feed.take_answers(&answers, 20);
-        assert_eq!(states(&feed, 20), ["working"]);
+        feed.connect(1, &mut |_, _, _| Ok(()), 7).unwrap();
+        feed.take_answers(&answers, 7);
+        assert!(states(&feed, 7).is_empty());
         rex.heal();
         let answers = fetch(&mut feed, &rex, 40);
         feed.take_answers(&answers, 40);
-        assert_eq!(states(&feed, 40), ["error"]);
+        assert_eq!(states(&feed, 40), ["blocked"]);
+    }
+
+    #[test]
+    fn a_listing_made_again_counts_no_call_that_was_not_sent() {
+        let rex = Fake::default();
+        worker(&rex, "done");
+        let mut feed = feed(&rex);
+        // Its program ends, and Rex is to be asked about that from 10 on.
+        assert!(!feed.take(1, Some(cleared(&["", "meta"])), 0));
+        rex.on("block:w program_status", json!({"records": []}));
+        let shell = json!({"pid": 7, "name": "zsh", "argv0": "-zsh"});
+        rex.on(
+            "block:w process",
+            json!({"child": shell, "foreground": shell}),
+        );
+        rex.fail("session.list_blocks");
+        assert!(!feed.take(1, Some(Event::ViewChanged), 8));
+        rex.heal();
+        let blocks = ["block:w", "block:x"].map(|b| json!({"block_id": b, "label": b}));
+        rex.on("session.list_blocks", json!({ "blocks": blocks }));
+        let answers = fetch(&mut feed, &rex, 12);
+        feed.take_answers(&answers, 12);
+        assert_eq!(states(&feed, 12).len(), 1);
+        // The new block is read next.
+        assert_eq!(feed.model.failed(13), [Some("block:x".to_owned())]);
+        // The next real listing asks at once: that wasn't put off.
+        assert!(!feed.take(1, Some(Event::ViewChanged), 13));
+        assert!(rex.methods().contains(&"block:w process".to_owned()));
+        assert!(states(&feed, 13).is_empty());
     }
 
     #[test]

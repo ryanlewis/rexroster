@@ -700,13 +700,9 @@ impl Model {
 
     fn list(&mut self, rex: &dyn Rex, session: &str, now: u64, all: bool) -> Result<()> {
         let start = Instant::now();
-        let list = rex::list_blocks(rex, session).inspect_err(|err| {
-            self.blind = !rex::session_gone(err);
-            let failed = now + start.elapsed().as_secs();
-            self.relist = Some(Retry::after(self.relist, failed));
-        })?;
-        (self.relist, self.blind) = (None, false);
-        for id in self.take_listing(list, now, all) {
+        let list = rex::list_blocks(rex, session);
+        let listed = now + start.elapsed().as_secs();
+        for id in self.take_list(list, now, listed, all)? {
             self.read(rex, session, &id, now, start, all);
         }
         if now >= self.retry_from {
@@ -716,6 +712,35 @@ impl Model {
         self.note_workers(now);
         self.rest(start, now, 1);
         Ok(())
+    }
+
+    /// [`Model::take_listing`], for a listing that may have failed, at
+    /// `failed`.
+    fn take_list(
+        &mut self,
+        list: Result<Vec<rex::BlockInfo>>,
+        now: u64,
+        failed: u64,
+        all: bool,
+    ) -> Result<Vec<String>> {
+        let list = list.inspect_err(|err| {
+            self.blind = !rex::session_gone(err);
+            self.relist = Some(Retry::after(self.relist, failed));
+        })?;
+        (self.relist, self.blind) = (None, false);
+        Ok(self.take_listing(list, now, all))
+    }
+
+    /// Take the listing that `rex` was asked for since the last one failed.
+    /// Nothing else was asked, so new blocks' records are due next, and
+    /// what is due already stays so.
+    pub fn list_again(&mut self, rex: &dyn Rex, session: &str, now: u64) {
+        let list = rex::list_blocks(rex, session);
+        for id in self.take_list(list, now, now, false).unwrap_or_default() {
+            let block = self.blocks.get_mut(&id).expect("just listed");
+            block.retry.get_or_insert(Retry::after(None, now));
+        }
+        self.note_workers(now);
     }
 
     /// Fetch the records of `id`, one of `blocks`. With `all` they replace
@@ -836,12 +861,30 @@ impl Model {
     }
 
     /// Take the records of `id`, asked for since the last try failed, from
-    /// `rex`. It may have closed, or been read, meanwhile.
-    pub fn read_again(&mut self, rex: &dyn Rex, session: &str, id: &str, now: u64) {
-        if self.blocks.get(id).is_some_and(|b| b.retry.is_some()) {
-            self.read(rex, session, id, now, Instant::now(), false);
-            self.note_workers(now);
+    /// `rex`. It may have closed, or been read, meanwhile. `since` are the
+    /// events that came after they were asked for, with their times. Each was
+    /// applied as it came. One about records is applied again on top of the
+    /// answer, as if that had been there first.
+    pub fn read_again(
+        &mut self,
+        rex: &dyn Rex,
+        session: &str,
+        id: &str,
+        now: u64,
+        since: &[(Event, u64)],
+    ) {
+        if self.blocks.get(id).is_none_or(|b| b.retry.is_none()) {
+            return;
         }
+        self.read(rex, session, id, now, Instant::now(), false);
+        if self.blocks[id].fetched {
+            for (event, at) in since.iter().filter(|(e, _)| e.block() == Some(id)) {
+                if matches!(event, Event::Status { .. } | Event::StatusRemoved { .. }) {
+                    self.apply(event.clone(), *at);
+                }
+            }
+        }
+        self.note_workers(now);
     }
 
     /// Make the calls that are due: those that failed before, the listing or
