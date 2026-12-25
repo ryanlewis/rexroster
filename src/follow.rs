@@ -1263,58 +1263,65 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        /// `block:a`'s worker, done since `at`, in Unix seconds under 60.
-        fn done_since(rex: &Fake, at: u64) {
+        /// `block:a`'s worker, in `state` since `at`, in Unix seconds under 60.
+        fn stopped_since(rex: &Fake, state: &str, at: Option<u64>) {
+            let at = at.map(|s| format!("1970-01-01T00:00:{s:02}Z"));
             let meta = json!({ "lead": LEAD }).to_string();
             rex.on(
                 STATUS,
                 json!({"records": [
                     {"id": "meta", "app": "rexlead", "state": "idle", "msg": meta},
-                    {"app": "claude-code", "state": "done",
-                        "updated_at": format!("1970-01-01T00:00:{at:02}Z")},
+                    {"app": "claude-code", "state": state,
+                        "updated_at": at},
                 ]}),
             );
         }
 
         #[test]
         fn a_stop_from_before_the_start_is_silent_though_read_late() {
-            let rex = server("block:a", "fix");
-            done_since(&rex, 5);
-            rex.fail(STATUS);
-            let mut f = alone(&rex);
-            f.start(&mut ok, 40).unwrap();
-            rex.heal();
-            for now in 41..80 {
-                assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+            // One with no time may be as old, so it counts as old.
+            for at in [Some(5), Some(40), None] {
+                let rex = server("block:a", "fix");
+                stopped_since(&rex, "done", at);
+                rex.fail(STATUS);
+                let mut f = alone(&rex);
+                f.start(&mut ok, 40).unwrap();
+                rex.heal();
+                for now in 41..80 {
+                    assert!(f.tick(&mut ok, now).is_empty(), "{at:?} {now}");
+                }
+                // Its next turn counts.
+                let event = |state| (0, 1, status("block:a", state, None));
+                f.message(event("working"), 80).unwrap();
+                f.message(event("done"), 81).unwrap();
+                assert_eq!(f.tick(&mut ok, 91), ["fix done"]);
             }
-            // Its next turn counts.
-            let event = |state| (0, 1, status("block:a", state, None));
-            f.message(event("working"), 80).unwrap();
-            f.message(event("done"), 81).unwrap();
-            assert_eq!(f.tick(&mut ok, 91), ["fix done"]);
         }
 
         #[test]
-        fn a_stop_between_the_start_and_a_late_read_is_reported_with_its_report() {
+        fn a_stop_between_the_start_and_a_late_read_is_reported() {
             let dir = reports_dir("late-read");
-            let rex = server("block:a", "fix");
-            rex.fail(STATUS);
-            let mut f = alone(&rex);
-            f.reports = Some(dir.clone());
-            f.start(&mut ok, 40).unwrap();
-            done_since(&rex, 42);
             write_report(&dir.join("fix#1.md"), "fix#1 succeeded\n", 41);
-            for now in 41..44 {
-                assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+            // An idle one may be new: it gets the word for that.
+            for (state, want) in [
+                ("done", "fix done: fix#1 succeeded ("),
+                ("idle", "fix ready"),
+            ] {
+                let rex = server("block:a", "fix");
+                rex.fail(STATUS);
+                let mut f = alone(&rex);
+                f.reports = Some(dir.clone());
+                f.start(&mut ok, 40).unwrap();
+                stopped_since(&rex, state, Some(42));
+                for now in 41..44 {
+                    assert!(f.tick(&mut ok, now).is_empty(), "{now}");
+                }
+                rex.heal();
+                assert!(f.tick(&mut ok, 47).is_empty());
+                let lines = f.tick(&mut ok, 57);
+                assert_eq!(lines.len(), 1, "{lines:?}");
+                assert!(lines[0].starts_with(want), "{lines:?}");
             }
-            rex.heal();
-            assert!(f.tick(&mut ok, 47).is_empty());
-            let lines = f.tick(&mut ok, 57);
-            assert_eq!(lines.len(), 1, "{lines:?}");
-            assert!(
-                lines[0].starts_with("fix done: fix#1 succeeded ("),
-                "{lines:?}"
-            );
             let _ = std::fs::remove_dir_all(&dir);
         }
 

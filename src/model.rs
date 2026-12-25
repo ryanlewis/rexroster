@@ -1291,9 +1291,13 @@ mod tests {
         rex.fail("block:a program_status");
         let mut m = Model::new(LEAD.into(), None, 0);
         m.refresh(&rex, "s", 10).unwrap();
-        m.refresh(&rex, "s", 10 + RETRY_MAX_SECS).unwrap();
-        m.refresh(&rex, "s", 10 + 2 * RETRY_MAX_SECS - 1).unwrap();
-        assert_eq!(rex.params("block:a program_status").len(), 2);
+        let mut asked = |now| {
+            m.refresh(&rex, "s", now).unwrap();
+            rex.params("block:a program_status").len()
+        };
+        assert_eq!(asked(10 + RETRY_MAX_SECS), 2);
+        assert_eq!(asked(10 + 2 * RETRY_MAX_SECS - 1), 2);
+        assert_eq!(asked(10 + 2 * RETRY_MAX_SECS), 3);
     }
 
     #[test]
