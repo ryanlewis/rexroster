@@ -435,7 +435,11 @@ fn watch_becomes_rex_do_on_every_session_and_steps_aside_for_another() {
     rig.config("");
     // A local --source is heard already: with no remote one, `watch` execs
     // `rex do`, so its exit status is rex's own and rexroster says nothing.
-    rig.exit("do", 3);
+    // It is told the lock's descriptor, and can start a command without it.
+    let script = r#"n=$REXROSTER_WATCH_LOCK_FD
+[ -e "/dev/fd/$n" ] && sh -c "exec $n>&-; [ ! -e /dev/fd/$n ]" && exit 3
+exit 9"#;
+    std::fs::write(rig.root.join("fake/do.sh"), script).unwrap();
     let out = rig.run(&["watch", "--source", ":session:other"]);
     assert_eq!(out.code, Some(3));
     assert_eq!(out.stderr, "");
@@ -459,13 +463,69 @@ fn watch_with_cases_and_a_remote_source_runs_rex_do_as_a_child() {
     rig.exit("do", 3);
     let out = rig.run(&["watch"]);
     assert_eq!(out.code, Some(1));
-    assert_eq!(out.stderr, "rexroster: rex do ended: exit status: 3\n");
+    // Before it, the source's follower may say that it has no saved cases.
+    assert!(
+        out.stderr
+            .ends_with("rexroster: rex do ended: exit status: 3\n"),
+        "{}",
+        out.stderr
+    );
     assert!(
         rig.log()
             .contains(&"do  --all REX_SESSION=unset".to_owned()),
         "{:?}",
         rig.log()
     );
+}
+
+#[test]
+fn a_second_watcher_withdraws_the_case_the_first_one_opened() {
+    let rig = Rig::new("watch-restart");
+    rig.config("notify = \"cases\"\nsources = [\"bert:session:1\"]\n");
+    let blocks = json!([{ "block_id": "block:w", "label": "w", "placement": "detached" }]);
+    rig.reply("session.list_blocks", &json!({ "blocks": blocks }));
+    let state = |state: &str| {
+        let meta = json!({ "id": "meta", "app": "rexlead", "state": "idle" });
+        let root = json!({ "app": "claude-code", "state": state });
+        rig.reply("block", &json!({ "records": [meta, root] }));
+    };
+    let script = |name: &str, text: &str| std::fs::write(rig.root.join(name), text).unwrap();
+    script("fake/events.sh", "exec sleep 30");
+    // Written by `sh`, so no fork in another test holds it open for writing.
+    let cases = r#"printf '#!/bin/sh\necho "$1 $2" >> "$FAKE_REX/cases"\ncat "$FAKE_REX/id"\n' > cases && chmod 755 cases"#;
+    assert!(
+        run(Command::new("sh")
+            .args(["-c", cases])
+            .current_dir(&rig.root))
+        .code
+            == Some(0)
+    );
+    let path = format!("{}:/usr/bin:/bin", rig.root.display());
+    // Runs until the state files pass `until`, or for 10 seconds.
+    let watch = |until: &str| {
+        let _ = std::fs::remove_file(rig.root.join("fake/cases"));
+        let wait = format!(
+            r#"i=0; until {until} "$XDG_RUNTIME_DIR"/rexroster/watch-*.*.json || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done"#
+        );
+        script("fake/do.sh", &wait);
+        let out = run(rig.cmd(&["watch"]).env("PATH", &path));
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        let cases = std::fs::read_to_string(rig.root.join("fake/cases")).unwrap_or_default();
+        (
+            cases,
+            out.stderr
+                .contains("a case opened earlier for bert/w may still be open"),
+        )
+    };
+    let did = |cases: &str, warned| (cases.to_owned(), warned);
+    state("blocked");
+    // `cases` gives no id, so the next watcher can't tell whether one opened.
+    script("fake/id", "");
+    assert_eq!(watch("grep -qs asking"), did("open --json\n", false));
+    script("fake/id", r#"{"id":"case-1"}"#);
+    assert_eq!(watch("grep -qs case-1"), did("open --json\n", true));
+    state("working");
+    assert_eq!(watch("! grep -qs case-1"), did("withdraw case-1\n", false));
 }
 
 // --- open ------------------------------------------------------------------

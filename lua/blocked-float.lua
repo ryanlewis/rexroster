@@ -5,6 +5,11 @@
 -- see it. When it reports anything else, or exits, put it back out of sight.
 -- Blocks that are already placed are left alone: you can see those.
 --
+-- What it floated is kept in a state file, so the next watcher can put it
+-- back, or keep it and its case. On start it also looks for blocks that are
+-- blocked already. The watcher can be killed at any point, so what it is about
+-- to do to a pane or a case is in the file before it does it.
+--
 -- `rexroster watch` runs this with `rex do -e <script> --all`, and puts one
 -- line in front of it that sets NOTIFY:
 --
@@ -16,17 +21,81 @@
 local NOTIFY = NOTIFY or "none"
 
 local BOUNDS = { 0.1, 0.08, 0.8, 0.8 }
+local TERMINAL = "com.superlogical.terminal"
+-- How long to wait before looking again after a call to Rex failed, like
+-- REREAD_SECS in src/watch.rs.
+local RESCAN_SECS = 30
 
--- block_id -> { case = id or nil, session = id }
+-- The state file, which `rexroster watch` names. Without it nothing is kept.
+local STATE = os.getenv("REXROSTER_WATCH_STATE")
+-- This run of the Rex server, once Rex has said.
+local RUN
+-- The descriptor that holds the watcher's lock, if `sh` can close it: it need
+-- not know one above 9.
+local LOCK_FD = (os.getenv("REXROSTER_WATCH_LOCK_FD") or ""):match("^%d$")
+
+-- block_id -> { session = id, case = id, label = text, msg = text, asking = bool,
+--               moving = bool, ending = bool, check = bool }
+-- `case` is nil until `cases` was asked for one, and false if it gave none.
+-- `msg` is the prompt it was floated for, which tells it from a later one.
+-- `asking` is set from before `cases` is asked until it gives an id.
+-- `moving` is set from before the block is moved into view until it floats.
+-- `ending` is set once the block moved on, until it is out of view.
+-- `check` marks a block the scan is to look at: one from the state file, or one
+-- a failed call left in doubt.
 local floated = {}
+
+-- The state file's blocks, until RUN tells whether they are from this run of
+-- the server. No event moves them before that.
+local waiting = {}
+
+-- The cases to withdraw, until `cases` was asked to.
+local owed = {}
+
+-- A failed call says nothing about its block, so nothing is done on the
+-- strength of one: the scan looks again later.
+local scan
+local scan_due = false
+local function look_again(err)
+  if scan_due then return end
+  scan_due = true
+  rex.log("warn", "looking again in " .. RESCAN_SECS .. " s: " .. err)
+  rex.after(RESCAN_SECS, function()
+    scan_due = false
+    scan()
+  end)
+end
+
+-- Write the state file, whole or not at all. If that fails, go on without.
+-- Until RUN is known, the file stays as the last watcher left it.
+local function save()
+  if not STATE or not RUN then return end
+  local blocks = {}
+  for id, f in pairs(floated) do
+    blocks[id] = {
+      session = f.session, case = f.case or nil, msg = f.msg, asking = f.asking and f.label or nil,
+      moving = f.moving, ending = f.ending,
+    }
+  end
+  local tmp = STATE .. ".tmp"
+  local file, err = io.open(tmp, "w")
+  local ok = file
+  if file then
+    ok, err = file:write(rex.json.encode{ run = RUN, blocks = blocks, withdraw = owed })
+    local closed, close_err = file:close()
+    if ok and not closed then ok, err = nil, close_err end
+  end
+  if ok then ok, err = os.rename(tmp, STATE) end
+  if not ok then rex.log("warn", "can't write the state file: " .. tostring(err)) end
+end
 
 -- A block in the active window's tiled layout: the focused one if it is
 -- tiled, else the first tiled block, else the focused block. Anchoring on a
 -- block in a floating layer (a roster, say) would split the worker into that
--- layer instead.
+-- layer instead. Nil if there is no such block, or nil and an error.
 local function anchor(session_id)
-  local view = rex.session.view{ session_id = session_id }
-  if not view then return nil end
+  local view, err = rex.session.view{ session_id = session_id }
+  if not view then return nil, err end
   for _, w in ipairs(view.windows or {}) do
     if w.window_id == view.active_window_id then
       for _, layer in ipairs(w.layers or {}) do
@@ -42,15 +111,21 @@ local function anchor(session_id)
   end
 end
 
+-- The command that runs `cases` without the lock, which it would keep if it
+-- outlived the watcher.
+local function cases(...)
+  if not LOCK_FD then return { "cases", ... } end
+  return { "sh", "-c", "exec " .. LOCK_FD .. '>&-; exec "$@"', "sh", "cases", ... }
+end
+
 local function open_case(label, msg)
-  if NOTIFY ~= "cases" then return nil end
-  local r = rex.exec({
-    "cases", "open", "--json",
+  local r = rex.exec(cases(
+    "open", "--json",
     "--kind", "stuck", "--urgency", "blocking",
     "--title", label .. " is waiting on a prompt",
     "--body", (msg ~= nil and msg ~= "") and msg or "Blocked with no message.",
-    "--worker", label, "--label", "rex-watch",
-  }, { timeout = 10 })
+    "--worker", label, "--label", "rex-watch"
+  ), { timeout = 10 })
   if r and r.ok then
     -- A bad reply must not stop the float from being recorded.
     local ok, v = pcall(rex.json.decode, r.stdout)
@@ -59,32 +134,94 @@ local function open_case(label, msg)
   rex.log("warn", "cases open failed: " .. ((r and r.stderr) or "did not run"))
 end
 
-local function close_case(id)
-  if not id then return end
-  rex.exec({ "cases", "withdraw", id, "--reason", "No longer blocked" }, { timeout = 10 })
+-- Take the case off a block, to be withdrawn. Save after this.
+local function owe(f)
+  if f.case then owed[#owed + 1] = f.case end
+  f.case = nil
 end
 
+-- Withdraw the cases that are owed. A handler does this last, as `cases` can
+-- be slow. Not detached: Rex would let the calls outlive the watcher.
+local function withdraw_owed()
+  if #owed == 0 then return end
+  local calls = {}
+  for i, id in ipairs(owed) do
+    calls[i] = rex.exec.start(cases("withdraw", id, "--reason", "No longer blocked"), { timeout = 10 })
+  end
+  for _, call in ipairs(calls) do call:wait() end
+  owed = {}
+  save()
+end
+
+local function open_missing_case(f)
+  if NOTIFY ~= "cases" then return end
+  if f.case ~= nil then return end
+  f.asking = true
+  save()
+  f.case = open_case(f.label, f.msg) or false
+  if f.case then f.asking = nil end
+  save()
+end
+
+-- Returns an error if a call failed and the block may still need floating.
 local function float(session_id, block_id, msg)
-  local d = rex.session.describe_block{ session_id = session_id, block_id = block_id }
-  if not d or d.block.placement ~= "detached" then return end
-  local a = anchor(session_id)
-  if not a then return end
-  local _, err = rex.session.move_block{ session_id = session_id, block_id = block_id, anchor_block_id = a }
-  if err then return rex.log("warn", "move_block: " .. err) end
+  local at = { session_id = session_id, block_id = block_id }
+  local d, err = rex.session.describe_block(at)
+  if not d then return err end
+  if d.block.placement ~= "detached" then return end
+  local label = d.block.label or block_id
+  local a, _
+  a, err = anchor(session_id)
+  if not a then return err end
+  local f = { session = session_id, label = label, msg = msg, moving = true }
+  floated[block_id] = f
+  save()
+  _, err = rex.session.move_block{ session_id = session_id, block_id = block_id, anchor_block_id = a }
+  if err then
+    -- Rex may have moved it and only the reply got lost.
+    d = rex.session.describe_block(at)
+    if not d or d.block.placement == "detached" then
+      floated[block_id] = nil
+      save()
+      return err
+    end
+  end
   _, err = rex.session.float_block{ session_id = session_id, block_id = block_id, bounds = BOUNDS }
   if err then rex.log("warn", "float_block: " .. err) end
-  local label = d.block.label or block_id
-  floated[block_id] = { session = session_id, case = open_case(label, msg) }
+  f.moving = nil
+  save()
   print("floated " .. label .. ": " .. (msg or ""))
 end
 
-local function sink(block_id, closed)
+-- `session_id` is the session the block is in now, or nil if it closed. Its
+-- case is owed after this.
+local function sink(session_id, block_id)
   local f = floated[block_id]
   if not f then return end
+  owe(f)
+  if session_id then
+    f.ending = true
+    save()
+    local _, err = rex.session.detach_block{ session_id = session_id, block_id = block_id }
+    if err then
+      -- Still in view, so still ours.
+      f.check = true
+      return look_again(err)
+    end
+  end
   floated[block_id] = nil
-  if not closed then rex.session.detach_block{ session_id = f.session, block_id = block_id } end
-  close_case(f.case)
+  save()
   print("sank " .. block_id)
+end
+
+-- Where a block is now: a table with its `session_id` and `label`, and a
+-- `window_id` unless it is detached; false if no session has it, or nil and an
+-- error.
+local function find(block_id)
+  local r, err = rex.call("target.resolve", { kinds = { "block" }, queries = { block_id } })
+  local hit = r and r.results and r.results[1]
+  if not hit then return nil, err or "target.resolve gave no result" end
+  return hit.status == "resolved" and hit.target or false
 end
 
 rex.on("terminal.program_status_changed", function(ctx, ev)
@@ -98,9 +235,14 @@ rex.on("terminal.program_status_changed", function(ctx, ev)
   -- src/events.rs, so it sinks the block like any state but blocked.
   local state = type(ev.record) == "table" and ev.record.state
   if state == "blocked" then
-    if not floated[ctx.block_id] then float(ctx.session_id, ctx.block_id, ev.record.msg) end
+    if not floated[ctx.block_id] and not waiting[ctx.block_id] then
+      local err = float(ctx.session_id, ctx.block_id, ev.record.msg)
+      if err then look_again(err) end
+      if floated[ctx.block_id] then open_missing_case(floated[ctx.block_id]) end
+    end
   else
-    sink(ctx.block_id, false)
+    sink(ctx.session_id, ctx.block_id)
+    withdraw_owed()
   end
 end)
 
@@ -118,7 +260,9 @@ local function removes_root(ev)
 end
 
 local function removed(ctx, ev)
-  if removes_root(ev) then sink(ctx.block_id, false) end
+  if not removes_root(ev) then return end
+  sink(ctx.session_id, ctx.block_id)
+  withdraw_owed()
 end
 
 -- Rex sends program_status_removed (also when a program exits). Rex's events
@@ -126,4 +270,146 @@ end
 -- src/events.rs reads it as a removal, so the watcher does too.
 rex.on("terminal.program_status_removed", removed)
 rex.on("terminal.program_status_cleared", removed)
-rex.on("block_closed", function(_, ev) sink(ev.block_id, true) end)
+rex.on("block_closed", function(_, ev)
+  local f = floated[ev.block_id]
+  if not f then return end
+  -- A tab that moves to another session closes its blocks in the old one.
+  local now, err = find(ev.block_id)
+  if now == false then
+    sink(nil, ev.block_id)
+    return withdraw_owed()
+  end
+  if not now then
+    f.check = true
+    return look_again(err)
+  end
+  f.session = now.session_id
+  save()
+end)
+
+-- Read what the last watcher floated. Returns the run it was in.
+local function load()
+  if not STATE then return end
+  local file, err = io.open(STATE)
+  local ok, v
+  if file then
+    ok, v, err = pcall(rex.json.decode, (file:read("*a")))
+    file:close()
+  end
+  if not ok or type(v) ~= "table" or type(v.blocks) ~= "table" then
+    return rex.log("warn", "starting with no saved state: " .. (err or STATE .. " is damaged"))
+  end
+  for id, f in pairs(v.blocks) do
+    local case = type(f) == "table" and type(f.case) == "string" and f.case or nil
+    if type(f) == "table" then
+      waiting[id] = {
+        session = f.session, case = case, msg = f.msg, moving = f.moving, ending = f.ending, check = true,
+      }
+      if not case and type(f.asking) == "string" then
+        rex.log("warn", "a case opened earlier for " .. f.asking .. " may still be open")
+      end
+    end
+  end
+  for _, case in ipairs(type(v.withdraw) == "table" and v.withdraw or {}) do owed[#owed + 1] = case end
+  return v.run
+end
+local saved_run = load()
+
+-- Take over what the last watcher floated. If the Rex server has restarted
+-- since, those prompts are gone, and the panes are plain shells or programs
+-- Rex resumed, which you may be using: withdraw the cases, and leave the panes
+-- where they are. Returns an error if Rex can't say which it is.
+local function take_over()
+  if RUN then return end
+  local st, err = rex.call("server.status", {})
+  if not st then return err end
+  RUN = st.instance_id or "unknown"
+  for id, f in pairs(waiting) do
+    if saved_run == RUN then
+      floated[id] = f
+    else
+      owe(f)
+    end
+  end
+  waiting = {}
+  save()
+end
+
+-- A block's own record, {} if it has none, or nil and an error.
+local function root_record(session_id, block_id)
+  local st, err = rex.block.call(TERMINAL, "program_status", { session_id = session_id, block_id = block_id })
+  if not st then return nil, err end
+  for _, r in ipairs(st.records or {}) do
+    if r.id == nil or r.id == "" then return r end
+  end
+  return {}
+end
+
+-- Take up a float that is still blocked, at `now` (from `find`), on `msg`.
+-- Returns an error like `float`.
+local function keep(id, f, now, msg)
+  local same = not f.ending and (f.msg or "") == (msg or "")
+  if not same then owe(f) end
+  -- One you put out of sight stays there, until another prompt.
+  if not now.window_id and (f.moving or not same) then
+    floated[id] = nil
+    local err = float(now.session_id, id, msg)
+    save()
+    return err
+  end
+  -- Killed before it floated, or before that was saved: then this fails.
+  if f.moving then rex.session.float_block{ session_id = now.session_id, block_id = id, bounds = BOUNDS } end
+  f.session, f.label, f.msg = now.session_id, now.label or id, msg
+  f.moving, f.ending, f.check = nil, nil, nil
+  save()
+end
+
+-- Float every detached block that is blocked now, and check each one the last
+-- watcher floated. A call that fails skips only what it was for, and the scan
+-- runs again later. `cases` can be slow, so it is called after the floats.
+function scan()
+  local err = take_over()
+  if err then look_again(err) end
+  local sessions
+  sessions, err = rex.call("session.list", {})
+  if not sessions then look_again(err) end
+  for _, s in ipairs(sessions and sessions.sessions or {}) do
+    local list, err = rex.session.list_blocks{ session_id = s.session_id }
+    if not list then look_again(err) end
+    for _, b in ipairs(list and list.blocks or {}) do
+      if b.placement == "detached" and b.creator_name == TERMINAL
+        and not floated[b.block_id] and not waiting[b.block_id] then
+        local root, err = root_record(s.session_id, b.block_id)
+        if root and root.state == "blocked" then err = float(s.session_id, b.block_id, root.msg) end
+        if err then look_again(err) end
+      end
+    end
+  end
+  local check = {}
+  for id, f in pairs(floated) do
+    if f.check then check[id] = f end
+  end
+  for id, f in pairs(check) do
+    local now, err = find(id)
+    local root
+    if now then root, err = root_record(now.session_id, id) end
+    if now == false then
+      sink(nil, id)
+    elseif not root then
+      look_again(err)
+    elseif root.state ~= "blocked" then
+      sink(now.session_id, id)
+    else
+      err = keep(id, f, now, root.msg)
+      if err then look_again(err) end
+    end
+  end
+  for _, f in pairs(floated) do
+    if not f.check then open_missing_case(f) end
+  end
+  withdraw_owed()
+end
+
+-- A timer runs only once Rex sends this script its events, and those that come
+-- during the scan are handled after it, so no change is missed.
+rex.after(0, scan)
